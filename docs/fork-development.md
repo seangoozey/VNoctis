@@ -15,31 +15,38 @@ intact. Their review status does not gate work on this fork.
 
 ## Branch and remote workflow
 
-The development checkout uses these remote names:
+The independently maintained repository is the canonical remote:
 
 - `origin`: https://github.com/seangoozey/VNoctis.git
-- `upstream`: https://github.com/starrlord/VNoctis.git
 
-These are local Git settings, not repository-wide settings. An existing server
-checkout may still call the fork `fork` and the original repository `origin`.
-Check `git remote -v` before copying commands that name a remote.
+The original `starrlord/VNoctis` repository is historical context, not an active
+integration target. An `upstream` remote is not required; do not synchronize
+with it or open new pull requests against it unless explicitly requested.
+Remote names are local Git settings, and an older server checkout may use
+`fork` for the independent repository. Check `git remote -v` before copying
+commands that name a remote.
 
-New work starts from this fork's `main`:
+New work starts from this fork's `main` on a dedicated branch:
 
 ```bash
 git switch main
 git pull --ff-only origin main
-git switch -c codex/feature-name
+git switch -c feature/feature-name
 # Make and validate the change, then commit it.
-git push -u origin codex/feature-name
+git push -u origin feature/feature-name
 ```
 
-Merge reviewed/tested features into this fork's `main`. Deploy tested commits or
-release tags from there. `server-combined` remains as a historical integration
-branch; it does not need another parallel stream of new feature merges.
-Old PR branches remain available for upstream review, but new work does not
-have to be split across them. Fetch/cherry-pick upstream work selectively when
-useful rather than automatically replacing this fork's baseline.
+Use `fix/`, `refactor/`, `docs/`, or `chore/` instead of `feature/` where those
+better describe the work. Existing `codex/*` and unprefixed branch names are
+historical. Follow [the repository agent instructions](../AGENTS.md) for feature
+scope, validation, explicit merge approval, branch cleanup, and release policy.
+
+Merge owner-approved, reviewed/tested features into this fork's `main` with a
+non-squash merge commit. Deploy tested commits or release tags from there;
+merging alone does not authorize deployment. `server-combined` remains as a
+historical integration branch; it does not need another parallel stream of new
+feature merges. Old PR branches remain available for historical review, but new
+work does not have to be split across them or offered to the original project.
 
 ## Images and source builds
 
@@ -123,9 +130,10 @@ next discussion and implementation order, not authorization for every item:
    display. After asset downloads finish, show “Preparing saves…” while the
    existing startup gate completes; do not make the toast control execution.
 2. **Deployment and release foundation:** verify fork-owned image publication,
-   add an automated regression gate, define release/version policy, reconcile
-   the two older Compose layouts, and resolve the README's missing license-file
-   link from verified upstream licensing before changing license text.
+   add an automated regression gate, implement release tooling around the
+   [version policy](../AGENTS.md#versioning-and-releases), reconcile the two
+   older Compose layouts, and resolve the README's missing license-file link
+   from verified upstream licensing before changing license text.
 3. **Product/interface inventory:** agree the navigation, dashboard, library,
    launcher, Jobs and settings changes before redesigning them. Preserve
    admin/viewer boundaries, mobile layouts, accessibility and offline behavior.
