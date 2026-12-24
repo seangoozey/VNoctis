@@ -27,6 +27,7 @@ import settingsRoutes from './routes/settings.js';
 import publishRoutes from './routes/publish.js';
 import jobsRoutes from './routes/jobs.js';
 import sdkRoutes from './routes/sdk.js';
+import preflightRoutes from './routes/preflight.js';
 import { createJobRunner } from './services/jobRunner.js';
 import { registerBuildJobs } from './services/buildJobs.js';
 import { registerSdkJobs } from './services/sdkJobs.js';
@@ -209,6 +210,7 @@ await fastify.register(healthRoutes, { prefix: '/api/v1' });
 await fastify.register(libraryRoutes, { prefix: '/api/v1' });
 await fastify.register(buildRoutes, { prefix: '/api/v1' });
 await fastify.register(sdkRoutes, { prefix: '/api/v1' });
+await fastify.register(preflightRoutes, { prefix: '/api/v1' });
 await fastify.register(patchRoutes, { prefix: '/api/v1' });
 await fastify.register(metadataRoutes, { prefix: '/api/v1' });
 await fastify.register(coversRoutes, { prefix: '/api/v1' });
@@ -444,7 +446,7 @@ const start = async () => {
     // Prisma's shared Game model selects these fields in both deployment modes.
     // Older non-R2 databases lack them; add placeholders without R2-only tables.
     const gameColumns = await prisma.$queryRawUnsafe('PRAGMA table_info("Game")');
-    for (const [name, definition] of [['publishStatus', "TEXT NOT NULL DEFAULT 'not_published'"], ['publishedAt', 'DATETIME'], ['publishedVersion', 'TEXT']]) {
+    for (const [name, definition] of [['publishStatus', "TEXT NOT NULL DEFAULT 'not_published'"], ['publishedAt', 'DATETIME'], ['publishedVersion', 'TEXT'], ['sdkTargetRelease', 'TEXT'], ['webPreflightJson', 'TEXT'], ['webPreflightAt', 'DATETIME'], ['webLintJson', 'TEXT'], ['webLintAt', 'DATETIME']]) {
       if (!gameColumns.some(column => column.name === name)) await prisma.$executeRawUnsafe('ALTER TABLE "Game" ADD COLUMN "' + name + '" ' + definition);
     }
 

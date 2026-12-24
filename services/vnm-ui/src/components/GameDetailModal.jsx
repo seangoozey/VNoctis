@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import CompressionOptions from './CompressionOptions';
 import GameSdkStatus from './GameSdkStatus';
+import WebPreflight from './WebPreflight';
 import ScreenshotLightbox from './ScreenshotLightbox';
 import MetadataEditModal from './MetadataEditModal';
 import SaveHistoryModal from './SaveHistoryModal';
@@ -742,7 +743,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
           onClick={() => setShowBuildOptions(false)}
         >
           <div
-            className="bg-white dark:bg-gray-800 rounded-xl p-6 max-w-md mx-4 shadow-2xl border border-gray-200 dark:border-gray-700"
+            className="bg-white dark:bg-gray-800 rounded-xl p-6 max-w-lg max-h-[90vh] overflow-y-auto mx-4 shadow-2xl border border-gray-200 dark:border-gray-700"
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-lg font-bold text-gray-900 dark:text-white mb-2">
@@ -753,6 +754,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
             </p>
             <CompressionOptions gameId={gameId} onChange={setBuildOptions} />
             <GameSdkStatus gameId={gameId} />
+            <WebPreflight gameId={gameId} />
             <div className="flex justify-end gap-3">
               <button
                 onClick={() => setShowBuildOptions(false)}

@@ -1,0 +1,4 @@
+ALTER TABLE "Game" ADD COLUMN "webPreflightJson" TEXT;
+ALTER TABLE "Game" ADD COLUMN "webPreflightAt" DATETIME;
+ALTER TABLE "Game" ADD COLUMN "webLintJson" TEXT;
+ALTER TABLE "Game" ADD COLUMN "webLintAt" DATETIME;

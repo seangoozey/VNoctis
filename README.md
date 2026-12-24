@@ -999,7 +999,7 @@ maintainer checkout. It is not supplied by a clone and is not backed up by Git.
 
 ## 🎯 SDK Selection Policy
 
-Ren’Py SDK selection is declared in `services/vnm-builder/src/sdk_policy.py` (`POLICY_VERSION` and `SERIES_TARGETS`), not in the API, UI, or download cache. Both preflight (`game_sdk_status`) and build execution resolve targets through that module. `sdk_manager.py` remains responsible only for downloading, caching, and reporting exact target releases.
+Ren’Py SDK selection is declared in `services/vnm-builder/src/sdk_policy.py` (`POLICY_VERSION` and `SERIES_TARGETS`), not in the API, UI, or download cache. Both the build SDK pre-check (`game_sdk_status`) and build execution resolve targets through that module. `sdk_manager.py` remains responsible only for downloading, caching, and reporting exact target releases.
 
 ### Declared resolution order
 
@@ -1018,6 +1018,15 @@ Ren’Py documents incompatible changes within patch series as well as between s
 - At build time, `_select_sdk()` uses the job’s snapshotted `sdk_target` (or resolves the same policy for direct builder calls) and verifies that exact target is cached. Build logs show the original game engine, policy target selection, and final SDK used.
 
 SDK selection policy is separate from build capability adaptation: `compatibility.py` still checks capabilities such as native `web_build` registration to choose how a selected SDK packages the game.
+
+## 🔎 Web Preflight (Static Scan and Target-SDK Lint)
+
+Build Options shows a **Web preflight** panel below the Ren’Py SDK status card. It is an advisory pre-publish check, never a build gate: static analysis and `lint` cannot prove that a browser build will run without runtime errors.
+
+- **Layer 1 — Static preflight scan** (`services/vnm-builder/src/preflight.py`): read-only scan of loose files, `.rpa` archive members, and **enabled patch packages** (checksum-verified in memory, exactly like build patch application), deduplicating `.rpy`/`.rpyc` script pairs. It decodes `.rpyc` compressed blocks without executing game code, simulates `progressive_download.txt` matching using Ren’Py’s own glob rules (`progressive.py`), and checks for native `.pyd/.dll/.so` plugins, videos stripped by legacy RenPyWeb packaging, Live2D Cubism web runtime availability, character/display engine hooks, non-browser APIs (`ctypes`, subprocess/shell, raw sockets, threads), and patch/archive integrity issues. It also reports whether the game ships a Linux runtime (`lib/linux-x86_64`) as a hint for future native container streaming (`vnm-native`).
+- **Layer 2 — Target-SDK `lint`** (`services/vnm-builder/src/lint_check.py`): runs the resolved policy target SDK’s own `renpy.sh … lint` command against a disposable overlay (archives unpacked, enabled patches applied, scripts copied so compilation never writes through symlinks into imported games) with `--savedir` pointed at temporary storage and dummy SDL drivers. Ren’Py `lint` exits `0` even when it reports notes, so VNoctis parses the generated lint report into `issueCount`, sample notes, and statistics; nonzero exit codes report `error` with an engine log tail. Because lint runs synchronously per HTTP request (outside the serial build `jobRunner` queue), it never blocks SDK downloads or game builds. Default timeout is 180 s (clamped 30–600 s); timeouts or client-side timeouts terminate the whole lint process group.
+- **Persistence and freshness**: results are stored on `Game` (`webPreflightJson`, `webPreflightAt`, `webLintJson`, `webLintAt` via migration `20261224020000_web_preflight`). The API compares each stored result’s `targetRelease` with the game’s currently resolved SDK target and flags `staleTarget` / `lintTargetStale` after SDK policy or override changes.
+- **Access**: any signed-in user can read saved preflight results; only admins can trigger scans/lint (same gating as the SDK controls). Lint returns HTTP 409 if the target SDK is not yet cached — prepare the SDK first. Routes: `GET/POST /api/v1/games/:gameId/preflight` and `POST /api/v1/games/:gameId/preflight/lint` on `vnm-api`, backed by `POST /preflight`, `POST /preflight/lint`, and `DELETE /preflight/lint/{jobId}` on `vnm-builder`.
 
 ## 🧰 Legacy SDK Build Support
 

@@ -1,0 +1,214 @@
+import { useEffect, useRef, useState } from 'react';
+import api from '../hooks/useApi';
+import useAuth from '../hooks/useAuth';
+import {
+  findingColorClass,
+  formatBytes,
+  lintStatusLabel,
+  preflightSummaryLine,
+  riskBadge,
+} from '../utils/preflight';
+
+export default function WebPreflight({ gameId }) {
+  const { isAdmin } = useAuth();
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const [lintError, setLintError] = useState('');
+  const [scanBusy, setScanBusy] = useState(false);
+  const [lintBusy, setLintBusy] = useState(false);
+  const [showIssues, setShowIssues] = useState(false);
+  const [showLog, setShowLog] = useState(false);
+  const autoScanForGame = useRef(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    setData(null);
+    setError('');
+    setLintError('');
+    setShowIssues(false);
+    setShowLog(false);
+
+    api.get(`/games/${gameId}/preflight`, { signal: controller.signal })
+      .then(result => {
+        if (!active) return;
+        setData(result);
+        if (!result.report && isAdmin && autoScanForGame.current !== gameId) {
+          autoScanForGame.current = gameId;
+          runScan();
+        }
+      })
+      .catch(reason => {
+        if (active && reason.name !== 'AbortError') setError(reason.message || 'Preflight status could not be loaded.');
+      });
+    return () => { active = false; controller.abort(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gameId, isAdmin]);
+
+  async function runScan() {
+    setScanBusy(true);
+    setError('');
+    try {
+      const result = await api.post(`/games/${gameId}/preflight`, {});
+      setData(result);
+    } catch (reason) {
+      setError(reason.message || 'Preflight scan failed.');
+    } finally {
+      setScanBusy(false);
+    }
+  }
+
+  async function runLint() {
+    setLintBusy(true);
+    setLintError('');
+    setShowIssues(false);
+    setShowLog(false);
+    try {
+      const result = await api.post(`/games/${gameId}/preflight/lint`, { timeoutSeconds: 240 });
+      setData(result);
+    } catch (reason) {
+      setLintError(reason.message || 'Target-SDK lint could not be completed.');
+    } finally {
+      setLintBusy(false);
+    }
+  }
+
+  const report = data?.report;
+  const lint = data?.lint;
+  const badge = riskBadge(report?.riskLevel);
+  const lintStatus = lintStatusLabel(lint);
+
+  return (
+    <section className="mb-5 rounded-lg border border-white/10 bg-gray-900/40 p-3 text-left" aria-label="Web preflight">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-sm font-medium text-white">Web preflight</h3>
+        <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${badge.classes}`}>
+          {scanBusy && !report ? 'Scanning…' : badge.label}
+        </span>
+      </div>
+
+      {!report && !scanBusy && (
+        <p className="mt-2 text-xs text-gray-400">No static preflight report saved yet.</p>
+      )}
+      {scanBusy && report && <p className="mt-2 text-xs text-blue-300">Scanning game files and patches…</p>}
+
+      {report && (
+        <div className="mt-2 space-y-2">
+          <p className="text-[11px] text-gray-400">
+            Checked for target SDK <span className="font-mono text-gray-200">{report.targetRelease || data?.currentTargetRelease || '—'}</span>
+            {` · ${report.durationMs < 1000 ? `${report.durationMs} ms` : `${(report.durationMs / 1000).toFixed(1)} s`}`}
+          </p>
+          {data?.staleTarget && (
+            <p className="text-xs text-amber-300">
+              SDK target is now {data.currentTargetRelease}; rescan for current results.
+            </p>
+          )}
+          <ul className="space-y-2">
+            {report.findings?.map((item, index) => (
+              <li key={`${item.code}-${index}`} className="text-xs">
+                <p className={`font-medium ${findingColorClass(item.level)}`}>{item.title}</p>
+                <p className="mt-0.5 text-[11px] leading-snug text-gray-400">{item.detail}</p>
+              </li>
+            ))}
+          </ul>
+          <p className="text-[11px] text-gray-400">{preflightSummaryLine(report)}</p>
+          {report.checks?.video?.count > 0 && (
+            <p className="text-[11px] text-gray-500">
+              Videos total {formatBytes(report.checks.video.videoBytes)}
+            </p>
+          )}
+          {report.nativeStream?.suitableForNativeStream && (
+            <p className="text-[11px] text-sky-300/80">
+              Ships a Linux runtime{report.nativeStream.launchScript ? ` (${report.nativeStream.launchScript})` : ''} — a candidate for future native container streaming (vnm-native).
+            </p>
+          )}
+          <p className="text-[10px] italic text-gray-500">
+            Static heuristics and lint cannot prove a game works in a browser.
+          </p>
+        </div>
+      )}
+
+      {error && <p role="alert" className="mt-2 text-xs text-red-400 break-words">{error}</p>}
+      {isAdmin && (
+        <div className="mt-2 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={runScan}
+            disabled={scanBusy}
+            className="text-xs font-medium text-blue-400 hover:text-blue-300 focus-visible:underline disabled:opacity-50"
+          >
+            {scanBusy ? 'Scanning…' : report ? 'Rescan files' : 'Run preflight scan'}
+          </button>
+        </div>
+      )}
+
+      <div className="mt-3 border-t border-white/10 pt-3">
+        <div className="flex items-center justify-between gap-3">
+          <h4 className="text-xs font-medium text-gray-200">Target-SDK lint</h4>
+          <span className={`text-[11px] font-medium ${lintStatus.colorClass}`}>{lintStatus.label}</span>
+        </div>
+        {!lint && (
+          <p className="mt-1 text-[11px] text-gray-400">
+            Runs the target Ren’Py SDK’s own lint engine in an isolated overlay. Large games can take 2–3 minutes.
+          </p>
+        )}
+        {lint && (
+          <div className="mt-1 space-y-1 text-[11px] text-gray-400">
+            <p>
+              SDK <span className="font-mono text-gray-300">{lint.sdkVersion || lint.targetRelease}</span>
+              {Number.isFinite(lint.durationMs) && ` · ${Math.round(lint.durationMs / 1000)}s`}
+            </p>
+            {data?.lintTargetStale && (
+              <p className="text-amber-300">Lint ran against an older SDK target ({lint.targetRelease}); current target is {data.currentTargetRelease}.</p>
+            )}
+            {lint.message && <p className="text-red-300 break-words">{lint.message}</p>}
+            {lint.statistics && (
+              <p className="whitespace-pre-line text-gray-400">{lint.statistics}</p>
+            )}
+            {lint.issues?.length > 0 && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowIssues(value => !value)}
+                  className="text-blue-400 hover:text-blue-300 focus-visible:underline"
+                >
+                  {showIssues ? 'Hide lint notes' : `Show lint notes (${lint.issues.length}${lint.issuesTruncated ? ' of many' : ''})`}
+                </button>
+                {showIssues && (
+                  <ul className="mt-1 max-h-40 space-y-1 overflow-y-auto rounded bg-black/30 p-2 font-mono text-[10px] text-gray-300">
+                    {lint.issues.map((issue, idx) => <li key={idx} className="break-words">{issue}</li>)}
+                  </ul>
+                )}
+              </div>
+            )}
+            {lint.logTail && lint.status !== 'completed' && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowLog(value => !value)}
+                  className="text-blue-400 hover:text-blue-300 focus-visible:underline"
+                >
+                  {showLog ? 'Hide engine log' : 'Show engine log'}
+                </button>
+                {showLog && (
+                  <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-black/30 p-2 text-[10px] text-gray-300">{lint.logTail}</pre>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {lintError && <p role="alert" className="mt-2 text-xs text-red-400 break-words">{lintError}</p>}
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={runLint}
+            disabled={lintBusy}
+            className="mt-2 text-xs font-medium text-blue-400 hover:text-blue-300 focus-visible:underline disabled:opacity-50"
+          >
+            {lintBusy ? 'Running Ren’Py lint (this can take minutes)…' : lint ? 'Run Ren’Py lint again' : 'Run Ren’Py lint'}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
