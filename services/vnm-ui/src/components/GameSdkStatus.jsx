@@ -3,6 +3,13 @@ import { Link } from 'react-router-dom';
 import api from '../hooks/useApi';
 import useAuth from '../hooks/useAuth';
 
+const policyLabels = {
+  'series-pinned': series => `Pinned ${series} series target`,
+  'exact-fallback': () => 'Exact release fallback',
+  'game-override': () => 'Per-game SDK override',
+  configured: () => 'Server fallback SDK',
+};
+
 const stateLabels = {
   configured: 'Configured SDK cached',
   cached: 'Matching SDK cached',
@@ -16,6 +23,7 @@ export default function GameSdkStatus({ gameId }) {
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [policySaving, setPolicySaving] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -49,7 +57,23 @@ export default function GameSdkStatus({ gameId }) {
     }
   }
 
+  async function savePolicy(targetRelease) {
+    setPolicySaving(true);
+    setError('');
+    try {
+      const result = await api.put(`/games/${gameId}/sdk/policy`, { targetRelease });
+      setSdk(result);
+    } catch (reason) {
+      setError(reason.message || 'SDK policy override could not be saved.');
+    } finally {
+      setPolicySaving(false);
+    }
+  }
+
   const state = sdk?.status;
+  const targetRelease = sdk?.targetRelease || sdk?.release;
+  const originalRelease = sdk?.gameVersion?.match(/^\d+\.\d+\.\d+/)?.[0] || null;
+  const policyLabel = sdk?.policy ? (policyLabels[sdk.policy]?.(sdk.series) || sdk.policy) : null;
   const stateLabel = state === 'configured' && !sdk.cached
     ? 'Server SDK unavailable'
     : state === 'preparing' && sdk.jobStatus === 'queued'
@@ -77,9 +101,15 @@ export default function GameSdkStatus({ gameId }) {
           <dd className="font-mono text-gray-200 text-right break-all">{sdk ? (state === 'configured' ? sdk.configuredVersion : sdk.release) || '—' : '—'}</dd>
         </div>
         <div className="flex justify-between gap-3">
-          <dt className="text-gray-400">Required release</dt>
-          <dd className="font-mono text-gray-200">{sdk?.release || '—'}</dd>
+          <dt className="text-gray-400">Target release</dt>
+          <dd className="font-mono text-gray-200">{targetRelease || '—'}</dd>
         </div>
+        {policyLabel && (
+          <div className="flex justify-between gap-3">
+            <dt className="text-gray-400">Selection policy</dt>
+            <dd className="text-gray-200 text-right">{policyLabel}</dd>
+          </div>
+        )}
       </dl>
       {state === 'missing' && (
         <p className="mt-2 text-xs text-gray-400">Start Build will queue the download automatically.</p>
@@ -102,6 +132,16 @@ export default function GameSdkStatus({ gameId }) {
             className="text-xs font-medium text-blue-400 hover:text-blue-300 focus-visible:underline disabled:opacity-50"
           >
             {busy ? 'Queueing…' : 'Prepare SDK'}
+          </button>
+        )}
+        {isAdmin && originalRelease && targetRelease !== originalRelease && (
+          <button type="button" onClick={() => savePolicy(originalRelease)} disabled={policySaving} className="text-xs text-amber-300 hover:text-amber-200 focus-visible:underline disabled:opacity-50">
+            {policySaving ? 'Saving…' : `Use original SDK ${originalRelease}`}
+          </button>
+        )}
+        {isAdmin && sdk?.policy === 'game-override' && (
+          <button type="button" onClick={() => savePolicy(null)} disabled={policySaving} className="text-xs text-blue-400 hover:text-blue-300 focus-visible:underline disabled:opacity-50">
+            {policySaving ? 'Saving…' : 'Use default SDK policy'}
           </button>
         )}
         {error && (

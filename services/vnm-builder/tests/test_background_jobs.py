@@ -99,6 +99,20 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         try: await self.wait_status(recovered, 'job', 'done')
         finally: await recovered.stop()
         self.assertEqual(self.builder.started, ['job'])
+    async def test_sdk_target_snapshot_survives_queue_recovery(self):
+        queue = BuildQueue(self.builder, max_concurrent=0)
+        await queue.add('sdk-snapshot', 'game', '/games/game', sdk_target='7.4.11')
+        await queue.stop()
+
+        self.builder.build_game = AsyncMock(return_value={})
+        recovered = BuildQueue(self.builder)
+        await recovered.start()
+        try:
+            await self.wait_status(recovered, 'sdk-snapshot', 'done')
+        finally:
+            await recovered.stop()
+        self.assertEqual(self.builder.build_game.call_args.kwargs['sdk_target'], '7.4.11')
+
     async def test_cancelling_active_job_does_not_kill_queue_worker(self):
         queue = BuildQueue(self.builder); await queue.start()
         try:

@@ -24,6 +24,7 @@ from offline_manifest import write_offline_manifest
 from sdk_manager import (
     RenPySDKManager, SDKNotCachedError, detect_renpy_version, release_version,
 )
+from sdk_policy import resolve_sdk_target
 from startup import prepare_startup
 from startup_web import publish_startup_scheduler
 from logger import setup_logger
@@ -128,12 +129,15 @@ class RenPyBuilder:
 
         return None
 
-    async def _select_sdk(self, game_path: str, log_fn) -> tuple[Path, str]:
-        """Choose an already prepared SDK matching the game's bundled release."""
+    async def _select_sdk(
+        self, game_path: str, log_fn, target_release: str | None = None
+    ) -> tuple[Path, str]:
+        """Choose the SDK target resolved for this build or game."""
         game_version = detect_renpy_version(game_path)
-        game_release = release_version(game_version)
+        decision = resolve_sdk_target(game_version, self.sdk_version, target_release)
+        target = decision["targetRelease"]
         default_release = release_version(self.sdk_version)
-        if not game_release:
+        if not game_version:
             await log_fn(
                 "[vnm-builder] Game engine version not detected; "
                 f"using configured SDK {self.sdk_version}"
@@ -141,41 +145,41 @@ class RenPyBuilder:
             return self.sdk_path, self.sdk_version
 
         await log_fn(f"[vnm-builder] Game engine: Ren'Py {game_version}")
-        if game_release == default_release:
+        if target != release_version(game_version) and not target_release:
+            await log_fn(
+                f"[vnm-builder] SDK policy ({decision['policy']}): "
+                f"using target Ren'Py {target}"
+            )
+        if target == default_release:
             return self.sdk_path, self.sdk_version
 
-        sdk_path = self.sdk_manager.cached(game_release)
+        sdk_path = self.sdk_manager.cached(target)
         if sdk_path is None:
             raise SDKNotCachedError(
-                f"Ren'Py SDK {game_release} is not cached. "
+                f"Ren'Py SDK {target} is not cached. "
                 "Complete its SDK preparation job before retrying the build."
             )
-        sdk_version = detect_renpy_version(sdk_path) or game_release
-        await log_fn(f"[vnm-builder] Using cached matching SDK at {sdk_path}")
+        sdk_version = detect_renpy_version(sdk_path) or target
+        await log_fn(f"[vnm-builder] Using cached policy target SDK at {sdk_path}")
         return sdk_path, sdk_version
 
-    def game_sdk_status(self, game_path: str) -> dict:
-        """Describe a game's engine requirement without changing the cache."""
+    def game_sdk_status(self, game_path: str, target_override: str | None = None) -> dict:
+        """Describe a game's policy target without changing the cache."""
         game_version = detect_renpy_version(game_path)
-        game_release = release_version(game_version)
+        decision = resolve_sdk_target(game_version, self.sdk_version, target_override)
+        target = decision["targetRelease"]
         default_release = release_version(self.sdk_version)
-        if not game_release:
-            return {
-                "gameVersion": None,
-                "release": default_release,
-                "configuredVersion": self.sdk_version,
-                "status": "configured",
-                "cached": self.sdk_available(),
-            }
-        if game_release == default_release:
+        if not game_version or target == default_release:
             status = "configured"
-            cached = self.sdk_available()
+            cached = self.sdk_available() if not game_version else (
+                self.sdk_available() if target == default_release else self.sdk_manager.cached(target) is not None
+            )
         else:
-            cached = self.sdk_manager.cached(game_release) is not None
+            cached = self.sdk_manager.cached(target) is not None
             status = "cached" if cached else "missing"
         return {
-            "gameVersion": game_version,
-            "release": game_release,
+            **decision,
+            "release": target,
             "configuredVersion": self.sdk_version,
             "status": status,
             "cached": cached,
@@ -281,6 +285,7 @@ class RenPyBuilder:
         compress_assets: bool = True,
         force_recompress: bool = False,
         patches: list | None = None,
+        sdk_target: str | None = None,
     ):
         """Execute the Ren'Py web build for a game.
 
@@ -326,7 +331,7 @@ class RenPyBuilder:
 
             # Select the SDK prepared by the API's dedicated SDK job.
             await self._notify_api_status(job_id, "building", stage="selecting-sdk")
-            sdk_path, sdk_version = await self._select_sdk(game_path, _log)
+            sdk_path, sdk_version = await self._select_sdk(game_path, _log, sdk_target)
             self.sdk_manager.acquire(sdk_path)
             sdk_acquired = True
             await _log(f"[vnm-builder] Build SDK version: {sdk_version}")

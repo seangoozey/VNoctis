@@ -121,6 +121,7 @@ class BuildRequest(BaseModel):
     compressAssets: bool = True
     forceRecompress: bool = False
     patches: list[dict] = Field(default_factory=list)
+    sdkTarget: str | None = None
 
 
 class BuildAccepted(BaseModel):
@@ -136,12 +137,15 @@ class SDKPrepareRequest(BaseModel):
 # ── SDK inspection, preparation, and cache management ─────
 
 @app.get("/sdk/status")
-async def sdk_game_status(gamePath: str):
+async def sdk_game_status(gamePath: str, targetRelease: str | None = None):
     assert builder is not None
     error = builder.validate_game_path(gamePath)
     if error:
         raise HTTPException(status_code=400, detail=error)
-    return builder.game_sdk_status(gamePath)
+    try:
+        return builder.game_sdk_status(gamePath, targetRelease)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/sdk")
@@ -298,6 +302,9 @@ async def start_build(body: BuildRequest):
     if error:
         raise HTTPException(status_code=400, detail=error)
 
+    if body.sdkTarget is not None and release_version(body.sdkTarget) != body.sdkTarget:
+        raise HTTPException(status_code=400, detail="sdkTarget must be an exact major.minor.patch release")
+
     # Enqueue
     await build_queue.add(
         job_id=body.jobId,
@@ -306,6 +313,7 @@ async def start_build(body: BuildRequest):
         compress_assets=body.compressAssets,
         force_recompress=body.forceRecompress,
         patches=body.patches,
+        sdk_target=body.sdkTarget,
     )
 
     return BuildAccepted(jobId=body.jobId)

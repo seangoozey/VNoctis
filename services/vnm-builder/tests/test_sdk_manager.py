@@ -354,7 +354,7 @@ class SDKSelectionTests(unittest.IsolatedAsyncioTestCase):
         ensure.assert_not_called()
         self.assertEqual(path, matching)
         self.assertEqual(version, "8.6.2.26112614")
-        self.assertTrue(any("Using cached matching" in line for line in self.lines))
+        self.assertTrue(any("Using cached policy target" in line for line in self.lines))
         self.assertEqual(self.builder.game_sdk_status(str(self.game))["status"], "cached")
 
     async def test_newer_game_without_cache_fails_instead_of_downloading(self):
@@ -376,6 +376,27 @@ class SDKSelectionTests(unittest.IsolatedAsyncioTestCase):
         ensure.assert_not_called()
         self.assertEqual((path, version), (self.default, "8.5.2.26010301"))
         self.assertEqual(self.builder.game_sdk_status(str(self.game))["status"], "configured")
+
+    async def test_pinned_74_series_policy_uses_target_for_status_and_selection(self):
+        write_version(self.game, "7.4.4")
+        status = self.builder.game_sdk_status(str(self.game))
+        self.assertEqual(status["gameVersion"], "7.4.4")
+        self.assertEqual(status["targetRelease"], "7.4.11")
+        self.assertEqual(status["policy"], "series-pinned")
+        self.assertEqual(status["status"], "missing")
+
+        target = self.default / ".vnm-sdk-versions/7.4.11"
+        make_usable_sdk(target, "7.4.11.2266")
+        path, version = await self.builder._select_sdk(str(self.game), self.log)
+        self.assertEqual(path, target)
+        self.assertEqual(version, "7.4.11.2266")
+        self.assertEqual(self.builder.game_sdk_status(str(self.game))["status"], "cached")
+
+        original = self.default / ".vnm-sdk-versions/7.4.4"
+        make_usable_sdk(original, "7.4.4")
+        path, _ = await self.builder._select_sdk(str(self.game), self.log, "7.4.4")
+        self.assertEqual(path, original)
+        self.assertEqual(self.builder.game_sdk_status(str(self.game), "7.4.4")["policy"], "game-override")
 
     async def test_unversioned_game_uses_configured_fallback(self):
         with patch.object(self.builder.sdk_manager, "ensure") as ensure:

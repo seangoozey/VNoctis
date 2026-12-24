@@ -997,6 +997,28 @@ maintainer checkout. It is not supplied by a clone and is not backed up by Git.
 
 ---
 
+## 🎯 SDK Selection Policy
+
+Ren’Py SDK selection is declared in `services/vnm-builder/src/sdk_policy.py` (`POLICY_VERSION` and `SERIES_TARGETS`), not in the API, UI, or download cache. Both preflight (`game_sdk_status`) and build execution resolve targets through that module. `sdk_manager.py` remains responsible only for downloading, caching, and reporting exact target releases.
+
+### Declared resolution order
+
+1. **Per-game override** (`game-override`): an optional `Game.sdkTargetRelease` database value naming an exact `major.minor.patch` SDK target. An admin can set **Use original SDK X.Y.Z** in the game’s SDK card when the default policy fails for that game, or clear it with **Use default SDK policy**. Overrides do not silently rewrite other games.
+2. **Pinned series target** (`series-pinned`): `SERIES_TARGETS` maps a `major.minor` series to one reviewed, pinned patch release. The initial entry is `"7.4": "7.4.11"`, so a 7.4.4 game defaults to SDK 7.4.11. Targets are pinned constants, not a live “latest upstream” lookup; changing a target requires a deliberate code change and creates a new SDK target for subsequent builds.
+3. **Exact release fallback** (`exact-fallback`): series not yet listed in `SERIES_TARGETS` use the game’s own `major.minor.patch` release. This lets the policy grow one tested series at a time without first testing every historical release.
+4. **Configured fallback** (`configured`): when no game engine version can be detected, use the server’s configured fallback SDK.
+
+Ren’Py documents incompatible changes within patch series as well as between series, and `config.script_version` reverts many but not all of them. A pinned series target is therefore a tested default, not a guarantee for every game; exact per-game overrides are the escape hatch. VNoctis does not silently switch SDKs after an arbitrary game or patch error.
+
+### Jobs, snapshots, and display
+
+- `game_sdk_status()` reports both `gameVersion` (the game’s bundled engine) and `targetRelease` (the policy-selected build SDK). `release` remains an alias of the target for compatibility.
+- SDK preparation jobs download `targetRelease` through the existing dedicated `sdk` job kind. The Build Options SDK card shows the game engine, target release, policy label, and cache status for that target.
+- Build acceptance snapshots the resolved value as `sdkTarget` in the build job input. The builder queue persists it with the job record, including queue recovery. Editing `SERIES_TARGETS` or changing a per-game override therefore affects **new jobs**, never jobs already accepted.
+- At build time, `_select_sdk()` uses the job’s snapshotted `sdk_target` (or resolves the same policy for direct builder calls) and verifies that exact target is cached. Build logs show the original game engine, policy target selection, and final SDK used.
+
+SDK selection policy is separate from build capability adaptation: `compatibility.py` still checks capabilities such as native `web_build` registration to choose how a selected SDK packages the game.
+
 ## 🧰 Legacy SDK Build Support
 
 - The builder image includes the Mesa OpenGL runtime (`libGL.so.1`, GLX, and Mesa DRI drivers) required by older Ren’Py Linux binaries such as Ren’Py 7.4.4, even when builds use headless SDL drivers. Its Docker build verifies that `libGL.so.1` is registered, so missing native libraries surface while building the image rather than during a game build.

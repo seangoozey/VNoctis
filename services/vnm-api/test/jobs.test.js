@@ -228,7 +228,7 @@ test('compression status reflects published metadata and force choice survives a
   assert.equal(response.statusCode, 400);
   response = await app.inject({ method: 'POST', url: '/api/v1/build/' + gameId, headers: admin, payload: { compressAssets: true, forceRecompress: true } });
   const work = await prisma.workJob.findUnique({ where: { id: response.json().jobId } });
-  assert.deepEqual(JSON.parse(work.input), { compressAssets: true, forceRecompress: true, patches: [], patchRevision: 0 });
+  assert.deepEqual(JSON.parse(work.input), { compressAssets: true, forceRecompress: true, patches: [], patchRevision: 0, sdkTarget: '8.5.2' });
 });
 
 
@@ -391,6 +391,50 @@ test('Live2D support uploads require admin and are forwarded intact to the build
   assert.equal(rejected.statusCode, 400);
   assert.match(rejected.json().message, /native SDK zip is invalid/);
 });
+
+
+test('per-game SDK overrides are validated, persisted, and snapshotted into build jobs', async t => {
+  const { app, gameId } = await fixture(t);
+  const queriedTargets = [];
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/sdk/status')) {
+      const override = url.searchParams.get('targetRelease');
+      queriedTargets.push(override);
+      const release = override || '7.4.11';
+      return new Response(JSON.stringify({ gameVersion: '7.4.4', series: '7.4', targetRelease: release, release, policy: override ? 'game-override' : 'series-pinned', policyVersion: 1, configuredVersion: '8.5.2.26010301', status: 'missing', cached: false }), { status: 200 });
+    }
+    if (url.pathname.endsWith('/build') && init?.method === 'POST') return new Response(JSON.stringify({ status: 'accepted' }), { status: 202 });
+    return previousFetch(input, init);
+  };
+  t.after(() => { globalThis.fetch = previousFetch; });
+
+  const rejected = await app.inject({ method: 'PUT', url: `/api/v1/games/${gameId}/sdk/policy`, headers: admin, payload: { targetRelease: '7.4' } });
+  assert.equal(rejected.statusCode, 400);
+  assert.equal((await app.inject({ method: 'PUT', url: `/api/v1/games/${gameId}/sdk/policy`, headers: { 'x-role': 'viewer' }, payload: { targetRelease: '7.4.4' } })).statusCode, 403);
+
+  const overridden = await app.inject({ method: 'PUT', url: `/api/v1/games/${gameId}/sdk/policy`, headers: admin, payload: { targetRelease: '7.4.4' } });
+  assert.equal(overridden.statusCode, 200, overridden.body);
+  assert.equal(overridden.json().targetRelease, '7.4.4');
+  assert.equal(overridden.json().policy, 'game-override');
+
+  const build = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: { compressAssets: false } });
+  assert.equal(build.statusCode, 202, build.body);
+  const sdkJob = await prismaJob(app, build.json().sdkJobId);
+  assert.equal(JSON.parse(sdkJob.input).release, '7.4.4');
+  const buildJob = await prismaJob(app, build.json().jobId);
+  assert.equal(JSON.parse(buildJob.input).sdkTarget, '7.4.4');
+  assert.ok(queriedTargets.includes('7.4.4'));
+
+  const cleared = await app.inject({ method: 'PUT', url: `/api/v1/games/${gameId}/sdk/policy`, headers: admin, payload: { targetRelease: null } });
+  assert.equal(cleared.statusCode, 200);
+  assert.equal(cleared.json().targetRelease, '7.4.11');
+});
+
+async function prismaJob(app, id) {
+  return app.prisma.workJob.findUnique({ where: { id } });
+}
 
 
 test('concurrent builds for one missing release share a single SDK job', async t => {

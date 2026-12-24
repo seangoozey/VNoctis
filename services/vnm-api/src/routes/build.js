@@ -45,8 +45,9 @@ export default async function buildRoutes(fastify) {
       const claimed = await tx.game.updateMany({ where: { id: gameId, patchRevision: game.patchRevision, buildStatus: { notIn: ['queued', 'building'] } },
         data: { buildStatus: 'queued', buildJobId: job.id } });
       if (!claimed.count) throw Object.assign(new Error('Build already in progress.'), { statusCode: 409 });
+      const sdkTarget = sdkPreparation.status.targetRelease || sdkPreparation.status.release || null;
       await tx.workJob.create({ data: { id: job.id, kind: 'build', ownerId: request.user?.userId, gameId,
-        title: game.vndbTitle || game.extractedTitle, input: JSON.stringify({ compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, ...(sdkJobId ? { sdkJobId } : {}) }) } });
+        title: game.vndbTitle || game.extractedTitle, input: JSON.stringify({ compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, sdkTarget, ...(sdkJobId ? { sdkJobId } : {}) }) } });
       return job;
     });
     await fastify.jobRunner.log(buildJob.id, '[queued] Build accepted. Preparation continues in the background.');

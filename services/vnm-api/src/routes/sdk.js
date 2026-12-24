@@ -14,18 +14,36 @@ async function activeJobs(app) {
   return jobs.map(job => ({ job, release: JSON.parse(job.input).release }));
 }
 
+async function sdkStatusPayload(app, game) {
+  const status = await gameSdkStatus(app, game);
+  const target = status.targetRelease || status.release;
+  const active = (await activeJobs(app)).find(item => item.release === target);
+  return {
+    ...status,
+    ...(active ? { status: 'preparing', jobId: active.job.id, jobStatus: active.job.status } : {}),
+  };
+}
+
 export default async function sdkRoutes(app) {
   app.get('/games/:gameId/sdk', async (request, reply) => {
     const { gameId } = request.params;
     if (!validGameId(gameId)) return reply.code(400).send({ message: 'Invalid game ID.' });
     const game = await app.prisma.game.findUnique({ where: { id: gameId } });
     if (!game) return reply.code(404).send({ message: 'Game not found.' });
-    const status = await gameSdkStatus(app, game);
-    const active = (await activeJobs(app)).find(item => item.release === status.release);
-    return {
-      ...status,
-      ...(active ? { status: 'preparing', jobId: active.job.id, jobStatus: active.job.status } : {}),
-    };
+    return sdkStatusPayload(app, game);
+  });
+
+  app.put('/games/:gameId/sdk/policy', adminOnly, async (request, reply) => {
+    const { gameId } = request.params;
+    if (!validGameId(gameId)) return reply.code(400).send({ message: 'Invalid game ID.' });
+    const game = await app.prisma.game.findUnique({ where: { id: gameId } });
+    if (!game) return reply.code(404).send({ message: 'Game not found.' });
+    const target = request.body?.targetRelease ?? null;
+    if (target !== null && (typeof target !== 'string' || !/^\d+\.\d+\.\d+$/.test(target))) {
+      return reply.code(400).send({ message: 'targetRelease must be null or an exact major.minor.patch release.' });
+    }
+    const updated = await app.prisma.game.update({ where: { id: gameId }, data: { sdkTargetRelease: target } });
+    return sdkStatusPayload(app, updated);
   });
 
   app.post('/games/:gameId/sdk/prepare', adminOnly, async (request, reply) => {

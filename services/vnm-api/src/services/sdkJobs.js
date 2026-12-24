@@ -11,7 +11,9 @@ async function responseError(response) {
 }
 
 export async function gameSdkStatus(app, game) {
-  const response = await fetch(`${builderUrl()}/sdk/status?gamePath=${encodeURIComponent(game.directoryPath)}`, {
+  const query = new URLSearchParams({ gamePath: game.directoryPath });
+  if (game.sdkTargetRelease) query.set('targetRelease', game.sdkTargetRelease);
+  const response = await fetch(`${builderUrl()}/sdk/status?${query}`, {
     signal: AbortSignal.timeout(10000),
   });
   if (!response.ok) throw await responseError(response);
@@ -33,21 +35,22 @@ export async function prepareGameSdk(app, game, ownerId) {
   if (status.status === 'configured') {
     throw new Error(`The configured Ren'Py SDK ${status.configuredVersion} is unavailable. Restore the server SDK volume before building.`);
   }
-  const pending = pendingPreparations.get(status.release);
+  const target = status.targetRelease || status.release;
+  const pending = pendingPreparations.get(target);
   if (pending) return pending;
   const preparation = (async () => {
-    let job = await activeSdkJob(app, status.release);
+    let job = await activeSdkJob(app, target);
     if (!job) {
       job = await app.jobRunner.create({
         kind: 'sdk', ownerId, gameId: game.id,
-        title: `Ren'Py SDK ${status.release}`,
-        input: { release: status.release, gameVersion: status.gameVersion },
+        title: `Ren'Py SDK ${target}`,
+        input: { release: target, gameVersion: status.gameVersion, ...(status.policy ? { policy: status.policy } : {}) },
       });
-      await app.jobRunner.log(job.id, `[queued] Preparing Ren'Py SDK ${status.release} for ${game.vndbTitle || game.extractedTitle}.`);
+      await app.jobRunner.log(job.id, `[queued] Preparing Ren'Py SDK ${target} for ${game.vndbTitle || game.extractedTitle}.`);
     }
     return { status: { ...status, status: 'preparing' }, job };
-  })().finally(() => pendingPreparations.delete(status.release));
-  pendingPreparations.set(status.release, preparation);
+  })().finally(() => pendingPreparations.delete(target));
+  pendingPreparations.set(target, preparation);
   return preparation;
 }
 
