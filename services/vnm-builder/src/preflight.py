@@ -1,0 +1,655 @@
+"""Static pre-publish web compatibility scan (Layer 1 preflight).
+
+Read-only against imported game files and uploaded patch packages. Never executes
+game Python code. Enabled patches and .rpa archive members are included so counts
+and script checks reflect what a web build actually packages.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import tempfile
+import time
+import zlib
+
+from unrpa import UnRPA
+
+from build_storage import create_source_overlay
+from compatibility import supports_web_build_command
+from patches import apply_patches, relative_path
+from progressive import DEFAULT_PROGRESSIVE_RULES, filters_match, parse_progressive_rules
+from sdk_manager import release_version
+
+MAX_SCRIPTS = 20_000
+MAX_SCRIPT_BYTES = 8 * 1024 * 1024
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+VIDEO_EXTENSIONS = {".ogv", ".webm", ".mp4", ".mkv", ".avi"}
+NATIVE_PLUGIN_EXTENSIONS = {".pyd", ".dll", ".so"}
+SCRIPT_EXTENSIONS = {".rpy", ".rpyc"}
+MAX_ISSUE_EXAMPLES = 25
+
+_HOOK_ASSIGN_RES = (
+    re.compile(rb"renpy\.(?:character|display|exports|ui|audio|loader)\.[A-Za-z_]\w*\s*=(?!=)"),
+    re.compile(rb"setattr\(\s*renpy\.(?:character|display|exports|ui|audio|loader)\b"),
+    re.compile(rb"(?:BaseChar|ADVCharacter|ADVCharacter\w*)\.[A-Za-z_]\w*\s*="),
+)
+_MOVIE_API_RE = re.compile(rb"\bMovie\s*\(|\bmovie_cutscene\b")
+_CTYPES_RE = re.compile(rb"\bctypes\b")
+_SUBPROCESS_RE = re.compile(rb"\bsubprocess\b|\bos\.system\s*\(|\bos\.popen\s*\(")
+_SOCKET_RE = re.compile(rb"\bsocket\.socket\s*\(")
+_THREAD_RE = re.compile(rb"\bthreading\.Thread\b|\b_thread\.start_new_thread\b")
+_VALID_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def rpyc_string_bytes(raw: bytes) -> bytes:
+    """Concatenate decompressed string/AST payload blocks from a .rpyc file."""
+    if not raw.startswith(b"RENPY RPC2"):
+        return raw
+    out = bytearray()
+    pos = 10
+    size = len(raw)
+    while pos + 12 <= size:
+        _slot, offset, length = struct.unpack("<III", raw[pos:pos + 12])
+        pos += 12
+        if _slot == 0 and offset == 0 and length == 0:
+            break
+        if length <= 0 or offset + length > size:
+            continue
+        try:
+            out.extend(zlib.decompress(raw[offset:offset + length]))
+        except zlib.error:
+            continue
+    return bytes(out)
+
+
+def _looks_like_hook(data: bytes) -> bool:
+    for pattern in _HOOK_ASSIGN_RES:
+        if pattern.search(data):
+            return True
+    # Compiled .rpyc files do not preserve assignment '=' tokens in co_names,
+    # so also match characteristic character-pipeline override tokens together.
+    if b"__call__" in data and (b"mark_speaker" in data or b"replacement_method" in data):
+        return True
+    if (b"BaseChar" in data or b"ADVCharacter" in data) and b"do_display" in data and (
+        b"__call__" in data or b"replacement_method" in data
+    ):
+        return True
+    return b"renpy.character" in data and b"do_display" in data and b"__call__" in data
+
+
+def _extension(path: str) -> str:
+    name = path.rsplit("/", 1)[-1]
+    if "." not in name:
+        return ""
+    return "." + name.rsplit(".", 1)[1].lower()
+
+
+def _safe_gb(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 ** 3):.2f} GB"
+
+
+def _read_rpa_script_entries(rpa_path: Path, wanted: dict[str, str]) -> dict[str, bytes]:
+    """Read selected script entries from one RPA into memory, decrypted."""
+    results: dict[str, bytes] = {}
+    if not wanted:
+        return results
+    reader = UnRPA(str(rpa_path), verbosity=100, path=tempfile.gettempdir())
+    with rpa_path.open("rb") as handle:
+        version = reader.detect_version()
+        index = reader.get_index(handle, version)
+        items = list(index.items())
+        total = len(items)
+        for number, (archive_name, data) in enumerate(items):
+            clean = archive_name.replace("\\", "/")
+            project_path = clean if clean.startswith("game/") else f"game/{clean}"
+            if project_path not in wanted:
+                continue
+            view = reader.extract_file(archive_name, data, number, total, handle)
+            buffer = io.BytesIO()
+            version.postprocess(view, buffer)
+            raw = buffer.getvalue()
+            if len(raw) <= MAX_SCRIPT_BYTES:
+                results[project_path] = raw
+    return results
+
+
+def scan_game_preflight(
+    builder,
+    game_path: str,
+    target_override: str | None = None,
+    patches: list | None = None,
+    game_id: str | None = None,
+) -> dict:
+    started = time.monotonic()
+    root = Path(game_path).resolve()
+    game_dir = root / "game"
+
+    # Virtual project file map (loose files override archive members; patches override both).
+    # value = (size, source_kind, reference)
+    files: dict[str, tuple[int, str, object]] = {}
+    archive_count = 0
+    archive_errors: list[str] = []
+    rpa_scripts: dict[Path, dict[str, str]] = defaultdict(dict)
+
+    for dirpath, _dirnames, filenames in os.walk(game_dir):
+        for name in filenames:
+            full = Path(dirpath) / name
+            rel = full.relative_to(root).as_posix()
+            try:
+                size = full.stat().st_size
+            except OSError:
+                continue
+            ext = _extension(name)
+            if ext == ".rpa":
+                archive_count += 1
+                try:
+                    reader = UnRPA(str(full), verbosity=100, path=tempfile.gettempdir())
+                    with full.open("rb") as handle:
+                        version = reader.detect_version()
+                        index = reader.get_index(handle, version)
+                        for archive_name, data in index.items():
+                            clean = archive_name.replace("\\", "/")
+                            if not clean.startswith("game/"):
+                                clean = f"game/{clean}"
+                            try:
+                                _offset, length, _prefix = next(iter(data))
+                                entry_size = length + len(_prefix or b"")
+                            except Exception:
+                                entry_size = 0
+                            files[clean] = (entry_size, "rpa", (full, archive_name))
+                            if _extension(clean) in SCRIPT_EXTENSIONS and entry_size <= MAX_SCRIPT_BYTES:
+                                rpa_scripts[full][clean] = archive_name
+                except Exception as exc:  # Corrupt/unusual RPA should not sink whole preflight.
+                    archive_errors.append(f"{full.name}: {type(exc).__name__}")
+            elif rel not in files:
+                files[rel] = (size, "loose", full)
+
+    # Overlay enabled patches in memory, verifying checksums exactly like the build does.
+    patch_errors: list[str] = []
+    applied_patches: list[str] = []
+    if patches:
+        if not game_id or not re.fullmatch(r"[a-f0-9]{32}", game_id):
+            patch_errors.append("A valid gameId is required to apply enabled patches.")
+        else:
+            patch_root = Path(builder.web_builds_path) / ".vnm-patches" / game_id
+            for patch in patches:
+                patch_id = str(patch.get("id", ""))
+                label = patch.get("name") or patch_id
+                if not re.fullmatch(r"[a-f0-9-]{36}", patch_id):
+                    patch_errors.append(f"Patch '{label}' has an invalid package ID.")
+                    continue
+                package = (patch_root / patch_id / "files").resolve()
+                ok = True
+                for item in patch.get("files") or []:
+                    try:
+                        source_rel = relative_path(item["source"])
+                        dest_rel = relative_path(item["path"])
+                    except (KeyError, ValueError):
+                        patch_errors.append(f"Patch '{label}' contains an invalid file path.")
+                        ok = False
+                        break
+                    if not dest_rel.startswith("game/"):
+                        continue
+                    source = (package / source_rel).resolve()
+                    try:
+                        if source.is_symlink() or not source.is_relative_to(package):
+                            raise ValueError("unsafe path")
+                        raw = source.read_bytes()
+                        if len(raw) != item.get("size"):
+                            raise ValueError("size changed")
+                        if hashlib.sha256(raw).hexdigest() != item.get("hash"):
+                            raise ValueError("checksum changed")
+                    except (OSError, ValueError):
+                        patch_errors.append(
+                            f"Patch '{label}' file '{source_rel}' is missing or changed on disk; "
+                            "build validation will fail until it is re-uploaded or disabled."
+                        )
+                        ok = False
+                        continue
+                    files[dest_rel] = (len(raw), "bytes", raw)
+                    ext = _extension(dest_rel)
+                    sibling_ext = ext[:-1] if ext in (".rpyc", ".rpymc") else (ext + "c" if ext == ".rpy" else None)
+                    if sibling_ext:
+                        sibling = dest_rel[:-len(ext)] + sibling_ext
+                        if sibling in files and files[sibling][1] != "bytes":
+                            # apply_patches removes the opposite script format in the overlay.
+                            files.pop(sibling, None)
+                if ok:
+                    applied_patches.append(label)
+
+    # Read RPA scripts grouped by archive so each archive is opened once.
+    script_payloads: dict[str, bytes] = {}
+    rpa_bytes_total = 0
+    for rpa_path, wanted in sorted(rpa_scripts.items(), key=lambda pair: str(pair[0])):
+        try:
+            loaded = _read_rpa_script_entries(rpa_path, wanted)
+            for project_path, raw in loaded.items():
+                script_payloads[project_path] = raw
+                rpa_bytes_total += len(raw)
+        except Exception as exc:
+            archive_errors.append(f"{rpa_path.name}: {type(exc).__name__}")
+
+    # Build deduplicated script list (.rpy preferred over sibling .rpyc).
+    script_candidates: dict[str, tuple[int, str, object]] = {}
+    for path, meta in files.items():
+        ext = _extension(path)
+        if ext not in SCRIPT_EXTENSIONS:
+            continue
+        stem = path[:-len(ext)]
+        existing = script_candidates.get(stem)
+        existing_path = existing[1] if existing else None
+        if existing_path is not None and existing_path.lower().endswith(".rpy"):
+            continue
+        script_candidates[stem] = (meta[0], path, meta)
+
+    ordered_scripts = sorted(script_candidates.values(), key=lambda entry: entry[1])
+    scan_truncated = len(ordered_scripts) > MAX_SCRIPTS
+    ordered_scripts = ordered_scripts[:MAX_SCRIPTS]
+
+    native_plugins: list[str] = []
+    native_plugin_bytes = 0
+    videos: list[tuple[str, int]] = []
+    live2d_models = 0
+    image_count = 0
+    image_bytes = 0
+    externalized_images = 0
+    externalized_image_bytes = 0
+
+    progressive_path = root / "progressive_download.txt"
+    if progressive_path.is_file():
+        rules_text = progressive_path.read_text(encoding="utf-8", errors="replace")
+        rules_source = "existing"
+    else:
+        rules_text = DEFAULT_PROGRESSIVE_RULES
+        rules_source = "builder-default"
+    rules, invalid_rule_count = parse_progressive_rules(rules_text)
+
+    for path, (size, kind, ref) in files.items():
+        ext = _extension(path)
+        if ext in NATIVE_PLUGIN_EXTENSIONS:
+            native_plugins.append(path)
+            native_plugin_bytes += size
+        elif ext in VIDEO_EXTENSIONS:
+            videos.append((path, size))
+        elif path.lower().endswith(".model3.json"):
+            live2d_models += 1
+        if ext in IMAGE_EXTENSIONS:
+            image_count += 1
+            image_bytes += size
+            if filters_match(rules, path, "image"):
+                externalized_images += 1
+                externalized_image_bytes += size
+
+    hook_files: list[str] = []
+    movie_api_files: list[str] = []
+    ctypes_files: list[str] = []
+    subprocess_files: list[str] = []
+    socket_files: list[str] = []
+    thread_files: list[str] = []
+
+    for size, path, meta in ordered_scripts:
+        kind, ref = meta[1], meta[2]
+        raw = script_payloads.get(path)
+        if raw is None:
+            if kind == "bytes":
+                raw = ref  # type: ignore[assignment]
+            elif kind == "loose":
+                try:
+                    raw = Path(ref).read_bytes()  # type: ignore[arg-type]
+                except OSError:
+                    continue
+            else:
+                continue
+        if len(raw) > MAX_SCRIPT_BYTES:
+            continue
+        ext = _extension(path)
+        data = raw if ext == ".rpy" else rpyc_string_bytes(raw)
+        if _looks_like_hook(data):
+            hook_files.append(path)
+        if _MOVIE_API_RE.search(data):
+            movie_api_files.append(path)
+        if _CTYPES_RE.search(data):
+            ctypes_files.append(path)
+        if _SUBPROCESS_RE.search(data):
+            subprocess_files.append(path)
+        if _SOCKET_RE.search(data):
+            socket_files.append(path)
+        if _THREAD_RE.search(data):
+            thread_files.append(path)
+
+    # Policy target and target SDK web capabilities.
+    try:
+        status = builder.game_sdk_status(str(root), target_override)
+        target_release = status.get("targetRelease") or status.get("release")
+        policy = status.get("policy")
+        game_version = status.get("gameVersion")
+    except ValueError:
+        target_release = release_version(getattr(builder, "sdk_version", None))
+        policy = "configured"
+        game_version = None
+
+    default_release = release_version(getattr(builder, "sdk_version", None))
+    target_sdk_path: Path | None = None
+    if target_release and target_release == default_release:
+        candidate = Path(builder.sdk_path)
+        target_sdk_path = candidate if candidate.is_dir() else None
+    elif target_release:
+        target_sdk_path = builder.sdk_manager.cached(target_release)
+
+    if target_sdk_path is not None:
+        legacy_web_packaging = not supports_web_build_command(target_sdk_path)
+    else:
+        match = re.match(r"^(\d+)\.(\d+)", target_release or "")
+        legacy_web_packaging = bool(match and int(match.group(1)) == 7 and int(match.group(2)) < 6)
+
+    target_web_runtime = (
+        (target_sdk_path / "lib" / "web" / "live2dcubismcore.js").is_file()
+        if target_sdk_path is not None else None
+    )
+    default_web_support = bool(builder.sdk_manager.live2d_support_status().get("web"))
+    web_support_available = bool(target_web_runtime or default_web_support)
+
+    stripped_video_count = len(videos) if legacy_web_packaging else 0
+    stripped_video_bytes = sum(size for _, size in videos) if legacy_web_packaging else 0
+    video_bytes = sum(size for _, size in videos)
+
+    linux_runtime_dir = (root / "lib" / "linux-x86_64").is_dir()
+    launch_scripts = sorted(p.name for p in root.glob("*.sh") if p.is_file())
+    windows_only_plugins = sum(1 for p in native_plugins if p.lower().endswith((".dll", ".pyd")))
+
+    findings: list[dict] = []
+    risk_level = "low"
+
+    def raise_risk(level: str) -> None:
+        nonlocal risk_level
+        order = {"low": 0, "moderate": 1, "high": 2, "incompatible": 3}
+        if order[level] > order[risk_level]:
+            risk_level = level
+
+    if native_plugins:
+        risk_level = "incompatible"
+        findings.append({
+            "level": "incompatible",
+            "code": "native-plugins",
+            "title": f"{len(native_plugins)} native code plugin(s) cannot run in a browser",
+            "detail": (
+                "Found .pyd/.dll/.so libraries inside game/ (for example "
+                f"{native_plugins[0]}). WebAssembly builds cannot load native extensions."
+            ),
+        })
+
+    if legacy_web_packaging and videos:
+        uses_movie = len(movie_api_files) > 0
+        level = "high" if uses_movie or len(videos) >= 20 else "moderate"
+        raise_risk(level)
+        findings.append({
+            "level": level,
+            "code": "legacy-video-stripped",
+            "title": f"{len(videos)} video file(s) ({_safe_gb(video_bytes)}) are stripped by legacy web packaging",
+            "detail": (
+                f"The target SDK ({target_release}) uses the legacy RenPyWeb packager, which omits "
+                f"video files from the web package ({stripped_video_count} files, {_safe_gb(stripped_video_bytes)}). "
+                + (
+                    f"Scripts reference Ren'Py movie playback in {len(movie_api_files)} file(s) "
+                    f"(e.g. {movie_api_files[0]}), so video scenes will fail or skip unexpectedly. "
+                    if uses_movie else ""
+                )
+                + "Ren'Py 7.4 web cannot play these bundled videos."
+            ),
+        })
+    elif not legacy_web_packaging and movie_api_files and videos:
+        findings.append({
+            "level": "low",
+            "code": "movie-playback-unverified",
+            "title": f"Scripts reference movie playback in {len(movie_api_files)} file(s)",
+            "detail": "Browser video codec support varies; verify video scenes in a browser after building.",
+        })
+
+    if externalized_images >= 3000 and len(hook_files) >= 5:
+        raise_risk("high")
+        findings.append({
+            "level": "high",
+            "code": "hooks-with-progressive-images",
+            "title": "Custom character/display hooks combined with heavy progressive image loading",
+            "detail": (
+                f"{len(hook_files)} script(s) hook character/display behavior and "
+                f"{externalized_images:,} images (~{_safe_gb(externalized_image_bytes)}) are marked for "
+                "progressive download. Custom rendering hooks can receive image placeholders or unexpected "
+                "surface sizes while assets stream in."
+            ),
+        })
+    elif externalized_images >= 2500:
+        raise_risk("moderate")
+        findings.append({
+            "level": "moderate",
+            "code": "heavy-progressive-images",
+            "title": f"{externalized_images:,} images externalized for progressive download",
+            "detail": (
+                f"About {_safe_gb(externalized_image_bytes)} of images (~{externalized_images:,} files) are fetched "
+                "on demand instead of being bundled in game.data. Large scenes may show placeholders on slow connections."
+            ),
+        })
+
+    if hook_files and externalized_images < 3000:
+        raise_risk("moderate")
+        findings.append({
+            "level": "moderate",
+            "code": "engine-hooks",
+            "title": f"{len(hook_files)} script(s) appear to override Ren'Py character/display internals",
+            "detail": (
+                f"Examples: {', '.join(hook_files[:3])}. Engine monkey-patching that depends on desktop SDL "
+                "behavior can misbehave under the web renderer."
+            ),
+        })
+    elif hook_files:
+        findings.append({
+            "level": "moderate",
+            "code": "engine-hooks",
+            "title": f"{len(hook_files)} script(s) appear to override Ren'Py character/display internals",
+            "detail": f"Examples: {', '.join(hook_files[:3])}.",
+        })
+
+    for code, label, items in (
+        ("ctypes", "ctypes (native FFI calls)", ctypes_files),
+        ("subprocess", "subprocess / shell execution", subprocess_files),
+        ("raw-socket", "raw TCP/UDP sockets", socket_files),
+    ):
+        if items:
+            raise_risk("high")
+            findings.append({
+                "level": "high",
+                "code": code,
+                "title": f"Scripts reference {label} in {len(items)} file(s)",
+                "detail": (
+                    f"Example: {items[0]}. Browsers do not provide this capability to WebAssembly games; "
+                    "execution will fail if this code path runs."
+                ),
+            })
+
+    if thread_files:
+        raise_risk("moderate")
+        findings.append({
+            "level": "moderate",
+            "code": "threading",
+            "title": f"Scripts reference threads in {len(thread_files)} file(s)",
+            "detail": f"Example: {thread_files[0]}. Threading support in browsers is restricted and timing differs.",
+        })
+
+    if live2d_models:
+        if target_sdk_path is not None and not web_support_available:
+            raise_risk("high")
+            findings.append({
+                "level": "high",
+                "code": "live2d-runtime-missing",
+                "title": f"Live2D models found ({live2d_models}) but web Cubism runtime is missing",
+                "detail": (
+                    "Neither the target SDK nor the server's default SDK has lib/web/live2dcubismcore.js. "
+                    "Upload the Cubism Web SDK on the admin Dashboard before building."
+                ),
+            })
+        else:
+            raise_risk("moderate")
+            findings.append({
+                "level": "moderate",
+                "code": "live2d-models",
+                "title": f"Live2D content detected ({live2d_models} model file(s))",
+                "detail": (
+                    "Web Cubism runtime support is available and will be bundled."
+                    if web_support_available else
+                    "Target SDK is not cached yet; install web Live2D support so models can render."
+                ),
+            })
+
+    for issue in patch_errors:
+        raise_risk("high")
+        findings.append({
+            "level": "high",
+            "code": "patch-files-invalid",
+            "title": "Enabled patch files failed integrity checks",
+            "detail": issue,
+        })
+    for issue in archive_errors[:10]:
+        raise_risk("moderate")
+        findings.append({
+            "level": "moderate",
+            "code": "archive-unreadable",
+            "title": "A game archive could not be indexed",
+            "detail": issue,
+        })
+    if invalid_rule_count:
+        findings.append({
+            "level": "moderate",
+            "code": "invalid-progressive-rules",
+            "title": f"{invalid_rule_count} malformed line(s) in progressive_download.txt",
+            "detail": "Invalid progressive_download.txt lines can abort web packaging.",
+        })
+        raise_risk("moderate")
+
+    if not findings:
+        findings.append({
+            "level": "low",
+            "code": "no-static-red-flags",
+            "title": "No known static web-compatibility red flags found",
+            "detail": "Static checks cannot prove runtime compatibility; run target-SDK lint and test a web build.",
+        })
+
+    duration_ms = round((time.monotonic() - started) * 1000)
+    return {
+        "schemaVersion": 1,
+        "targetRelease": target_release,
+        "policy": policy,
+        "engineVersion": game_version,
+        "legacyWebPackaging": legacy_web_packaging,
+        "targetSdkCached": target_sdk_path is not None,
+        "riskLevel": risk_level,
+        "findings": findings,
+        "counts": {
+            "archives": archive_count,
+            "scripts": len(ordered_scripts),
+            "images": image_count,
+            "videos": len(videos),
+            "nativePlugins": len(native_plugins),
+            "live2dModels": live2d_models,
+        },
+        "checks": {
+            "nativePlugins": {
+                "count": len(native_plugins),
+                "sizeBytes": native_plugin_bytes,
+                "examples": native_plugins[:MAX_ISSUE_EXAMPLES],
+            },
+            "video": {
+                "count": len(videos),
+                "videoBytes": video_bytes,
+                "strippedCount": stripped_video_count,
+                "strippedBytes": stripped_video_bytes,
+                "usesMovieApi": len(movie_api_files) > 0,
+                "movieApiFileCount": len(movie_api_files),
+                "examples": [p for p, _ in videos[:10]],
+            },
+            "live2d": {
+                "modelCount": live2d_models,
+                "targetWebRuntime": target_web_runtime,
+                "defaultWebSupport": default_web_support,
+                "webSupportAvailable": web_support_available,
+            },
+            "engineHooks": {
+                "fileCount": len(hook_files),
+                "examples": hook_files[:MAX_ISSUE_EXAMPLES],
+            },
+            "nonBrowserApis": {
+                "ctypes": {"count": len(ctypes_files), "examples": ctypes_files[:10]},
+                "subprocess": {"count": len(subprocess_files), "examples": subprocess_files[:10]},
+                "socket": {"count": len(socket_files), "examples": socket_files[:10]},
+                "threading": {"count": len(thread_files), "examples": thread_files[:10]},
+            },
+            "progressive": {
+                "imageCount": image_count,
+                "imageBytes": image_bytes,
+                "externalizedImageCount": externalized_images,
+                "externalizedImageBytes": externalized_image_bytes,
+                "rulesSource": rules_source,
+                "invalidRuleCount": invalid_rule_count,
+            },
+            "patches": {
+                "appliedCount": len(applied_patches),
+                "applied": applied_patches,
+                "errorCount": len(patch_errors),
+            },
+        },
+        "nativeStream": {
+            "linuxRuntimeDir": linux_runtime_dir,
+            "launchScript": launch_scripts[0] if launch_scripts else None,
+            "windowsOnlyNativePlugins": windows_only_plugins,
+            "suitableForNativeStream": linux_runtime_dir,
+        },
+        "scanTruncated": scan_truncated,
+        "durationMs": duration_ms,
+    }
+
+
+def extract_overlay_archives(overlay: Path, work_dir: Path) -> int:
+    """Extract overlay .rpa symlinks safely into the owned overlay directory."""
+    archives = sorted(overlay.rglob("*.rpa"))
+    if not archives:
+        return 0
+    extract_root = work_dir / "rpa-extract"
+    count = 0
+    for number, archive in enumerate(archives, 1):
+        destination = extract_root / str(number)
+        destination.mkdir(parents=True, exist_ok=True)
+        reader = UnRPA(str(archive), verbosity=100, path=str(destination), mkdir=True)
+        reader.extract_files()
+        for dirpath, _dirnames, filenames in os.walk(destination):
+            rel_dir = Path(dirpath).relative_to(destination)
+            target_dir = archive.parent / rel_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for name in filenames:
+                target = target_dir / name
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                shutil.move(str(Path(dirpath) / name), str(target))
+        if archive.is_symlink() or archive.is_file():
+            archive.unlink()
+        shutil.rmtree(destination, ignore_errors=True)
+        count += 1
+    shutil.rmtree(extract_root, ignore_errors=True)
+    return count
+
+
+def prepare_preflight_overlay(builder, game_path: str, work_dir: Path, patches: list | None, game_id: str | None) -> Path:
+    """Create a disposable overlay matching the build's archive and patch layout."""
+    overlay = work_dir / "game-src"
+    create_source_overlay(game_path, overlay)
+    extract_overlay_archives(overlay, work_dir)
+    if patches:
+        if not game_id or not re.fullmatch(r"[a-f0-9]{32}", game_id):
+            raise ValueError("A valid gameId is required to apply enabled patches")
+        apply_patches(str(overlay), str(Path(builder.web_builds_path) / ".vnm-patches"), game_id, patches)
+    return overlay
