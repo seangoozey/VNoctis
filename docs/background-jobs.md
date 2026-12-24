@@ -1,14 +1,20 @@
-# Background imports and builds
+# Background imports, builds and SDK downloads
 
-Administrators can open **Jobs** from the navigation bar to follow imports and builds, reopen their logs, cancel processing, retry failures, or remove finished job records. The launcher also recovers its active build-log link from the game's stored job ID when reopened.
+Administrators can open **Jobs** from the navigation bar to follow imports, builds and SDK downloads, reopen their logs, cancel processing, retry failures, or remove finished job records. The launcher also recovers its active build-log link from the game's stored job ID when reopened.
 
 Local uploads return HTTP 202 after the complete archive is written and its job recorded. Keep the browser open until that acknowledgement; resumable uploads are not included. URL imports return a job ID immediately. Accepted extraction and build work continues after the overlay closes or the browser disconnects. The library refreshes when processing finishes. Returning to the library or default Jobs view retains the last loaded session data while fresh status is fetched; closing a view cancels its outstanding request. Hidden tabs skip job-list polling.
 
 Progress shows the current stage, elapsed time, download bytes when available, and activity in the log. Compression reports image counts in its output. Unknown-length stages do not display an invented overall percentage or completion estimate.
 
+## SDK prerequisites and cache
+
+A build page reports the detected full Ren'Py engine version, the required downloadable `major.minor.patch` release, and whether that release is configured, cached, missing or preparing. The fourth engine build number is informational and does not select a separate download. Starting a build with a missing SDK creates or reuses a dedicated SDK job before the build in the durable FIFO; **Prepare SDK** starts the same job without a build. The build records its prerequisite job ID and refuses worker delegation if preparation did not complete. SDK downloads can be cancelled and retried independently.
+
+Official SDK and web archives are extracted into temporary directories and installed atomically beneath `/renpy-sdk/.vnm-sdk-versions/<release>`. Builds select only configured or completely cached SDKs; they never download an SDK inline or silently substitute a different release. The admin dashboard lists cached full versions, disk usage and active use. **Remove cached SDK** requires confirmation and leaves playable game builds untouched. A future build may download the release again. The configured fallback and releases used by builds or downloads cannot be removed.
+
 ## Storage and recovery
 
-- SQLite `WorkJob` records persist import and build identity, stage, timestamps and errors. Existing `BuildJob` records remain supported; the latest 200 are added to Jobs when upgrading.
+- SQLite `WorkJob` records persist import, build and SDK identity, stage, timestamps and errors. Existing `BuildJob` records remain supported; the latest 200 are added to Jobs when upgrading.
 - Uploaded archives use `/data/import-jobs/<job-id>` by default, configurable with `JOB_STORAGE_PATH`. Successful imports remove their staged upload. Failed uploads remain available for retry until their job is removed. An upload referenced by another pending or failed retry is retained.
 - Outer archive extraction uses `/games/.vnm-staging/<job-id>`. Paths, links, encrypted archives, extraction limits and available space are checked before publication. Completed imports reserve their destination exclusively and do not overwrite an existing game.
 - Builder queue records use `/web-builds/.vnm-jobs`. Queued builds survive restart. Worker reconciliation runs independently of long imports, so a lost completion callback can still be recovered while extraction is running. Interrupted subprocesses become failed jobs that can be retried; arbitrary mid-process execution is not resumed.
@@ -19,7 +25,7 @@ Progress shows the current stage, elapsed time, download bytes when available, a
 
 Logs persist at `/web-builds/logs/<job-id>.log`. Authenticated byte-cursor reads resume after disconnection and preserve partial lines and UTF-8 characters. The viewer shows the latest 5,000 nonempty lines; **Download full log** includes the complete file. Job records and logs remain until an administrator chooses **Remove job**. This removes the record, log and unneeded staged upload while retaining the game and playable build. Removing a game from the library does not remove a job's retained log.
 
-The API serializes import work, and the builder retains its configured `BUILD_CONCURRENCY` limit. This change separates processing from HTTP request lifetimes and makes it observable and recoverable. Extraction parallelism and SDK packaging speed improvements require separate measurement.
+The API serializes import and SDK preparation work, and the builder retains its configured `BUILD_CONCURRENCY` limit. This change separates processing from HTTP request lifetimes and makes it observable and recoverable. Extraction parallelism and SDK packaging speed improvements require separate measurement.
 
 ## Asset compression and rebuilds
 

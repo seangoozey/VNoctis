@@ -48,6 +48,16 @@ export default async function jobsRoutes(app) {
       const result = await app.inject({ method: 'DELETE', url: `/api/v1/build/${job.id}`, headers: { authorization: request.headers.authorization } });
       return reply.code(result.statusCode).send(result.json());
     }
+    if (job.kind === 'sdk' && job.status === 'running') {
+      try {
+        const response = await fetch(`${process.env.BUILDER_URL || 'http://vnm-builder:3002'}/sdk/prepare/${job.id}`, {
+          method: 'DELETE', signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok && response.status !== 404) return reply.code(409).send({ message: 'SDK download could not be cancelled. Refresh its status.' });
+      } catch {
+        return reply.code(503).send({ message: 'Build worker is unreachable. SDK cancellation was not confirmed.' });
+      }
+    }
     if (!await app.jobRunner.cancel(job.id)) return reply.code(409).send({ message: 'Job is finished or publication is completing.' });
     return { cancelled: true };
   });
@@ -59,6 +69,11 @@ export default async function jobsRoutes(app) {
     if (source.kind === 'build') {
       const result = await app.inject({ method: 'POST', url: `/api/v1/build/${source.gameId}`, headers: { authorization: request.headers.authorization }, payload: input });
       return reply.code(result.statusCode).send(result.json());
+    }
+    if (source.kind === 'sdk') {
+      const job = await app.jobRunner.create({ kind: 'sdk', ownerId: request.user.userId, gameId: source.gameId, title: source.title, input });
+      app.jobRunner.wake();
+      return reply.code(202).send({ jobId: job.id, status: 'queued' });
     }
     // Upload archives belong to their original job and are retained for retry.
     if (source.result) input.publishedResult = JSON.parse(source.result);

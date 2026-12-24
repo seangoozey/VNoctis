@@ -1,3 +1,4 @@
+import { prepareGameSdk } from '../services/sdkJobs.js';
 
 /**
  * Build management route plugin.
@@ -18,10 +19,11 @@ export default async function buildRoutes(fastify) {
    * Queue a web build for a game:
    *  1. Find game (404 if not found)
    *  2. Check if already building (409 if so)
-   *  3. Create BuildJob record with status 'queued'
-   *  4. Update game buildStatus to 'queued'
-   *  5. POST to vnm-builder to enqueue the build
-   *  6. Return 202 { jobId, status: 'queued' }
+   *  3. Create or reuse any required SDK preparation job
+   *  4. Create BuildJob and WorkJob records with status 'queued'
+   *  5. Update game buildStatus to 'queued'
+   *  6. Wake the durable FIFO, which delegates after SDK preparation
+   *  7. Return 202 { jobId, sdkJobId, status: 'queued' }
    */
   fastify.post('/build/:gameId', async (request, reply) => {
     const { gameId } = request.params;
@@ -31,6 +33,9 @@ export default async function buildRoutes(fastify) {
     const compressAssets = request.body?.compressAssets !== false;
     const forceRecompress = request.body?.forceRecompress === true;
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
+    if (['queued', 'building'].includes(game.buildStatus)) return reply.code(409).send({ message: 'Build already in progress.' });
+    const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId);
+    const sdkJobId = sdkPreparation.job?.id || null;
     const buildJob = await fastify.prisma.$transaction(async tx => {
       const job = await tx.buildJob.create({ data: { gameId } });
       const claimed = await tx.game.updateMany({ where: { id: gameId, patchRevision: game.patchRevision, buildStatus: { notIn: ['queued', 'building'] } },
@@ -39,12 +44,12 @@ export default async function buildRoutes(fastify) {
       const installedPatches = await tx.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } });
       const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
       await tx.workJob.create({ data: { id: job.id, kind: 'build', ownerId: request.user?.userId, gameId,
-        title: game.vndbTitle || game.extractedTitle, input: JSON.stringify({ compressAssets, forceRecompress, patches, patchRevision: game.patchRevision }) } });
+        title: game.vndbTitle || game.extractedTitle, input: JSON.stringify({ compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, ...(sdkJobId ? { sdkJobId } : {}) }) } });
       return job;
     });
     await fastify.jobRunner.log(buildJob.id, '[queued] Build accepted. Preparation continues in the background.');
     fastify.jobRunner.wake();
-    return reply.code(202).send({ jobId: buildJob.id, status: 'queued' });
+    return reply.code(202).send({ jobId: buildJob.id, status: 'queued', sdkJobId });
   });
 
   /**
@@ -243,7 +248,7 @@ export default async function buildRoutes(fastify) {
     const work = await fastify.prisma.workJob.findUnique({ where: { id: jobId } });
     if (work?.stage === 'publishing') return reply.code(409).send({ message: 'Build publication is finishing. Wait for its result.' });
     // During API preparation, abort the extraction process before touching the builder.
-    const preparing = work && !['builder-queued', 'unpacking-rpa', 'optimizing', 'packaging', 'publishing', 'building'].includes(work.stage);
+    const preparing = work && !['builder-queued', 'selecting-sdk', 'unpacking-rpa', 'optimizing', 'packaging', 'publishing', 'building'].includes(work.stage);
     try {
       if (!preparing) {
       const response = await fetch(`${BUILDER_URL}/build/${jobId}`, {

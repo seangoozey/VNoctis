@@ -14,6 +14,12 @@ export function registerBuildJobs(app) {
   app.jobRunner.register('build', async (job, input, context) => {
     const game = await app.prisma.game.findUnique({ where: { id: job.gameId } });
     if (!game || game.buildJobId !== job.id) throw new Error('Game removed or build superseded.');
+    if (input.sdkJobId) {
+      const sdkJob = await app.prisma.workJob.findUnique({ where: { id: input.sdkJobId } });
+      if (!sdkJob || sdkJob.kind !== 'sdk' || sdkJob.status !== 'done') {
+        throw new Error(`SDK preparation did not complete (${sdkJob?.status || 'missing'}). Retry the build to prepare the required SDK again.`);
+      }
+    }
     await context.progress({ stage: 'builder-queued' });
     await context.log('[queued] Waiting for the build worker.');
     let response;

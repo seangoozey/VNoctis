@@ -45,7 +45,7 @@ export function createJobRunner(app, { storage, logs, interval = 1000, reconcile
     lastReconcile = Date.now();
     try {
       const delegated = await app.prisma.workJob.findMany({ where: { kind: 'build', status: 'running',
-        stage: { in: ['builder-queued', 'unpacking-rpa', 'optimizing', 'packaging', 'publishing', 'building'] } } });
+        stage: { in: ['builder-queued', 'selecting-sdk', 'unpacking-rpa', 'optimizing', 'packaging', 'publishing', 'building'] } } });
       for (const job of delegated) {
         if (stopped) break;
         try {
@@ -116,7 +116,8 @@ export function createJobRunner(app, { storage, logs, interval = 1000, reconcile
       // Interrupted subprocesses cannot safely resume. Retain their archive and log for explicit retry.
       const interrupted = await app.prisma.workJob.findMany({ where: { status: 'running', OR: [
         { kind: 'import' },
-        { kind: 'build', stage: { notIn: ['builder-queued', 'unpacking-rpa', 'optimizing', 'packaging', 'publishing', 'building'] } },
+        { kind: 'sdk' },
+        { kind: 'build', stage: { notIn: ['builder-queued', 'selecting-sdk', 'unpacking-rpa', 'optimizing', 'packaging', 'publishing', 'building'] } },
       ] } });
       for (const job of interrupted) await fail(job, new Error('Processing was interrupted by an API restart. Retry to start this stage again.'));
       // Builder recovery must keep running even while an import occupies the FIFO.

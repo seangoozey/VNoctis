@@ -116,7 +116,17 @@ for downloads and the engine's generated files. Only the UI port is published.
 
 The builder downloads the configured Ren'Py SDK and web platform on first start
 (default `8.5.2`) into `${VNM_ROOT}/renpy-sdk`, mounted at `/renpy-sdk` in the
-container. A first build therefore needs network access and sufficient disk space.
+container. When a game includes a bundled `renpy/` engine with a different release,
+the build page reports its full engine version, required `major.minor.patch` release
+and cache state. **Prepare SDK** or **Start Build** creates a dedicated, persistent
+SDK download job; the build starts only after that job succeeds. Matching SDKs are
+cached side by side under `${VNM_ROOT}/renpy-sdk/.vnm-sdk-versions/` instead of
+loading game scripts with an incompatible release. Games without detectable engine
+versions continue to use the configured SDK. The first build of each additional
+release therefore needs network access and sufficient disk space; later builds
+reuse the cached SDK. Administrators can inspect release sizes and active use under
+**Dashboard → Ren’Py SDK cache**, or remove an unused cached release without touching
+playable game builds. The configured fallback and SDKs in use cannot be removed.
 
 ### Configure
 

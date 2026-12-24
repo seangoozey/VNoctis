@@ -1,0 +1,256 @@
+import io
+import os
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from builder import RenPyBuilder
+from sdk_manager import (
+    RenPySDKManager,
+    SDKInUseError,
+    SDKNotCachedError,
+    SDKPreparationCancelled,
+    detect_renpy_version,
+    release_version,
+)
+
+
+def write_version(root, version):
+    engine = root / "renpy"
+    engine.mkdir(parents=True, exist_ok=True)
+    (engine / "__init__.py").write_text(f'version = "{version}"\n', encoding="utf-8")
+
+
+def make_usable_sdk(root, version):
+    (root / "web").mkdir(parents=True, exist_ok=True)
+    (root / "web/index.html").write_text("web", encoding="utf-8")
+    (root / "renpy.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    write_version(root, version)
+
+
+def make_sdk_archive(path, release):
+    files = {
+        "renpy.sh": b"#!/bin/sh\n",
+        "renpy/__init__.py": f'version = "{release}.26112614"\n'.encode(),
+        "launcher/game/web.rpy": b"# launcher\n",
+    }
+    with tarfile.open(path, "w:bz2") as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(f"renpy-{release}-sdk/{name}")
+            info.size = len(data)
+            info.mode = 0o755 if name == "renpy.sh" else 0o644
+            archive.addfile(info, io.BytesIO(data))
+
+
+def make_web_archive(path, release):
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"renpy-{release}-web/index.html", "original")
+        archive.writestr(f"renpy-{release}-web/renpy.js", "runtime")
+
+
+class VersionDetectionTests(unittest.TestCase):
+    def test_display_version_and_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_version(root, "8.6.2.26112614")
+            self.assertEqual(detect_renpy_version(root), "8.6.2.26112614")
+            self.assertEqual(release_version(detect_renpy_version(root)), "8.6.2")
+
+    def test_tuple_and_vc_version_fallbacks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = root / "renpy"
+            engine.mkdir()
+            (engine / "__init__.py").write_text("version_tuple = (7, 8, 1, 25010101)\n")
+            self.assertEqual(detect_renpy_version(root), "7.8.1.25010101")
+            (engine / "__init__.py").unlink()
+            (engine / "vc_version.py").write_text("vc_version = 8020000\n")
+            self.assertEqual(detect_renpy_version(root), "8.2.0")
+            self.assertEqual(release_version("unknown"), None)
+
+
+class SDKCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.default = self.root / "default"
+        make_usable_sdk(self.default, "8.5.2.26010301")
+        (self.default / "web/index.html").write_text("custom index")
+        (self.default / "web/web-presplash.webp").write_bytes(b"custom image")
+        self.manager = RenPySDKManager(self.default, "8.5.2.26010301")
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def fake_download(self, downloads):
+        def download(url, destination, cancel_event=None):
+            downloads.append(url)
+            release = url.rsplit("/", 1)[0].rsplit("/", 1)[-1]
+            if url.endswith("-sdk.tar.bz2"):
+                make_sdk_archive(destination, release)
+            else:
+                make_web_archive(destination, release)
+        return download
+
+    def test_install_is_complete_cached_and_uses_custom_web_shell(self):
+        downloads = []
+        with patch.object(self.manager, "_download", side_effect=self.fake_download(downloads)):
+            installed = self.manager.ensure("8.6.2")
+            self.assertEqual(installed, self.default / ".vnm-sdk-versions/8.6.2")
+            if os.name != "nt":
+                self.assertTrue((installed / "renpy.sh").stat().st_mode & 0o111)
+            self.assertEqual((installed / "web/index.html").read_text(), "custom index")
+            self.assertEqual((installed / "web/renpy.js").read_text(), "runtime")
+            self.assertEqual(detect_renpy_version(installed), "8.6.2.26112614")
+            self.assertEqual(self.manager.ensure("8.6.2"), installed)
+        self.assertEqual(len(downloads), 2)
+        self.assertFalse((installed / "sdk.tar.bz2").exists())
+        self.assertFalse((installed / "web.zip").exists())
+
+    def test_failed_install_leaves_no_apparent_cache(self):
+        with patch.object(self.manager, "_download", side_effect=OSError("offline")):
+            with self.assertRaisesRegex(RuntimeError, "8.6.2.*offline"):
+                self.manager.ensure("8.6.2")
+        self.assertFalse((self.manager.cache_root / "8.6.2").exists())
+        self.assertEqual(list(self.manager.cache_root.glob(".8.6.2-*")), [])
+        self.assertFalse(self.manager.in_use("8.6.2"))
+
+    def test_invalid_release_cannot_escape_cache(self):
+        with self.assertRaises(ValueError):
+            self.manager.ensure("../8.6.2")
+
+    def test_cache_listing_reports_versions_and_disk_usage(self):
+        default_size = self.manager.list_cached()[0]["sizeBytes"]
+        with patch.object(self.manager, "_download", side_effect=self.fake_download([])):
+            installed = self.manager.ensure("8.6.2")
+        entries = self.manager.list_cached()
+        self.assertEqual([entry["release"] for entry in entries], ["8.5.2", "8.6.2"])
+        self.assertEqual(entries[0]["version"], "8.5.2.26010301")
+        self.assertEqual(entries[0]["sizeBytes"], default_size)
+        self.assertTrue(entries[0]["isDefault"])
+        self.assertFalse(entries[0]["removable"])
+        self.assertEqual(entries[1]["version"], "8.6.2.26112614")
+        self.assertEqual(entries[1]["path"], str(installed))
+        self.assertGreater(entries[1]["sizeBytes"], 0)
+        self.assertTrue(entries[1]["removable"])
+
+    def test_removal_protects_default_and_acquired_sdk(self):
+        with patch.object(self.manager, "_download", side_effect=self.fake_download([])):
+            installed = self.manager.ensure("8.6.2")
+        with self.assertRaises(SDKInUseError):
+            self.manager.remove("8.5.2")
+        self.manager.acquire(installed)
+        with self.assertRaises(SDKInUseError):
+            self.manager.remove("8.6.2")
+        self.assertTrue(self.manager.in_use("8.6.2"))
+        self.manager.release(installed)
+        self.assertFalse(self.manager.in_use("8.6.2"))
+        self.assertTrue(self.manager.remove("8.6.2"))
+        self.assertIsNone(self.manager.cached("8.6.2"))
+        self.assertFalse(self.manager.remove("8.6.2"))
+
+    def test_active_download_is_protected_from_removal(self):
+        started = threading.Event()
+        proceed = threading.Event()
+        fake = self.fake_download([])
+
+        def blocking_download(url, destination, cancel_event=None):
+            started.set()
+            self.assertTrue(proceed.wait(5))
+            fake(url, destination, cancel_event)
+
+        errors = []
+        def prepare():
+            try:
+                with patch.object(self.manager, "_download", side_effect=blocking_download):
+                    self.manager.ensure("8.6.2")
+            except Exception as exc:  # Propagate thread failures to the test.
+                errors.append(exc)
+
+        thread = threading.Thread(target=prepare)
+        thread.start()
+        self.assertTrue(started.wait(5))
+        with self.assertRaises(SDKInUseError):
+            self.manager.remove("8.6.2")
+        proceed.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(self.manager.cached("8.6.2"))
+
+    def test_cancellation_cleans_temporary_files_and_usage(self):
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(SDKPreparationCancelled):
+            self.manager.ensure("8.6.2", cancel)
+        self.assertFalse(self.manager.in_use("8.6.2"))
+        self.assertFalse((self.manager.cache_root / "8.6.2").exists())
+        self.assertEqual(list(self.manager.cache_root.glob(".8.6.2-*")), [])
+
+
+class SDKSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.default = self.root / "default"
+        make_usable_sdk(self.default, "8.5.2.26010301")
+        self.builder = RenPyBuilder(self.default, self.root / "games", self.root / "builds", "http://unused")
+        self.game = self.root / "games/game"
+        (self.game / "game").mkdir(parents=True)
+        self.lines = []
+
+    async def asyncTearDown(self):
+        self.temporary.cleanup()
+
+    async def log(self, line):
+        self.lines.append(line)
+
+    async def test_newer_game_uses_matching_cached_sdk(self):
+        write_version(self.game, "8.6.2.26112614")
+        matching = self.default / ".vnm-sdk-versions/8.6.2"
+        make_usable_sdk(matching, "8.6.2.26112614")
+        with patch.object(self.builder.sdk_manager, "ensure") as ensure:
+            path, version = await self.builder._select_sdk(str(self.game), self.log)
+        ensure.assert_not_called()
+        self.assertEqual(path, matching)
+        self.assertEqual(version, "8.6.2.26112614")
+        self.assertTrue(any("Using cached matching" in line for line in self.lines))
+        self.assertEqual(self.builder.game_sdk_status(str(self.game))["status"], "cached")
+
+    async def test_newer_game_without_cache_fails_instead_of_downloading(self):
+        write_version(self.game, "8.6.2.26112614")
+        with patch.object(self.builder.sdk_manager, "ensure") as ensure:
+            with self.assertRaisesRegex(SDKNotCachedError, "8.6.2 is not cached"):
+                await self.builder._select_sdk(str(self.game), self.log)
+        ensure.assert_not_called()
+        status = self.builder.game_sdk_status(str(self.game))
+        self.assertEqual(status["gameVersion"], "8.6.2.26112614")
+        self.assertEqual(status["release"], "8.6.2")
+        self.assertEqual(status["status"], "missing")
+        self.assertFalse(status["cached"])
+
+    async def test_same_release_keeps_configured_sdk(self):
+        write_version(self.game, "8.5.2.99999999")
+        with patch.object(self.builder.sdk_manager, "ensure") as ensure:
+            path, version = await self.builder._select_sdk(str(self.game), self.log)
+        ensure.assert_not_called()
+        self.assertEqual((path, version), (self.default, "8.5.2.26010301"))
+        self.assertEqual(self.builder.game_sdk_status(str(self.game))["status"], "configured")
+
+    async def test_unversioned_game_uses_configured_fallback(self):
+        with patch.object(self.builder.sdk_manager, "ensure") as ensure:
+            path, version = await self.builder._select_sdk(str(self.game), self.log)
+        ensure.assert_not_called()
+        self.assertEqual((path, version), (self.default, "8.5.2.26010301"))
+        self.assertTrue(any("not detected" in line for line in self.lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

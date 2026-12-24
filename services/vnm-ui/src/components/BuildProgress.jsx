@@ -3,6 +3,7 @@ import useBuildLog from '../hooks/useBuildLog';
 import StarBackground from './StarBackground';
 import { stageLabels } from '../utils/jobLog';
 import CompressionOptions from './CompressionOptions';
+import GameSdkStatus from './GameSdkStatus';
 
 /**
  * Renders the appropriate build-state UI for a game that is not yet
@@ -77,7 +78,7 @@ function NotBuiltCard({ gameId, title, onBuild, onMarkPlayable }) {
   };
 
   return (
-    <div className="bg-gray-800/80 backdrop-blur-md border border-white/10 rounded-xl p-8 shadow-lg max-w-md w-full text-center">
+    <div className="bg-gray-800/80 backdrop-blur-md border border-white/10 rounded-xl p-8 shadow-lg max-w-xl w-full text-center">
       {/* Play icon */}
       <svg
         className="w-16 h-16 text-blue-400 mx-auto mb-5"
@@ -98,7 +99,10 @@ function NotBuiltCard({ gameId, title, onBuild, onMarkPlayable }) {
         This game hasn&rsquo;t been built for web play yet.
       </p>
 
-      <CompressionOptions gameId={gameId} onChange={setBuildOptions} dark />
+      <div className="grid gap-4 sm:grid-cols-2 sm:gap-5">
+        <CompressionOptions gameId={gameId} onChange={setBuildOptions} dark />
+        <GameSdkStatus gameId={gameId} />
+      </div>
 
       <div className="flex flex-col items-center gap-3">
         <button
@@ -324,7 +328,7 @@ function StaleCard({ gameId, title, onBuild, onPlayAnyway }) {
   const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, ready: false });
 
   return (
-    <div className="bg-gray-800/80 backdrop-blur-md border border-white/10 rounded-xl p-8 shadow-lg max-w-md w-full text-center">
+    <div className="bg-gray-800/80 backdrop-blur-md border border-white/10 rounded-xl p-8 shadow-lg max-w-xl w-full text-center">
       {/* Warning icon */}
       <svg
         className="w-14 h-14 text-yellow-400 mx-auto mb-4"
@@ -345,7 +349,10 @@ function StaleCard({ gameId, title, onBuild, onPlayAnyway }) {
         Source files have changed since the last build.
       </p>
 
-      <CompressionOptions gameId={gameId} onChange={setBuildOptions} dark />
+      <div className="grid gap-4 sm:grid-cols-2 sm:gap-5">
+        <CompressionOptions gameId={gameId} onChange={setBuildOptions} dark />
+        <GameSdkStatus gameId={gameId} />
+      </div>
 
       <div className="flex items-center justify-center gap-3">
         <button

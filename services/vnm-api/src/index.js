@@ -26,8 +26,10 @@ import usersRoutes from './routes/users.js';
 import settingsRoutes from './routes/settings.js';
 import publishRoutes from './routes/publish.js';
 import jobsRoutes from './routes/jobs.js';
+import sdkRoutes from './routes/sdk.js';
 import { createJobRunner } from './services/jobRunner.js';
 import { registerBuildJobs } from './services/buildJobs.js';
+import { registerSdkJobs } from './services/sdkJobs.js';
 import { scanGamesDirectory } from './services/scanner.js';
 import { VNDBClient } from './services/vndbClient.js';
 import { SteamClient } from './services/steamClient.js';
@@ -199,12 +201,14 @@ fastify.decorate('jobRunner', createJobRunner(fastify, {
   logs: process.env.WEB_BUILDS_PATH || '/web-builds',
 }));
 registerBuildJobs(fastify);
+registerSdkJobs(fastify);
 fastify.addHook('onReady', () => fastify.jobRunner.start());
 fastify.addHook('onClose', () => fastify.jobRunner.stop());
 await fastify.register(jobsRoutes, { prefix: '/api/v1' });
 await fastify.register(healthRoutes, { prefix: '/api/v1' });
 await fastify.register(libraryRoutes, { prefix: '/api/v1' });
 await fastify.register(buildRoutes, { prefix: '/api/v1' });
+await fastify.register(sdkRoutes, { prefix: '/api/v1' });
 await fastify.register(patchRoutes, { prefix: '/api/v1' });
 await fastify.register(metadataRoutes, { prefix: '/api/v1' });
 await fastify.register(coversRoutes, { prefix: '/api/v1' });
@@ -280,6 +284,7 @@ fastify.addHook('onRequest', async (request, reply) => {
     // Admin-only routes
     const isAdminRoute =
       url.startsWith('/api/v1/jobs') ||
+      url.startsWith('/api/v1/sdk') ||
       /^\/api\/v1\/build\/[^/]+\/log/.test(url) ||
       url.startsWith('/api/v1/users') ||
       url.startsWith('/api/v1/library/scan') ||

@@ -9,7 +9,9 @@ Exposes a FastAPI application with:
 
 import asyncio
 import os
+import re
 import signal
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,9 +21,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from builder import RenPyBuilder
+from builder import RenPyBuilder, owned_file_work
 from build_queue import BuildQueue
 from logger import setup_logger
+from sdk_manager import SDKInUseError, SDKPreparationCancelled, release_version
 
 # ── Structured JSON Logging ────────────────────────────────
 logger = setup_logger("vnm-builder")
@@ -54,6 +57,9 @@ async def graceful_shutdown():
         # Cancel all active builds gracefully
         # Stop the build queue workers
         try:
+            if builder is not None:
+                for preparation in builder.sdk_preparations.values():
+                    preparation["cancel"].set()
             await build_queue.stop()
         except Exception as exc:
             logger.warning("Error stopping build queue: %s", exc)
@@ -117,7 +123,93 @@ class BuildAccepted(BaseModel):
     jobId: str
 
 
-# ── Routes ─────────────────────────────────────────────────
+class SDKPrepareRequest(BaseModel):
+    jobId: str
+    release: str
+
+
+# ── SDK inspection, preparation, and cache management ─────
+
+@app.get("/sdk/status")
+async def sdk_game_status(gamePath: str):
+    assert builder is not None
+    error = builder.validate_game_path(gamePath)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    return builder.game_sdk_status(gamePath)
+
+
+@app.get("/sdk")
+async def sdk_cache():
+    assert builder is not None
+    return {"items": await asyncio.to_thread(builder.sdk_manager.list_cached)}
+
+
+@app.delete("/sdk/{release}")
+async def remove_sdk(release: str):
+    assert builder is not None
+    try:
+        removed = await owned_file_work(builder.sdk_manager.remove, release)
+    except SDKInUseError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Ren'Py SDK {release} is not cached")
+    return {"removed": True, "release": release}
+
+
+@app.post("/sdk/prepare")
+async def prepare_sdk(body: SDKPrepareRequest):
+    assert builder is not None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", body.jobId):
+        raise HTTPException(status_code=400, detail="Invalid SDK job ID")
+    if release_version(body.release) != body.release:
+        raise HTTPException(status_code=400, detail="Invalid Ren'Py release")
+    if body.jobId in builder.sdk_preparations:
+        raise HTTPException(status_code=409, detail="SDK preparation is already running")
+
+    cancel = threading.Event()
+    task = asyncio.create_task(
+        owned_file_work(builder.sdk_manager.ensure, body.release, cancel),
+        name=f"sdk-prepare-{body.jobId}",
+    )
+    builder.sdk_preparations[body.jobId] = {
+        "task": task,
+        "cancel": cancel,
+        "release": body.release,
+    }
+    try:
+        path = await task
+        description = await asyncio.to_thread(
+            builder.sdk_manager.describe, path, body.release,
+        )
+        return {"status": "done", "jobId": body.jobId, "sdk": description}
+    except SDKPreparationCancelled as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except asyncio.CancelledError:
+        cancel.set()
+        try:
+            await task
+        finally:
+            raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        builder.sdk_preparations.pop(body.jobId, None)
+
+
+@app.delete("/sdk/prepare/{job_id}")
+async def cancel_sdk_preparation(job_id: str):
+    assert builder is not None
+    preparation = builder.sdk_preparations.get(job_id)
+    if preparation is None:
+        raise HTTPException(status_code=404, detail="SDK preparation is not running")
+    preparation["cancel"].set()
+    return {"status": "cancelling", "jobId": job_id}
+
+
+# ── Build routes ───────────────────────────────────────────
 
 
 @app.get("/health")

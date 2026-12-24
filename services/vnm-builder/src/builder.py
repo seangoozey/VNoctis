@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import re
 import shutil
 import signal
 import time
@@ -21,6 +20,9 @@ from build_storage import create_source_overlay, publish_build, materialize_muta
 from published_assets import write_assets
 from lazy_saves import prepare_lazy_saves, publish_lazy_marker
 from offline_manifest import write_offline_manifest
+from sdk_manager import (
+    RenPySDKManager, SDKNotCachedError, detect_renpy_version, release_version,
+)
 from startup import prepare_startup
 from startup_web import publish_startup_scheduler
 from logger import setup_logger
@@ -61,6 +63,8 @@ class RenPyBuilder:
         self.web_builds_path = Path(web_builds_path)
         self.api_url = api_url.rstrip("/")
         self.sdk_version = self._detect_sdk_version()
+        self.sdk_manager = RenPySDKManager(self.sdk_path, self.sdk_version)
+        self.sdk_preparations: dict[str, dict] = {}
         self.active_builds: dict[str, asyncio.subprocess.Process] = {}
         self._cancelled_jobs: set[str] = set()
         self.publishing_jobs: set[str] = set()
@@ -80,43 +84,8 @@ class RenPyBuilder:
     # ── SDK version detection ──────────────────────────────
 
     def _detect_sdk_version(self) -> str:
-        """Read SDK version from renpy/__init__.py or renpy/vc_version.py."""
-        candidates = [
-            self.sdk_path / "renpy" / "__init__.py",
-            self.sdk_path / "renpy" / "vc_version.py",
-        ]
-        for path in candidates:
-            if not path.is_file():
-                continue
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-
-                # Try version_tuple = (8, 2, 0)
-                m = re.search(
-                    r"version_tuple\s*=\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)",
-                    text,
-                )
-                if m:
-                    return f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
-
-                # Try version = "8.2.0"
-                m = re.search(r'version\s*=\s*["\']([0-9]+\.[0-9]+[^"\']*)["\']', text)
-                if m:
-                    return m.group(1)
-
-                # Try vc_version = 8020000
-                m = re.search(r"vc_version\s*=\s*(\d+)", text)
-                if m:
-                    val = int(m.group(1))
-                    major = val // 1_000_000
-                    minor = (val % 1_000_000) // 10_000
-                    patch = val % 10_000
-                    return f"{major}.{minor}.{patch}"
-            except Exception as exc:
-                logger.warning("Failed to read %s: %s", path, exc)
-
-        logger.warning("Could not detect Ren'Py SDK version at %s", self.sdk_path)
-        return "unknown"
+        """Read the configured SDK version without executing engine code."""
+        return detect_renpy_version(self.sdk_path) or "unknown"
 
     # ── SDK availability check ─────────────────────────────
 
@@ -124,19 +93,20 @@ class RenPyBuilder:
         """Return True if the SDK directory exists and contains a launcher."""
         return self._resolve_launcher() is not None
 
-    def _resolve_launcher(self) -> str | None:
-        """Return the absolute path to the Ren'Py launcher executable.
+    def _resolve_launcher(self, sdk_path: str | Path | None = None) -> str | None:
+        """Return the absolute path to a Ren'Py launcher executable.
 
         Returns the path to ``renpy.sh`` or ``renpy.py``, or *None* if no
-        usable launcher was found.
+        usable launcher was found. Defaults to the configured SDK.
         """
+        sdk = Path(sdk_path) if sdk_path is not None else self.sdk_path
         # Option 1: renpy.sh (Linux container — primary scenario)
-        sh_launcher = self.sdk_path / "renpy.sh"
+        sh_launcher = sdk / "renpy.sh"
         if sh_launcher.is_file():
             return str(sh_launcher)
 
         # Option 2: renpy.py as a fallback
-        py_launcher = self.sdk_path / "renpy.py"
+        py_launcher = sdk / "renpy.py"
         if py_launcher.is_file():
             return str(py_launcher)
 
@@ -156,6 +126,59 @@ class RenPyBuilder:
             return f"No 'game/' subdirectory found in {game_path}"
 
         return None
+
+    async def _select_sdk(self, game_path: str, log_fn) -> tuple[Path, str]:
+        """Choose an already prepared SDK matching the game's bundled release."""
+        game_version = detect_renpy_version(game_path)
+        game_release = release_version(game_version)
+        default_release = release_version(self.sdk_version)
+        if not game_release:
+            await log_fn(
+                "[vnm-builder] Game engine version not detected; "
+                f"using configured SDK {self.sdk_version}"
+            )
+            return self.sdk_path, self.sdk_version
+
+        await log_fn(f"[vnm-builder] Game engine: Ren'Py {game_version}")
+        if game_release == default_release:
+            return self.sdk_path, self.sdk_version
+
+        sdk_path = self.sdk_manager.cached(game_release)
+        if sdk_path is None:
+            raise SDKNotCachedError(
+                f"Ren'Py SDK {game_release} is not cached. "
+                "Complete its SDK preparation job before retrying the build."
+            )
+        sdk_version = detect_renpy_version(sdk_path) or game_release
+        await log_fn(f"[vnm-builder] Using cached matching SDK at {sdk_path}")
+        return sdk_path, sdk_version
+
+    def game_sdk_status(self, game_path: str) -> dict:
+        """Describe a game's engine requirement without changing the cache."""
+        game_version = detect_renpy_version(game_path)
+        game_release = release_version(game_version)
+        default_release = release_version(self.sdk_version)
+        if not game_release:
+            return {
+                "gameVersion": None,
+                "release": default_release,
+                "configuredVersion": self.sdk_version,
+                "status": "configured",
+                "cached": self.sdk_available(),
+            }
+        if game_release == default_release:
+            status = "configured"
+            cached = self.sdk_available()
+        else:
+            cached = self.sdk_manager.cached(game_release) is not None
+            status = "cached" if cached else "missing"
+        return {
+            "gameVersion": game_version,
+            "release": game_release,
+            "configuredVersion": self.sdk_version,
+            "status": status,
+            "cached": cached,
+        }
 
     # ── Helper: build env dict ─────────────────────────────
 
@@ -282,6 +305,8 @@ class RenPyBuilder:
         output_dir = staging_dir / "output"
         previous_dir = staging_dir / "previous"
         start_time = time.monotonic()
+        sdk_path: Path | None = None
+        sdk_acquired = False
 
         async def _log(line: str):
             """Write to log file and notify subscribers."""
@@ -292,21 +317,28 @@ class RenPyBuilder:
         try:
             await _log(f"[vnm-builder] Build started for job={job_id} game={game_id}")
             await _log(f"[vnm-builder] Game path: {game_path}")
-            await _log(f"[vnm-builder] SDK version: {self.sdk_version}")
+            await _log(f"[vnm-builder] Configured SDK version: {self.sdk_version}")
             logger.info("Build started job=%s game=%s path=%s", job_id, game_id, game_path)
 
             # Notify API: building
             await self._notify_api_status(job_id, "building")
 
+            # Select the SDK prepared by the API's dedicated SDK job.
+            await self._notify_api_status(job_id, "building", stage="selecting-sdk")
+            sdk_path, sdk_version = await self._select_sdk(game_path, _log)
+            self.sdk_manager.acquire(sdk_path)
+            sdk_acquired = True
+            await _log(f"[vnm-builder] Build SDK version: {sdk_version}")
+
             # ── Resolve launcher ────────────────────────────
-            launcher = self._resolve_launcher()
+            launcher = self._resolve_launcher(sdk_path)
             if launcher is None:
                 raise RuntimeError(
-                    f"Ren'Py SDK not found or not usable at {self.sdk_path}"
+                    f"Ren'Py SDK not found or not usable at {sdk_path}"
                 )
 
             env = self._build_env()
-            env["RENPY_LAUNCHER_DIR"] = str(self.sdk_path)
+            env["RENPY_LAUNCHER_DIR"] = str(sdk_path)
 
             # Keep the previous playable build until replacement output validates.
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -364,7 +396,7 @@ class RenPyBuilder:
                     "[vnm-builder] Compatibility: preserving native images/ asset lookup fallback"
                 )
 
-            adapted_imports = await owned_file_work(adapt_legacy_urlopen_imports, build_source, self.sdk_version)
+            adapted_imports = await owned_file_work(adapt_legacy_urlopen_imports, build_source, sdk_version)
             for script in adapted_imports:
                 await _log(
                     f"[vnm-builder] Compatibility: {script}: urllib2.urlopen import "
@@ -372,9 +404,9 @@ class RenPyBuilder:
                 )
 
             metadata_file = await owned_file_work(prepare_save_metadata, build_source)
-            lazy_saves = await owned_file_work(prepare_lazy_saves, build_source, self.sdk_path)
+            lazy_saves = await owned_file_work(prepare_lazy_saves, build_source, sdk_path)
             await _log('[vnm-builder] Lazy save adapter: ' + ('pinned SDK supported' if lazy_saves else 'complete hydration fallback'))
-            startup = await owned_file_work(prepare_startup, build_source, self.sdk_path)
+            startup = await owned_file_work(prepare_startup, build_source, sdk_path)
             env["VNM_SAVE_METADATA"] = str(metadata_file)
 
             # ── Write progressive_download.txt for web build ──
@@ -406,11 +438,11 @@ class RenPyBuilder:
             # ── web_build via launcher ───────────────────────
             await _log("[vnm-builder] Building web distribution via web_build...")
             await self._notify_api_status(job_id, "building", stage="packaging")
-            launcher_path = os.path.join(str(self.sdk_path), 'launcher')
+            launcher_path = os.path.join(str(sdk_path), 'launcher')
 
             build_cmd = [
-                launcher,           # renpy.sh path
-                launcher_path,      # /renpy-sdk/launcher as the basedir
+                launcher,           # selected renpy.sh path
+                launcher_path,      # selected SDK launcher as the basedir
                 'web_build',        # the web_build command
                 build_source,       # disposable overlay, with optional compression
                 '--destination',    # destination flag
@@ -423,7 +455,7 @@ class RenPyBuilder:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=env,
-                cwd=str(self.sdk_path),
+                cwd=str(sdk_path),
             )
             self.active_builds[job_id] = build_proc
 
@@ -519,6 +551,8 @@ class RenPyBuilder:
             raise
 
         finally:
+            if sdk_acquired and sdk_path is not None:
+                self.sdk_manager.release(sdk_path)
             was_cancelled = job_id in self._cancelled_jobs
             self._cancelled_jobs.discard(job_id)
             self.publishing_jobs.discard(job_id)

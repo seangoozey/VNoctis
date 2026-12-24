@@ -46,7 +46,7 @@ export default function Jobs() {
   }
   return <section className="max-w-6xl mx-auto p-4 sm:p-6">
     <h1 className="text-2xl font-bold mb-2">Jobs</h1>
-    <p className="text-gray-500 dark:text-gray-400 mb-6">Imports and builds continue on the server after upload acceptance. Unfinished browser uploads can be resumed by reselecting the archive in Import Game.</p>
+    <p className="text-gray-500 dark:text-gray-400 mb-6">Imports, builds and SDK downloads continue on the server after acceptance. Unfinished browser uploads can be resumed by reselecting the archive in Import Game.</p>
     <div className="flex gap-2 mb-4">{[false, true].map(value => <button key={String(value)} aria-pressed={activeOnly === value} onClick={() => { setActiveOnly(value); setOffset(0); }} className={`px-4 py-2 rounded-lg ${activeOnly === value ? 'bg-blue-600 text-white' : 'bg-gray-200 dark:bg-gray-700'}`}>{value ? 'In progress' : 'All jobs'}</button>)}</div>
     {error && <p role="alert" className="text-red-400 mb-4">{error}</p>}
     {!data.items.length && <p className="text-gray-500">No jobs yet.</p>}
@@ -55,7 +55,7 @@ export default function Jobs() {
       return <article key={job.id} className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4 flex flex-col sm:flex-row gap-4 sm:items-center">
         <div className="flex-1 min-w-0">
           <h2 className="font-semibold break-words">{job.title}</h2>
-          <p className="text-sm text-gray-500 dark:text-gray-400">{job.kind === 'build' ? 'Build' : 'Import'} · {stageLabels[job.stage] || job.stage} · {new Date(job.createdAt).toLocaleString()}</p>
+          <p className="text-sm text-gray-500 dark:text-gray-400">{job.kind === 'build' ? 'Build' : job.kind === 'sdk' ? 'SDK download' : 'Import'} · {stageLabels[job.stage] || job.stage} · {new Date(job.createdAt).toLocaleString()}</p>
           {job.startedAt && running && <p className="text-xs text-gray-500 mt-1">Elapsed: {Math.max(0, Math.floor((Date.now() - new Date(job.startedAt)) / 1000))} seconds</p>}
           {job.status === 'uploading' && <p className="text-xs text-gray-500 mt-1">Confirmed bytes are retained for 24 hours after progress. Resume from a browser with the original archive.</p>}
           {job.bytesTotal > 0 && <p className="text-sm mt-1">{(job.bytesDone / 1048576).toFixed(1)} MB{job.bytesTotal > 0 ? ` of ${(job.bytesTotal / 1048576).toFixed(1)} MB` : ''}</p>}

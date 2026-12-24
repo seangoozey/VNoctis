@@ -21,6 +21,8 @@ async function fixture(t) {
  const prisma=new PrismaClient({datasources:{db:{url:`file:${join(root,'test.db').replaceAll('\\','/')}`}}});
  process.env.WEB_BUILDS_PATH=root;
  const app=Fastify();app.decorate('prisma',prisma);app.decorate('jobRunner',{log:async()=>{},wake:()=>{}});
+ const originalFetch=globalThis.fetch;globalThis.fetch=async(input,init)=>String(input).includes('/sdk/status')?new Response(JSON.stringify({gameVersion:'8.5.2.26010301',release:'8.5.2',configuredVersion:'8.5.2.26010301',status:'configured',cached:true}),{status:200}):originalFetch(input,init);
+ t.after(()=>{globalThis.fetch=originalFetch;});
  app.addHook('onRequest',async request=>{request.user={role:request.headers['x-role']||'viewer'};});
  await app.register(multipart);await app.register(patchRoutes,{prefix:'/api/v1'});await app.register(buildRoutes,{prefix:'/api/v1'});await app.register(internalRoutes,{prefix:'/api/v1'});
  await mkdir(join(root,'source/game'),{recursive:true});await writeFile(join(root,'source/game/script.rpy'),'original');

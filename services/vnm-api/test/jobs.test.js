@@ -10,10 +10,13 @@ import multipart from '@fastify/multipart';
 import { PrismaClient } from '@prisma/client';
 import jobsRoutes from '../src/routes/jobs.js';
 import buildRoutes from '../src/routes/build.js';
+import sdkRoutes from '../src/routes/sdk.js';
 import internalRoutes from '../src/routes/internal.js';
 import importRoutes from '../src/routes/import.js';
 import libraryRoutes from '../src/routes/library.js';
 import { createJobRunner, jobFailureMessage } from '../src/services/jobRunner.js';
+import { registerBuildJobs } from '../src/services/buildJobs.js';
+import { registerSdkJobs } from '../src/services/sdkJobs.js';
 import { appendJobLog, readJobLog } from '../src/services/jobLogs.js';
 import { appendLogChunk } from '../../vnm-ui/src/utils/jobLog.js';
 
@@ -32,6 +35,14 @@ async function fixture(t) {
   database.close();
   const prisma = new PrismaClient({ datasources: { db: { url } } });
   const app = Fastify({ logger: false });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes('/sdk/status')) {
+      return new Response(JSON.stringify({ gameVersion: '8.5.2.26010301', release: '8.5.2', configuredVersion: '8.5.2.26010301', status: 'configured', cached: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return originalFetch(input, init);
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
   app.decorate('prisma', prisma);
   app.addHook('onRequest', async request => { if (request.headers['x-role']) request.user = { role: request.headers['x-role'], userId: 'admin' }; });
   process.env.WEB_BUILDS_PATH = root;
@@ -41,6 +52,7 @@ async function fixture(t) {
   await app.register(multipart);
   await app.register(jobsRoutes, { prefix: '/api/v1' });
   await app.register(buildRoutes, { prefix: '/api/v1' });
+  await app.register(sdkRoutes, { prefix: '/api/v1' });
   await app.register(internalRoutes, { prefix: '/api/v1' });
   await app.register(importRoutes, { prefix: '/api/v1' });
   await app.register(libraryRoutes, { prefix: '/api/v1' });
@@ -138,7 +150,10 @@ test('a long import does not delay recovery of a lost build completion callback'
   const { app, prisma, runner, gameId } = await fixture(t);
   let completed = false, importing = false;
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(JSON.stringify({ status: completed ? 'done' : 'building', webBuildPath: '/web-builds/game', saveDirectory: 'TestGame-123/saves' }), { status: 200 });
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes('/sdk/status')) return originalFetch(input, init);
+    return new Response(JSON.stringify({ status: completed ? 'done' : 'building', webBuildPath: '/web-builds/game', saveDirectory: 'TestGame-123/saves' }), { status: 200 });
+  };
   t.after(() => { globalThis.fetch = originalFetch; });
   runner.register('import', async (job, input, context) => {
     importing = true;
@@ -214,4 +229,176 @@ test('compression status reflects published metadata and force choice survives a
   response = await app.inject({ method: 'POST', url: '/api/v1/build/' + gameId, headers: admin, payload: { compressAssets: true, forceRecompress: true } });
   const work = await prisma.workJob.findUnique({ where: { id: response.json().jobId } });
   assert.deepEqual(JSON.parse(work.input), { compressAssets: true, forceRecompress: true, patches: [], patchRevision: 0 });
+});
+
+
+function mockSdkBuilder(t, status, extra) {
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/sdk/status')) return new Response(JSON.stringify(status), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    if (extra) return extra(input, init, previous);
+    return previous(input, init);
+  };
+  t.after(() => { globalThis.fetch = previous; });
+}
+
+const missingSdk = {
+  gameVersion: '8.6.2.26112614', release: '8.6.2', configuredVersion: '8.5.2.26010301', status: 'missing', cached: false,
+};
+
+test('a missing SDK gets a dedicated prerequisite job referenced by the build', async t => {
+  const { app, prisma, gameId } = await fixture(t);
+  mockSdkBuilder(t, missingSdk);
+  const accepted = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: {} });
+  assert.equal(accepted.statusCode, 202);
+  const { jobId, sdkJobId } = accepted.json();
+  assert.ok(sdkJobId);
+  const sdk = await prisma.workJob.findUnique({ where: { id: sdkJobId } });
+  const build = await prisma.workJob.findUnique({ where: { id: jobId } });
+  assert.equal(sdk.kind, 'sdk');
+  assert.deepEqual(JSON.parse(sdk.input), { release: '8.6.2', gameVersion: '8.6.2.26112614' });
+  assert.equal(JSON.parse(build.input).sdkJobId, sdkJobId);
+  assert.equal(await prisma.workJob.count({ where: { kind: 'sdk' } }), 1);
+});
+
+test('an active SDK preparation is shared by a game build', async t => {
+  const { app, prisma, runner, gameId } = await fixture(t);
+  mockSdkBuilder(t, missingSdk);
+  const existing = await runner.create({ kind: 'sdk', title: "Ren'Py SDK 8.6.2", input: { release: '8.6.2' } });
+  const accepted = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: {} });
+  assert.equal(accepted.statusCode, 202);
+  assert.equal(accepted.json().sdkJobId, existing.id);
+  assert.equal(await prisma.workJob.count({ where: { kind: 'sdk' } }), 1);
+});
+
+test('the FIFO completes SDK preparation before delegating its dependent build', async t => {
+  const { app, prisma, runner, gameId } = await fixture(t);
+  const calls = [];
+  mockSdkBuilder(t, missingSdk, async (input, init, previous) => {
+    const url = String(input);
+    if (url.endsWith('/sdk/prepare')) {
+      calls.push('sdk');
+      return new Response(JSON.stringify({ status: 'done', sdk: { release: '8.6.2', version: '8.6.2.26112614', path: '/renpy-sdk/.vnm-sdk-versions/8.6.2', sizeBytes: 1234 } }), { status: 200 });
+    }
+    if (url.endsWith('/build') && init?.method === 'POST') {
+      calls.push('build');
+      return new Response(JSON.stringify({ status: 'accepted', jobId: JSON.parse(init.body).jobId }), { status: 202 });
+    }
+    if (url.includes('/build/') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ status: 'building' }), { status: 200 });
+    }
+    return previous(input, init);
+  });
+  registerSdkJobs(app);
+  registerBuildJobs(app);
+  const accepted = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: {} });
+  assert.equal(accepted.statusCode, 202);
+  await runner.start();
+  await waitFor(() => calls.includes('build'));
+  const { sdkJobId } = accepted.json();
+  assert.equal((await prisma.workJob.findUnique({ where: { id: sdkJobId } })).status, 'done');
+  assert.deepEqual(calls.slice(0, 2), ['sdk', 'build']);
+  await runner.stop();
+});
+
+for (const prerequisiteStatus of ['failed', 'cancelled']) {
+  test(`a ${prerequisiteStatus} SDK job prevents builder delegation`, async t => {
+    const { app, prisma, runner, gameId } = await fixture(t);
+    let delegated = 0;
+    mockSdkBuilder(t, missingSdk, async (input, init, previous) => {
+      if (String(input).endsWith('/build') && init?.method === 'POST') {
+        delegated += 1;
+        return new Response('{}', { status: 202 });
+      }
+      return previous(input, init);
+    });
+    registerBuildJobs(app);
+    const accepted = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: {} });
+    const { jobId, sdkJobId } = accepted.json();
+    await prisma.workJob.update({ where: { id: sdkJobId }, data: { status: prerequisiteStatus, stage: prerequisiteStatus } });
+    await runner.start();
+    await waitFor(async () => (await prisma.workJob.findUnique({ where: { id: jobId } })).status === 'failed');
+    await waitFor(async () => (await prisma.game.findUnique({ where: { id: gameId } })).buildStatus === 'failed');
+    const build = await prisma.workJob.findUnique({ where: { id: jobId } });
+    assert.match(build.error, /SDK preparation did not complete/);
+    assert.equal(delegated, 0);
+    assert.equal((await prisma.game.findUnique({ where: { id: gameId } })).buildStatus, 'failed');
+    await runner.stop();
+  });
+}
+
+test('SDK retry and cache management preserve job kind and admin authorization', async t => {
+  const { app, prisma, gameId } = await fixture(t);
+  mockSdkBuilder(t, missingSdk, async (input, init, previous) => {
+    const url = String(input);
+    if (url.endsWith('/sdk') && (!init?.method || init.method === 'GET')) {
+      return new Response(JSON.stringify({ items: [{ release: '8.5.2', version: '8.5.2.26010301', sizeBytes: 100, isDefault: true, removable: false, inUse: false }] }), { status: 200 });
+    }
+    if (url.endsWith('/sdk/8.6.2') && init?.method === 'DELETE') return new Response(JSON.stringify({ removed: true, release: '8.6.2' }), { status: 200 });
+    return previous(input, init);
+  });
+  assert.equal((await app.inject({ url: '/api/v1/sdk', headers: { 'x-role': 'viewer' } })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'DELETE', url: '/api/v1/sdk/8.6.2', headers: { 'x-role': 'viewer' } })).statusCode, 403);
+  const cached = await app.inject({ url: '/api/v1/sdk', headers: admin });
+  assert.equal(cached.statusCode, 200);
+  assert.equal(cached.json().items[0].release, '8.5.2');
+  assert.equal((await app.inject({ method: 'POST', url: `/api/v1/games/${gameId}/sdk/prepare`, headers: { 'x-role': 'viewer' } })).statusCode, 403);
+  const prepared = await app.inject({ method: 'POST', url: `/api/v1/games/${gameId}/sdk/prepare`, headers: admin });
+  assert.equal(prepared.statusCode, 202);
+  const sourceId = prepared.json().jobId;
+  await prisma.workJob.update({ where: { id: sourceId }, data: { status: 'failed', stage: 'failed' } });
+  const retried = await app.inject({ method: 'POST', url: `/api/v1/jobs/${sourceId}/retry`, headers: admin });
+  assert.equal(retried.statusCode, 202);
+  const retry = await prisma.workJob.findUnique({ where: { id: retried.json().jobId } });
+  assert.equal(retry.kind, 'sdk');
+  assert.equal(JSON.parse(retry.input).release, '8.6.2');
+  assert.equal((await app.inject({ method: 'DELETE', url: '/api/v1/sdk/8.6.2', headers: admin })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'DELETE', url: '/api/v1/sdk/not-a-release', headers: admin })).statusCode, 400);
+});
+
+
+test('concurrent builds for one missing release share a single SDK job', async t => {
+  const { app, prisma, gameId } = await fixture(t);
+  const secondId = 'b'.repeat(32);
+  await prisma.game.create({ data: { id: secondId, directoryPath: '/games/second', directoryName: 'second', extractedTitle: 'Second Game' } });
+  mockSdkBuilder(t, missingSdk);
+  const [first, second] = await Promise.all([
+    app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: {} }),
+    app.inject({ method: 'POST', url: `/api/v1/build/${secondId}`, headers: admin, payload: {} }),
+  ]);
+  assert.equal(first.statusCode, 202);
+  assert.equal(second.statusCode, 202);
+  assert.equal(first.json().sdkJobId, second.json().sdkJobId);
+  assert.equal(await prisma.workJob.count({ where: { kind: 'sdk' } }), 1);
+});
+
+
+test('cancelling a running SDK job signals the builder before cancelling the durable job', async t => {
+  const { app, prisma, runner } = await fixture(t);
+  const job = await runner.create({ kind: 'sdk', title: "Ren'Py SDK 8.6.2", input: { release: '8.6.2' } });
+  await prisma.workJob.update({ where: { id: job.id }, data: { status: 'running', stage: 'downloading-sdk' } });
+  let builderCancellations = 0;
+  mockSdkBuilder(t, missingSdk, async (input, init, previous) => {
+    if (String(input).endsWith(`/sdk/prepare/${job.id}`) && init?.method === 'DELETE') {
+      builderCancellations += 1;
+      return new Response(JSON.stringify({ status: 'cancelling', jobId: job.id }), { status: 200 });
+    }
+    return previous(input, init);
+  });
+  const cancelled = await app.inject({ method: 'POST', url: `/api/v1/jobs/${job.id}/cancel`, headers: admin });
+  assert.equal(cancelled.statusCode, 200);
+  assert.equal(builderCancellations, 1);
+  assert.equal((await prisma.workJob.findUnique({ where: { id: job.id } })).status, 'cancelled');
+});
+
+test('an SDK download interrupted by API restart becomes retryable', async t => {
+  const { prisma, runner } = await fixture(t);
+  const job = await runner.create({ kind: 'sdk', title: "Ren'Py SDK 8.6.2", input: { release: '8.6.2' } });
+  await prisma.workJob.update({ where: { id: job.id }, data: { status: 'running', stage: 'downloading-sdk' } });
+  await runner.start();
+  const interrupted = await prisma.workJob.findUnique({ where: { id: job.id } });
+  assert.equal(interrupted.status, 'failed');
+  assert.match(interrupted.error, /interrupted/);
+  await runner.stop();
 });
