@@ -358,6 +358,41 @@ test('SDK retry and cache management preserve job kind and admin authorization',
 });
 
 
+test('Live2D support uploads require admin and are forwarded intact to the builder', async t => {
+  const { app } = await fixture(t);
+  const received = [];
+  mockSdkBuilder(t, missingSdk, async (input, init, previous) => {
+    const url = String(input);
+    if (url.endsWith('/sdk/support/web') && init?.method === 'POST') {
+      received.push(Buffer.from(init.body));
+      return new Response(JSON.stringify({ kind: 'web', support: { web: true, native: false, archives: { web: true, native: false } } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.endsWith('/sdk/support/native') && init?.method === 'POST') {
+      return new Response(JSON.stringify({ detail: 'The Live2D native SDK zip is invalid' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    }
+    return previous(input, init);
+  });
+
+  const boundary = 'live2d-upload-test';
+  const archive = Buffer.from('zip archive bytes');
+  const payload = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="CubismSdkForWeb-5.zip"\r\nContent-Type: application/zip\r\n\r\n`),
+    archive,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+  const headers = { ...admin, 'content-type': `multipart/form-data; boundary=${boundary}` };
+  assert.equal((await app.inject({ method: 'POST', url: '/api/v1/sdk/support/web', headers: { ...headers, 'x-role': 'viewer' }, payload })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/v1/sdk/support/other', headers, payload })).statusCode, 400);
+  const uploaded = await app.inject({ method: 'POST', url: '/api/v1/sdk/support/web', headers, payload });
+  assert.equal(uploaded.statusCode, 200, uploaded.body);
+  assert.deepEqual(received, [archive]);
+  assert.equal(uploaded.json().support.web, true);
+  const rejected = await app.inject({ method: 'POST', url: '/api/v1/sdk/support/native', headers, payload });
+  assert.equal(rejected.statusCode, 400);
+  assert.match(rejected.json().message, /native SDK zip is invalid/);
+});
+
+
 test('concurrent builds for one missing release share a single SDK job', async t => {
   const { app, prisma, gameId } = await fixture(t);
   const secondId = 'b'.repeat(32);

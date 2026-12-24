@@ -51,6 +51,36 @@ export default async function sdkRoutes(app) {
     return result;
   });
 
+  app.post('/sdk/support/:kind', { ...adminOnly, bodyLimit: 512 * 1024 * 1024 + 1024 * 1024 }, async (request, reply) => {
+    const { kind } = request.params;
+    if (!['web', 'native'].includes(kind)) return reply.code(400).send({ message: 'Invalid Live2D SDK archive type.' });
+    const data = await request.file({ limits: { fileSize: 512 * 1024 * 1024, files: 1 } });
+    if (!data) return reply.code(400).send({ message: 'Select a Cubism SDK .zip archive.' });
+
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of data.file) {
+      size += chunk.length;
+      chunks.push(chunk);
+    }
+    if (data.file.truncated || size > 512 * 1024 * 1024) {
+      return reply.code(413).send({ message: 'Live2D SDK zip exceeds the 512 MB limit.' });
+    }
+    if (!size) return reply.code(400).send({ message: 'The uploaded Live2D SDK zip is empty.' });
+
+    const response = await fetch(`${builderUrl()}/sdk/support/${kind}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip' },
+      body: Buffer.concat(chunks),
+      signal: AbortSignal.timeout(300000),
+    });
+    const text = await response.text();
+    let body;
+    try { body = JSON.parse(text); } catch { body = { message: text || `Builder request failed (${response.status})` }; }
+    if (!response.ok && body.detail && !body.message) body.message = body.detail;
+    return reply.code(response.status).send(body);
+  });
+
   app.delete('/sdk/:release', adminOnly, async (request, reply) => {
     const { release } = request.params;
     if (!/^\d+\.\d+\.\d+$/.test(release)) return reply.code(400).send({ message: 'Invalid Ren\'Py release.' });

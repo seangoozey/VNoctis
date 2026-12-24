@@ -23,4 +23,7 @@ test('build cards expose SDK status and admin dashboard exposes safe cache remov
   assert.match(cache, /Playable game builds are untouched/);
   assert.match(cache, /can download this SDK again/);
   assert.match(cache, /item\.isDefault \|\| item\.inUse \|\| Boolean\(item\.jobId\)/);
+  assert.match(cache, /Live2D support for all SDK versions/);
+  assert.match(cache, /Install Web support/);
+  assert.match(cache, /api\.upload\(`\/sdk\/support\/\$\{kind\}`, formData\)/);
 });

@@ -57,6 +57,15 @@ def make_web_archive(path, release):
         archive.writestr(f"renpy-{release}-web/renpy.js", "runtime")
 
 
+def make_live2d_archive(path, kind, marker):
+    with zipfile.ZipFile(path, "w") as archive:
+        if kind == "web":
+            archive.writestr(f"CubismSdkForWeb-5-test/Core/live2dcubismcore.js", f"web {marker}")
+        else:
+            archive.writestr("CubismSdkForNative-5-test/Core/dll/linux/x86_64/libLive2DCubismCore.so", f"linux {marker}")
+            archive.writestr("CubismSdkForNative-5-test/Core/dll/windows/x86_64/Live2DCubismCore.dll", f"windows {marker}")
+
+
 class VersionDetectionTests(unittest.TestCase):
     def test_display_version_and_release(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -159,7 +168,7 @@ class SDKCacheTests(unittest.TestCase):
         model.parent.mkdir(parents=True)
         model.write_text("{}")
 
-        with self.assertRaisesRegex(Live2DSupportError, "browser Cubism runtime.*retry the build"):
+        with self.assertRaisesRegex(Live2DSupportError, "browser Cubism runtime"):
             self.manager.prepare_live2d_support(installed, game, game)
 
     def test_live2d_detection_ignores_games_without_models(self):
@@ -167,6 +176,60 @@ class SDKCacheTests(unittest.TestCase):
         (game / "game").mkdir(parents=True)
         self.assertFalse(game_uses_live2d(game))
         self.assertEqual(self.manager.prepare_live2d_support(self.default, game, game), [])
+
+    def test_live2d_archive_persists_and_updates_cached_and_new_sdks(self):
+        with patch.object(self.manager, "_download", side_effect=self.fake_download([])):
+            installed = self.manager.ensure("8.6.2")
+        archive = self.root / "CubismSdkForWeb-5-r1.zip"
+        make_live2d_archive(archive, "web", "first")
+
+        result = self.manager.install_live2d_archive("web", archive)
+        self.assertTrue(result["support"]["web"])
+        self.assertTrue((self.manager.support_archive_dir / "web.zip").is_file())
+        self.assertEqual((installed / "lib/web/live2dcubismcore.js").read_text(), "web first")
+
+        replacement = self.root / "replacement.zip"
+        make_live2d_archive(replacement, "web", "second")
+        self.manager.install_live2d_archive("web", replacement)
+        self.assertEqual((installed / "lib/web/live2dcubismcore.js").read_text(), "web second")
+
+        (self.default / "lib/web/live2dcubismcore.js").unlink()
+        restarted = RenPySDKManager(self.default, "8.5.2.26010301")
+        restarted.install_persistent_live2d_support()
+        self.assertEqual((self.default / "lib/web/live2dcubismcore.js").read_text(), "web second")
+
+        with patch.object(restarted, "_download", side_effect=self.fake_download([])):
+            newer = restarted.ensure("8.6.3")
+        self.assertEqual((newer / "lib/web/live2dcubismcore.js").read_text(), "web second")
+
+    def test_native_zip_and_legacy_web_zip_are_installed_automatically(self):
+        native = self.root / "native.zip"
+        make_live2d_archive(native, "native", "native")
+        self.manager.install_live2d_archive("native", native)
+        self.assertEqual(
+            (self.default / "lib/py3-linux-x86_64/libLive2DCubismCore.so").read_text(),
+            "linux native",
+        )
+
+        legacy = self.default / "CubismSdkForWeb-5-r2.zip"
+        make_live2d_archive(legacy, "web", "legacy")
+        (self.default / "lib/web/live2dcubismcore.js").unlink()
+        self.manager.install_persistent_live2d_support()
+        self.assertEqual((self.default / "lib/web/live2dcubismcore.js").read_text(), "web legacy")
+
+    def test_invalid_live2d_zip_is_not_persisted_or_applied(self):
+        archive = self.root / "invalid.zip"
+        archive.write_bytes(b"not a zip")
+        with self.assertRaisesRegex(ValueError, "not a valid zip"):
+            self.manager.install_live2d_archive("web", archive)
+        self.assertFalse((self.manager.support_archive_dir / "web.zip").exists())
+        self.assertEqual((self.default / "lib/web/live2dcubismcore.js").read_text(), "web live2d")
+
+        missing_web = self.root / "missing-web.zip"
+        with zipfile.ZipFile(missing_web, "w") as output:
+            output.writestr("README.txt", "wrong archive")
+        with self.assertRaisesRegex(ValueError, "Core/live2dcubismcore.js"):
+            self.manager.install_live2d_archive("web", missing_web)
 
     def test_failed_install_leaves_no_apparent_cache(self):
         with patch.object(self.manager, "_download", side_effect=OSError("offline")):

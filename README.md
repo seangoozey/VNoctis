@@ -1008,6 +1008,14 @@ The launcher's "Install Live2D" buttons are simple zip extraction scripts that p
 - **Native SDK** — Extracts `libLive2DCubismCore.so` (Linux x86_64) into `lib/py3-linux-x86_64/`
 - **Web SDK** — Extracts `live2dcubismcore.js` into `lib/web/` (injected into the browser page via Emscripten at runtime)
 
+### Easiest: install once from the Admin Dashboard
+
+Open **Admin → Dashboard → Ren’Py SDK cache**, choose the official Cubism SDK for Web zip (and optionally the Native zip), and click the corresponding Install button. The builder validates the archive, stores it under `/renpy-sdk/.vnm-support/`, and applies it immediately to the configured SDK and every cached release. It persists on the `${VNM_ROOT}/renpy-sdk` host volume and is reapplied automatically on builder startup, SDK preparation, and Live2D builds—no `docker exec`, manual unzip, or SDK re-download is required after container or image deployments.
+
+You can also place conventionally named archives such as `CubismSdkForWeb-5-*.zip` or `CubismSdkForNative-*.zip` directly in `${VNM_ROOT}/renpy-sdk`. They are discovered and extracted automatically on builder startup and when SDK support is needed.
+
+Live2D libraries are licensed separately by Live2D, Inc.; VNoctis therefore does not download or commit them automatically. A completely fresh server volume needs this one-time licensed zip upload.
+
 ### Manual installation
 
 1. **Download** the [Cubism SDK for Native](https://www.live2d.com/sdk/download/native/) and [Cubism SDK for Web](https://www.live2d.com/sdk/download/web/) zip files.

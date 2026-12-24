@@ -18,21 +18,82 @@ from logger import setup_logger
 logger = setup_logger("vnm-builder.sdk")
 
 _LIVE2D_WEB = "lib/web/live2dcubismcore.js"
+_LIVE2D_NATIVE_LINUX = "lib/py3-linux-x86_64/libLive2DCubismCore.so"
 _LIVE2D_SUPPORT_PATHS = (
-    "lib/py3-linux-x86_64/libLive2DCubismCore.so",
+    _LIVE2D_NATIVE_LINUX,
     "lib/py3-windows-x86_64/Live2DCubismCore.dll",
     "lib/py3-mac-universal/libLive2DCubismCore.dylib",
     _LIVE2D_WEB,
 )
+_LIVE2D_ARCHIVE_RULES = {
+    "web": ((r"(?:^|/)Core/live2dcubismcore\.js$", _LIVE2D_WEB),),
+    "native": (
+        (r"(?:^|/)Core/dll/linux/x86_64/libLive2DCubismCore\.so$", _LIVE2D_NATIVE_LINUX),
+        (r"(?:^|/)Core/dll/windows/x86_64/Live2DCubismCore\.dll$", "lib/py3-windows-x86_64/Live2DCubismCore.dll"),
+        (r"(?:^|/)Core/dll/macos/libLive2DCubismCore\.dylib$", "lib/py3-mac-universal/libLive2DCubismCore.dylib"),
+    ),
+}
+_MAX_LIVE2D_EXTRACTED_BYTES = 512 * 1024 * 1024
 
 
-def _copy_live2d_support(source: Path, destination: Path) -> list[str]:
-    """Fill missing optional Live2D runtime files without replacing a release's copy."""
+def _extract_live2d_archive(kind: str, archive_path: str | Path) -> dict[str, bytes]:
+    rules = _LIVE2D_ARCHIVE_RULES.get(kind)
+    if rules is None:
+        raise ValueError("Invalid Live2D SDK archive type")
+    extracted: dict[str, bytes] = {}
+    total_size = 0
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                target = next((target for pattern, target in rules if re.search(pattern, info.filename)), None)
+                if target is None:
+                    continue
+                total_size += info.file_size
+                if total_size > _MAX_LIVE2D_EXTRACTED_BYTES:
+                    raise ValueError("Live2D SDK archive contains too much runtime data")
+                extracted[target] = archive.read(info)
+    except zipfile.BadZipFile as exc:
+        raise ValueError("The uploaded Live2D SDK file is not a valid zip archive") from exc
+
+    required = _LIVE2D_WEB if kind == "web" else _LIVE2D_NATIVE_LINUX
+    if required not in extracted:
+        expected = "Core/live2dcubismcore.js" if kind == "web" else "Core/dll/linux/x86_64/libLive2DCubismCore.so"
+        raise ValueError(f"The Live2D {kind} SDK zip does not contain {expected}")
+    return extracted
+
+
+def _write_live2d_payload(
+    payload: dict[str, bytes], destination: Path, overwrite: bool = False
+) -> list[str]:
+    written = []
+    for relative, data in payload.items():
+        target = destination / relative
+        if target.exists() and not overwrite:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            temporary.write_bytes(data)
+            os.replace(temporary, target)
+            written.append(relative)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return written
+
+
+def _copy_live2d_support(
+    source: Path, destination: Path, overwrite: bool = False
+) -> list[str]:
+    """Copy optional Live2D runtime files without replacing a release's copy by default."""
     copied = []
     for relative in _LIVE2D_SUPPORT_PATHS:
         source_file = source / relative
         destination_file = destination / relative
-        if source_file == destination_file or not source_file.is_file() or destination_file.exists():
+        if source_file == destination_file or not source_file.is_file():
+            continue
+        if destination_file.exists() and not overwrite:
             continue
         destination_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_file, destination_file)
@@ -43,7 +104,7 @@ def _copy_live2d_support(source: Path, destination: Path) -> list[str]:
 def game_uses_live2d(game_path: str | Path) -> bool:
     """Detect extracted Cubism models without importing game or engine code."""
     game_directory = Path(game_path) / "game"
-    for directory, _, files in os.walk(game_directory):
+    for _, _, files in os.walk(game_directory):
         if any(name.lower().endswith(".model3.json") for name in files):
             return True
     return False
@@ -178,6 +239,8 @@ class RenPySDKManager:
         self.default_version = default_version
         self.default_release = release_version(default_version)
         self.cache_root = self.default_path / ".vnm-sdk-versions"
+        self.support_archive_dir = self.default_path / ".vnm-support"
+        self._support_lock = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
         self._usage: dict[str, int] = {}
         self._locks_guard = threading.Lock()
@@ -272,6 +335,67 @@ class RenPySDKManager:
             logger.info("Removed cached Ren'Py SDK %s", release)
             return True
 
+    def _support_archive_candidates(self, kind: str) -> list[Path]:
+        prefix = "CubismSdkForWeb-" if kind == "web" else "CubismSdkForNative-"
+        legacy = sorted(self.default_path.glob(f"{prefix}*.zip")) if self.default_path.is_dir() else []
+        uploaded = self.support_archive_dir / ("web.zip" if kind == "web" else "native.zip")
+        uploaded_files = [uploaded] if uploaded.is_file() else []
+        return uploaded_files + [path for path in legacy if path.is_file()]
+
+    def _all_sdk_targets(self) -> list[Path]:
+        targets = [self.default_path]
+        if self.cache_root.is_dir():
+            targets.extend(
+                path for path in sorted(self.cache_root.iterdir(), key=lambda item: item.name)
+                if path.is_dir() and release_version(path.name) == path.name and self._usable(path)
+            )
+        return targets
+
+    def live2d_support_status(self) -> dict:
+        return {
+            "web": (self.default_path / _LIVE2D_WEB).is_file(),
+            "native": (self.default_path / _LIVE2D_NATIVE_LINUX).is_file(),
+            "archives": {
+                "web": bool(self._support_archive_candidates("web")),
+                "native": bool(self._support_archive_candidates("native")),
+            },
+        }
+
+    def install_persistent_live2d_support(self) -> None:
+        """Reapply persisted Cubism zips and existing support files to every cached SDK."""
+        with self._support_lock:
+            for kind in ("native", "web"):
+                for archive_path in self._support_archive_candidates(kind):
+                    try:
+                        payload = _extract_live2d_archive(kind, archive_path)
+                    except (ValueError, OSError, RuntimeError) as exc:
+                        logger.warning("Could not apply Live2D archive %s: %s", archive_path, exc)
+                        continue
+                    _write_live2d_payload(payload, self.default_path, overwrite=False)
+            for sdk in self._all_sdk_targets():
+                _copy_live2d_support(self.default_path, sdk, overwrite=False)
+
+    def install_live2d_archive(self, kind: str, archive_path: str | Path) -> dict:
+        """Validate a Cubism zip, persist it, and apply it to default and cached SDKs."""
+        source = Path(archive_path)
+        payload = _extract_live2d_archive(kind, source)
+        persisted = self.support_archive_dir / ("web.zip" if kind == "web" else "native.zip")
+        with self._support_lock:
+            self.support_archive_dir.mkdir(parents=True, exist_ok=True)
+            temporary_archive = persisted.with_suffix(f".{os.getpid()}.tmp")
+            try:
+                shutil.copy2(source, temporary_archive)
+                os.replace(temporary_archive, persisted)
+            finally:
+                temporary_archive.unlink(missing_ok=True)
+
+            written = _write_live2d_payload(payload, self.default_path, overwrite=True)
+            for sdk in self._all_sdk_targets():
+                _write_live2d_payload(payload, sdk, overwrite=True)
+
+        logger.info("Installed persistent Live2D %s support (%d files)", kind, len(written))
+        return {"kind": kind, "installed": written, "support": self.live2d_support_status()}
+
     def prepare_live2d_support(
         self,
         sdk_path: str | Path,
@@ -284,6 +408,7 @@ class RenPySDKManager:
 
         sdk = Path(sdk_path)
         release = self._release_for_path(sdk)
+        self.install_persistent_live2d_support()
         with self._lock(release):
             copied = _copy_live2d_support(self.default_path, sdk)
             copied.extend(_copy_live2d_support(Path(game_path), sdk))
@@ -292,8 +417,8 @@ class RenPySDKManager:
             configured_web = self.default_path / _LIVE2D_WEB
             raise Live2DSupportError(
                 f"Live2D content detected, but Ren'Py SDK {release} has no browser Cubism runtime. "
-                f"Install Cubism SDK for Web as {configured_web}, then retry the build. "
-                "The game cannot run in a browser without it."
+                f"Upload Cubism SDK for Web in Admin → Ren’Py SDK cache, or install it as {configured_web}. "
+                "The game cannot run in a browser without it. Retry the build after installing it."
             )
         return copied
 
@@ -304,6 +429,7 @@ class RenPySDKManager:
         target = self.cache_root / release
         self._change_usage(release, 1)
         try:
+            self.install_persistent_live2d_support()
             with self._lock(release):
                 if self._usable(target):
                     return target

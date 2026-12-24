@@ -13,6 +13,7 @@ import re
 import signal
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -95,6 +96,10 @@ async def lifespan(_app: FastAPI):
         web_builds_path=WEB_BUILDS_PATH,
         api_url=API_URL,
     )
+    try:
+        await asyncio.to_thread(builder.sdk_manager.install_persistent_live2d_support)
+    except Exception as exc:
+        logger.warning("Live2D support bootstrap failed: %s", exc)
     build_queue = BuildQueue(builder=builder, max_concurrent=MAX_CONCURRENT_BUILDS)
     await build_queue.start()
 
@@ -142,7 +147,46 @@ async def sdk_game_status(gamePath: str):
 @app.get("/sdk")
 async def sdk_cache():
     assert builder is not None
-    return {"items": await asyncio.to_thread(builder.sdk_manager.list_cached)}
+    items, support = await asyncio.gather(
+        asyncio.to_thread(builder.sdk_manager.list_cached),
+        asyncio.to_thread(builder.sdk_manager.live2d_support_status),
+    )
+    return {"items": items, "support": support}
+
+
+_MAX_LIVE2D_ARCHIVE_BYTES = 512 * 1024 * 1024
+
+
+@app.post("/sdk/support/{kind}")
+async def upload_sdk_support(kind: str, request: Request):
+    assert builder is not None
+    if kind not in ("web", "native"):
+        raise HTTPException(status_code=400, detail="Invalid Live2D SDK archive type")
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > _MAX_LIVE2D_ARCHIVE_BYTES:
+        raise HTTPException(status_code=413, detail="Live2D SDK zip exceeds the 512 MB limit")
+
+    work_dir = builder.sdk_manager.support_archive_dir
+    await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
+    temporary = work_dir / f".upload-{uuid.uuid4().hex}.zip"
+    try:
+        received = 0
+        with temporary.open("wb") as stream:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > _MAX_LIVE2D_ARCHIVE_BYTES:
+                    raise HTTPException(status_code=413, detail="Live2D SDK zip exceeds the 512 MB limit")
+                stream.write(chunk)
+        if received == 0:
+            raise HTTPException(status_code=400, detail="The uploaded Live2D SDK zip is empty")
+        return await owned_file_work(builder.sdk_manager.install_live2d_archive, kind, temporary)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@app.delete("/sdk/{release}")
 
 
 @app.delete("/sdk/{release}")

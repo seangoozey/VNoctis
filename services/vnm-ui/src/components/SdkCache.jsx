@@ -15,6 +15,11 @@ export default function SdkCache() {
   const [revision, setRevision] = useState(0);
   const [confirmRelease, setConfirmRelease] = useState(null);
   const [removing, setRemoving] = useState(null);
+  const [support, setSupport] = useState({ web: false, native: false, archives: {} });
+  const [supportFiles, setSupportFiles] = useState({ web: null, native: null });
+  const [uploadingSupport, setUploadingSupport] = useState(null);
+  const [uploadRevision, setUploadRevision] = useState(0);
+  const [notice, setNotice] = useState('');
 
   const refresh = useCallback(() => setRevision(value => value + 1), []);
   useEffect(() => {
@@ -24,6 +29,7 @@ export default function SdkCache() {
       .then(result => {
         if (!active) return;
         setItems(result.items || []);
+        setSupport(result.support || { web: false, native: false, archives: {} });
         setError('');
       })
       .catch(reason => {
@@ -53,6 +59,27 @@ export default function SdkCache() {
     }
   }
 
+  async function uploadSupport(kind) {
+    const file = supportFiles[kind];
+    if (!file) return;
+    setUploadingSupport(kind);
+    setError('');
+    setNotice('');
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      await api.upload(`/sdk/support/${kind}`, formData);
+      setSupportFiles(current => ({ ...current, [kind]: null }));
+      setUploadRevision(value => value + 1);
+      setNotice(`${kind === 'web' ? 'Web' : 'Native'} Live2D support installed for the configured SDK and all cached releases. It will be reapplied automatically on future deployments.`);
+      refresh();
+    } catch (reason) {
+      setError(reason.message || 'Live2D support could not be installed.');
+    } finally {
+      setUploadingSupport(null);
+    }
+  }
+
   const total = items.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
   return (
     <section className="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4 sm:p-6 space-y-4">
@@ -70,6 +97,39 @@ export default function SdkCache() {
       <p className="text-sm text-gray-500 dark:text-gray-400">
         {items.length} cached {items.length === 1 ? 'release' : 'releases'} · {formatSize(total)} on disk. Downloads appear as dedicated jobs.
       </p>
+      <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/30 p-4 space-y-4">
+        <div>
+          <h3 className="font-medium">Live2D support for all SDK versions</h3>
+          <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+            Upload the official Live2D zip once. VNoctis stores it on the persistent SDK volume, applies it immediately to every cached release, and reapplies it after container recreation. No shell extraction or re-download is needed.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2 text-xs">
+          <span className={`rounded-full px-2.5 py-1 ${support.web ? 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-200' : 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-200'}`}>
+            Web runtime: {support.web ? 'installed' : 'not installed'}
+          </span>
+          <span className={`rounded-full px-2.5 py-1 ${support.native ? 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-200' : 'bg-gray-200 text-gray-700 dark:bg-gray-700 dark:text-gray-200'}`}>
+            Linux native: {support.native ? 'installed' : 'not installed (bundled game libraries can be used)'}
+          </span>
+        </div>
+        <div className="grid gap-4 md:grid-cols-2">
+          <div className="space-y-2">
+            <label htmlFor="live2d-web-upload" className="block text-sm font-medium">Cubism SDK for Web zip</label>
+            <input key={`web-${uploadRevision}`} id="live2d-web-upload" type="file" accept=".zip" disabled={Boolean(uploadingSupport)} onChange={event => setSupportFiles(current => ({ ...current, web: event.target.files?.[0] || null }))} className="block w-full text-sm" />
+            <button className="min-h-[44px] px-3 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-500 text-sm disabled:opacity-50" onClick={() => uploadSupport('web')} disabled={!supportFiles.web || Boolean(uploadingSupport)}>
+              {uploadingSupport === 'web' ? 'Installing Web support…' : 'Install Web support'}
+            </button>
+          </div>
+          <div className="space-y-2">
+            <label htmlFor="live2d-native-upload" className="block text-sm font-medium">Cubism SDK for Native zip (optional)</label>
+            <input key={`native-${uploadRevision}`} id="live2d-native-upload" type="file" accept=".zip" disabled={Boolean(uploadingSupport)} onChange={event => setSupportFiles(current => ({ ...current, native: event.target.files?.[0] || null }))} className="block w-full text-sm" />
+            <button className="min-h-[44px] px-3 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-500 text-sm disabled:opacity-50" onClick={() => uploadSupport('native')} disabled={!supportFiles.native || Boolean(uploadingSupport)}>
+              {uploadingSupport === 'native' ? 'Installing native support…' : 'Install native support'}
+            </button>
+          </div>
+        </div>
+      </div>
+      {notice && <p role="status" className="rounded-lg bg-green-50 dark:bg-green-950/40 text-green-700 dark:text-green-300 p-3 text-sm">{notice}</p>}
       {error && <p role="alert" className="rounded-lg bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 p-3 text-sm">{error}</p>}
       {loading && !items.length ? (
         <p role="status" className="py-4 text-sm text-gray-500 dark:text-gray-400">Checking SDK cache…</p>
