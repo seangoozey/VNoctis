@@ -42,6 +42,17 @@ class PatchTests(unittest.TestCase):
             patches[0]["files"][0]["path"] = "game/../../escape.rpy"
             with self.assertRaisesRegex(ValueError, "path"):
                 apply_patches(overlay, store, game_id, patches)
+    def test_missing_source_has_reinstall_instructions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            overlay, store = root / "overlay", root / "patches"
+            (overlay / "game").mkdir(parents=True)
+            game_id = "a" * 32
+            patch_id = "00000000-0000-0000-0000-000000000000"
+            patch = dict(id=patch_id, name="incest_patch.zip", files=[dict(source="game/incest_patch.rpy", path="game/incest_patch.rpy", size=10, hash="0" * 64)])
+            with self.assertRaisesRegex(ValueError, r'incest_patch\.zip.*missing.*Remove and re-upload'):
+                apply_patches(overlay, store, game_id, [patch])
+
     def test_empty_snapshot_and_reserved_destinations(self):
         self.assertEqual(apply_patches("unused", "unused", "old-fixture-id", []), [])
         patch = dict(id="00000000-0000-0000-0000-000000000000", files=[dict(source="source", path="game/_vnm_lazy_saves.rpy")])

@@ -31,7 +31,11 @@ def apply_patches(overlay_path, storage_path, game_id, patches):
                 raise ValueError("Patch destination leaves build overlay")
             if not source.resolve().is_relative_to(package) or source.is_symlink():
                 raise ValueError("Patch source leaves package")
-            if source.stat().st_size != file["size"]:
+            try:
+                source_size = source.stat().st_size
+            except FileNotFoundError:
+                raise ValueError(f'Patch "{patch.get("name", patch["id"])}" is missing its uploaded file "{file["source"]}". Remove and re-upload this patch, or disable it before building.') from None
+            if source_size != file["size"]:
                 raise ValueError("Patch file size changed: " + file["path"])
             with source.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()

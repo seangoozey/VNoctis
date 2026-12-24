@@ -1,4 +1,5 @@
 import { prepareGameSdk } from '../services/sdkJobs.js';
+import { validatePatchSnapshot } from '../services/patches.js';
 
 /**
  * Build management route plugin.
@@ -34,6 +35,9 @@ export default async function buildRoutes(fastify) {
     const forceRecompress = request.body?.forceRecompress === true;
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
     if (['queued', 'building'].includes(game.buildStatus)) return reply.code(409).send({ message: 'Build already in progress.' });
+    const installedPatches = await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } });
+    const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
+    await validatePatchSnapshot(gameId, patches);
     const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId);
     const sdkJobId = sdkPreparation.job?.id || null;
     const buildJob = await fastify.prisma.$transaction(async tx => {
@@ -41,8 +45,6 @@ export default async function buildRoutes(fastify) {
       const claimed = await tx.game.updateMany({ where: { id: gameId, patchRevision: game.patchRevision, buildStatus: { notIn: ['queued', 'building'] } },
         data: { buildStatus: 'queued', buildJobId: job.id } });
       if (!claimed.count) throw Object.assign(new Error('Build already in progress.'), { statusCode: 409 });
-      const installedPatches = await tx.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } });
-      const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
       await tx.workJob.create({ data: { id: job.id, kind: 'build', ownerId: request.user?.userId, gameId,
         title: game.vndbTitle || game.extractedTitle, input: JSON.stringify({ compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, ...(sdkJobId ? { sdkJobId } : {}) }) } });
       return job;

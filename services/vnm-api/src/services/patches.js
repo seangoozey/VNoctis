@@ -106,6 +106,26 @@ export async function changePatchSet(prisma, gameId, revision, operation) {
   });
 }
 
+export async function validatePatchSnapshot(gameId, patches) {
+  for (const patch of patches) {
+    for (const file of patch.files) {
+      const source = file.source;
+      const invalid = () => Object.assign(new Error(`Patch "${patch.name}" has an invalid stored file manifest. Remove and re-upload this patch, or disable it before building.`), { statusCode: 409, code: 'PATCH_PACKAGE_INVALID' });
+      if (!validId(patch.id) || typeof source !== 'string' || !source || source.length > 500 || /[\\:\x00-\x1f]/.test(source) || source.startsWith('/') || source.split('/').some(part => !part || part === '.' || part === '..')) throw invalid();
+      const path = join(patchStorage(), gameId, patch.id, 'files', ...source.split('/'));
+      let info;
+      try { info = await lstat(path); }
+      catch (error) {
+        if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+        throw Object.assign(new Error(`Patch "${patch.name}" is missing its uploaded file "${source}". Remove and re-upload this patch, or disable it before building.`), { statusCode: 409, code: 'PATCH_FILE_MISSING' });
+      }
+      if (!info.isFile() || info.isSymbolicLink() || info.size !== file.size) {
+        throw Object.assign(new Error(`Patch "${patch.name}" has a changed or unreadable uploaded file "${source}". Remove and re-upload this patch, or disable it before building.`), { statusCode: 409, code: 'PATCH_FILE_CHANGED' });
+      }
+    }
+  }
+}
+
 export async function cleanPatchDrafts(prisma, gameId) {
   const root = join(patchStorage(), gameId);
   const installed = new Set((await prisma.gamePatch.findMany({ where: { gameId }, select: { id: true } })).map(patch => patch.id));

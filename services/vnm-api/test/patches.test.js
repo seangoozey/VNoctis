@@ -67,3 +67,24 @@ test('preview rejects structural conflicts and reports compiled-only replacement
  let response=await upload('conflict.zip',await zip({'folder.rpy':'file','a.rpy':'code'}));assert.equal(response.statusCode,200,response.body);assert.equal(response.json().canInstall,false);assert.ok(response.json().files.find(f=>f.path==='game/folder.rpy')?.conflict || response.json().excluded.some(f=>f.source==='folder.rpy'));
  response=await upload('compiled.zip',await zip({'script.rpyc':'bytecode'}));assert.equal(response.statusCode,200,response.body);assert.ok(response.json().files[0].replaces.includes('source'));assert.ok(response.json().warnings.some(w=>w.includes('Compiled-only')));
 });
+
+test('disable, failed build and re-enable preserve installed patch files',async t=>{
+ const {root,prisma,base,send,upload}=await fixture(t);let response=await upload('incest_patch.zip',await zip({'game/incest_patch.rpy':'label incest_patch:\n    return'}));assert.equal(response.statusCode,200,response.body);const preview=response.json();
+ response=await send('POST',base,{packageId:preview.packageId,root:preview.root,revision:0,confirmed:true});assert.equal(response.statusCode,200,response.body);
+ const source=join(root,'.vnm-patches',gameId,preview.packageId,'files','game','incest_patch.rpy');await access(source);
+ response=await send('PUT',base,{patches:[{id:preview.packageId,enabled:false}],revision:1,confirmed:true});assert.equal(response.statusCode,200,response.body);await access(source);
+ response=await send('POST',`/api/v1/build/${gameId}`,{compressAssets:false});assert.equal(response.statusCode,202,response.body);let work=await prisma.workJob.findUnique({where:{id:response.json().jobId}});assert.equal(JSON.parse(work.input).patches.length,0);
+ response=await send('POST',`/api/v1/internal/build/${work.id}/status`,{status:'failed',error:'fixture failure'});assert.equal(response.statusCode,200,response.body);await access(source);
+ response=await send('PUT',base,{patches:[{id:preview.packageId,enabled:true}],revision:2,confirmed:true});assert.equal(response.statusCode,200,response.body);await access(source);
+ response=await send('POST',`/api/v1/build/${gameId}`,{compressAssets:false});assert.equal(response.statusCode,202,response.body);work=await prisma.workJob.findUnique({where:{id:response.json().jobId}});const input=JSON.parse(work.input);assert.equal(input.patches.length,1);assert.equal(input.patches[0].files[0].source,'game/incest_patch.rpy');await access(source);
+});
+
+test('build preflight rejects a missing enabled patch file without queuing work',async t=>{
+ const {root,prisma,base,send,upload}=await fixture(t);let response=await upload('incest_patch.zip',await zip({'game/incest_patch.rpy':'label incest_patch:\n    return'}));const preview=response.json();
+ response=await send('POST',base,{packageId:preview.packageId,root:preview.root,revision:0,confirmed:true});assert.equal(response.statusCode,200,response.body);
+ await rm(join(root,'.vnm-patches',gameId,preview.packageId,'files','game','incest_patch.rpy'));
+ response=await send('POST',`/api/v1/build/${gameId}`,{compressAssets:false});assert.equal(response.statusCode,409,response.body);assert.match(response.json().message,/incest_patch\.zip.*missing.*Remove and re-upload/i);
+ assert.equal(await prisma.workJob.count(),0);assert.equal((await prisma.game.findUnique({where:{id:gameId}})).buildStatus,'not_built');
+ response=await send('PUT',base,{patches:[{id:preview.packageId,enabled:false}],revision:1,confirmed:true});assert.equal(response.statusCode,200,response.body);
+ response=await send('POST',`/api/v1/build/${gameId}`,{compressAssets:false});assert.equal(response.statusCode,202,response.body);const work=await prisma.workJob.findUnique({where:{id:response.json().jobId}});assert.equal(JSON.parse(work.input).patches.length,0);
+});
