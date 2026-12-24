@@ -35,3 +35,9 @@ data/
 
 # Test bed data
 test-data
+
+# Local startup/build diagnostics
+.startup-profile/
+.tmp-build-repro/
+*.log
+server-compose-review.txt
