@@ -25,7 +25,9 @@ from pydantic import BaseModel, Field
 from builder import RenPyBuilder, owned_file_work
 from build_queue import BuildQueue
 from logger import setup_logger
-from sdk_manager import SDKInUseError, SDKPreparationCancelled, release_version
+from sdk_manager import SDKInUseError, SDKNotCachedError, SDKPreparationCancelled, release_version
+from preflight import scan_game_preflight
+from lint_check import run_target_sdk_lint, kill_process_group
 
 # ── Structured JSON Logging ────────────────────────────────
 logger = setup_logger("vnm-builder")
@@ -254,6 +256,86 @@ async def cancel_sdk_preparation(job_id: str):
     if preparation is None:
         raise HTTPException(status_code=404, detail="SDK preparation is not running")
     preparation["cancel"].set()
+    return {"status": "cancelling", "jobId": job_id}
+
+
+# ── Web preflight routes ────────────────────────────────────
+
+
+class PreflightRequest(BaseModel):
+    gamePath: str
+    gameId: str | None = None
+    sdkTarget: str | None = None
+    patches: list[dict] = Field(default_factory=list)
+
+
+class LintPreflightRequest(BaseModel):
+    jobId: str
+    gamePath: str
+    gameId: str | None = None
+    sdkTarget: str | None = None
+    timeoutSeconds: int = 180
+    patches: list[dict] = Field(default_factory=list)
+
+
+def _validate_preflight_request(game_path: str, sdk_target: str | None) -> None:
+    assert builder is not None
+    error = builder.validate_game_path(game_path)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    if sdk_target is not None and release_version(sdk_target) != sdk_target:
+        raise HTTPException(status_code=400, detail="sdkTarget must be an exact major.minor.patch release")
+
+
+@app.post("/preflight")
+async def web_preflight(body: PreflightRequest):
+    assert builder is not None
+    _validate_preflight_request(body.gamePath, body.sdkTarget)
+    try:
+        return await owned_file_work(
+            scan_game_preflight,
+            builder,
+            body.gamePath,
+            body.sdkTarget,
+            body.patches,
+            body.gameId,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/preflight/lint")
+async def web_preflight_lint(body: LintPreflightRequest):
+    assert builder is not None
+    _validate_preflight_request(body.gamePath, body.sdkTarget)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", body.jobId):
+        raise HTTPException(status_code=400, detail="Invalid lint job ID")
+    if body.gameId is not None and not re.fullmatch(r"[a-f0-9]{32}", body.gameId):
+        raise HTTPException(status_code=400, detail="Invalid game ID")
+    timeout_seconds = min(max(int(body.timeoutSeconds), 30), 600)
+    try:
+        return await run_target_sdk_lint(
+            builder,
+            body.jobId,
+            body.gamePath,
+            body.sdkTarget,
+            timeout_seconds,
+            body.patches,
+            body.gameId,
+        )
+    except SDKNotCachedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/preflight/lint/{job_id}")
+async def cancel_web_preflight_lint(job_id: str):
+    assert builder is not None
+    proc = getattr(builder, "active_lints", {}).get(job_id)
+    if proc is None or proc.returncode is not None:
+        raise HTTPException(status_code=404, detail="Lint check is not running")
+    kill_process_group(proc)
     return {"status": "cancelling", "jobId": job_id}
 
 

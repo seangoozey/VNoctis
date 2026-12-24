@@ -41,6 +41,10 @@ model Game {
   patchRevision     Int            @default(0)
   builtPatchRevision Int           @default(0)
   sdkTargetRelease  String?                               // Optional per-game exact SDK target override
+  webPreflightJson  String?                               // Last static web preflight report (JSON)
+  webPreflightAt    DateTime?                             // Last static web preflight run time
+  webLintJson       String?                               // Last target-SDK lint result (JSON)
+  webLintAt         DateTime?                             // Last target-SDK lint run time
   patches           GamePatch[]
   favoritedBy       UserFavorite[]                        // Per-user favorites (replaces global favorite)
   saveDirectories  SaveRuntimeDirectory[]

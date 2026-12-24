@@ -20,6 +20,7 @@ from patches import apply_patches
 from build_storage import create_source_overlay, publish_build, materialize_mutable_files
 from published_assets import write_assets
 from lazy_saves import prepare_lazy_saves, publish_lazy_marker
+from progressive import DEFAULT_PROGRESSIVE_RULES
 from offline_manifest import write_offline_manifest
 from sdk_manager import (
     RenPySDKManager, SDKNotCachedError, detect_renpy_version, release_version,
@@ -68,6 +69,7 @@ class RenPyBuilder:
         self.sdk_manager = RenPySDKManager(self.sdk_path, self.sdk_version)
         self.sdk_preparations: dict[str, dict] = {}
         self.active_builds: dict[str, asyncio.subprocess.Process] = {}
+        self.active_lints: dict[str, asyncio.subprocess.Process] = {}
         self._cancelled_jobs: set[str] = set()
         self.publishing_jobs: set[str] = set()
 
@@ -432,20 +434,7 @@ class RenPyBuilder:
                     "— keeping existing rules"
                 )
             else:
-                prog_dl.write_text(
-                    "# RenPyWeb progressive download rules - first match applies\n"
-                    "# '+' = progressive download, '-' = keep in game.data (default)\n"
-                    "# See https://www.renpy.org/doc/html/build.html"
-                    "#classifying-and-ignoring-files for matching\n"
-                    "#\n"
-                    "# +/- type path\n"
-                    "- image game/gui/**\n"
-                    "+ image game/**\n"
-                    "+ music game/audio/**\n"
-                    "+ music game/music/**\n"
-                    "+ voice game/voice/**\n",
-                    encoding="utf-8",
-                )
+                prog_dl.write_text(DEFAULT_PROGRESSIVE_RULES, encoding="utf-8")
                 await _log(
                     f"[vnm-builder] Wrote progressive_download.txt to {build_source}"
                 )
