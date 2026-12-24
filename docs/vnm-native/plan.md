@@ -96,6 +96,6 @@ Two processes inside the container, managed by a small entrypoint/supervisor:
 
 1. KasmVNC installation footprint and licensing/packaging (KasmVNC server open-source packages availability on Debian/Ubuntu; confirm offline apt download story for reproducible Dockerfile builds).
 2. KasmVNC audio quality/latency over WebSocket with Ren'Py's OpenAL/SDL audio through PulseAudio.
-3. Ren'Py 7.4 GL1 vs GL2 under Mesa `llvmpipe` / GPU render node — any shader or window-focus quirks; whether `--savedir` flag works cleanly on 7.4.4 (`renpy.arguments` in 7.4 — verify `--savedir` exact spelling; `arguments.py` in 7.4 source is available locally to check).
+3. Ren'Py 7.4 GL1 vs GL2 under Mesa `llvmpipe` / GPU render node — any shader or window-focus quirks (`--savedir DIRECTORY` is already confirmed present in 7.4.4's CLI parser; remaining check is write permissions on the mounted save volume).
 4. Stream ticket/cookie integration with VNoctis's existing JWT auth (`services/vnm-api/src/index.js` auth middleware and `useAuth.jsx` token storage) without weakening existing routes.
 5. Clean process-group teardown leaving zero orphan `python`/`renpy` processes between A → B switches.
