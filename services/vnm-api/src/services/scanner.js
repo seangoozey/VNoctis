@@ -310,8 +310,10 @@ export async function scanGamesDirectory(gamesPath, prisma, logger) {
   const validDirNames = new Set(activeGames.map((g) => g.directoryName));
   // 'logs' is the build-log directory — always keep it
   validDirNames.add('logs');
+  // Private service-owned directories are not orphaned game builds.
   validDirNames.add('.vnm-staging');
   validDirNames.add('.vnm-jobs');
+  validDirNames.add('.vnm-patches');
 
   // Clean up orphaned web-build directories (e.g. old hash-named folders)
   let orphansRemoved = 0;
