@@ -33,6 +33,15 @@ class CompatibilityTests(unittest.TestCase):
             self.assertIn('register_command("web_build"', shim)
             self.assertIn("build_web(p=p, gui=False)", shim)
             self.assertIn('globals()["get_web_destination"] = original_get_web_destination', shim)
+            early_block = shim.split("python early:\n", 1)[1].split("\ninit python:", 1)[0]
+            body = "\n".join(line[4:] for line in early_block.splitlines() if line.strip())
+            namespace = {}
+            exec(body, namespace)
+            import sys
+            self.assertIn("webserver", sys.modules)
+            self.assertIsNone(sys.modules["webserver"].start("/tmp/preview"))
+            self.assertIsNone(sys.modules["webserver"].run())
+            sys.modules.pop("webserver", None)
             self.assertEqual(script.read_text(), "label web_build:\n    pass\n")
             self.assertEqual(_LEGACY_WEB_BUILD_SHIM, shim)
 

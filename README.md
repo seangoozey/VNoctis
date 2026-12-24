@@ -1022,8 +1022,13 @@ SDK selection policy is separate from build capability adaptation: `compatibilit
 ## 🧰 Legacy SDK Build Support
 
 - The builder image includes the Mesa OpenGL runtime (`libGL.so.1`, GLX, and Mesa DRI drivers) required by older Ren’Py Linux binaries such as Ren’Py 7.4.4, even when builds use headless SDL drivers. Its Docker build verifies that `libGL.so.1` is registered, so missing native libraries surface while building the image rather than during a game build.
-- Releases that do not register the `web_build` CLI command (such as Ren’Py 7.4.4) use a temporary launcher overlay that calls their own `build_web(..., gui=False)` function. The SDK itself is not modified, and newer SDKs continue to use their native `web_build` command.
+- Releases that do not register the `web_build` CLI command (such as Ren’Py 7.4.4 and 7.4.11) use a temporary launcher overlay that calls their own `build_web(..., gui=False)` function. The SDK itself is not modified, and newer SDKs continue to use their native `web_build` command.
+- In that legacy overlay, a `python early:` block installs an inert `webserver` module before `web.rpy` runs its `init python:` import. Legacy `web.rpy` otherwise imports a local preview server (fixed port 8042) that is useless for CLI builds and fails during initialization on Python 2.7 because python-future’s `SocketServer/` and `queue/` packages shadow the stdlib modules and self-import empty. Stubbing the module leaves the shared SDK untouched and prevents port 8042 contention between builds.
 - Legacy RenPyWeb releases using `index.js` retain their native `index.html`. Caches accidentally given a modern `renpy.js` shell are treated as incomplete and are repaired by a normal SDK preparation job.
+
+### Why `7.4` is pinned to `7.4.11` rather than the game’s exact `7.4.x`
+
+Ren’Py 7.4.4’s progressive download calls `renpy.display.render.free_memory()` on every completed image download. On web builds with many progressive assets (and custom Viewport phone UIs), that cache flush can race active render trees and fail inside `Render.subsurface` (`Creating subsurface failed. child size = (455.0, 772.0)`) at runtime even though `web_build` succeeded. Ren’Py 7.4.11 removes that download-triggered `free_memory()` flush and hardens `Render` cache retention. Pointing a per-game override back to an older patch such as `7.4.4` is supported when a game truly needs it, but can re-expose upstream patch-specific runtime bugs like this one.
 
 ## 🎭 Live2D Support
 
