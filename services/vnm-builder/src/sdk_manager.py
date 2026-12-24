@@ -289,7 +289,17 @@ class RenPySDKManager:
     def _usable(path: Path) -> bool:
         launcher = (path / "renpy.sh").is_file() or (path / "renpy.py").is_file()
         web = path / "web"
-        return launcher and web.is_dir() and any(web.iterdir())
+        index = web / "index.html"
+        if not (launcher and index.is_file()):
+            return False
+        if (web / "renpy.js").is_file():
+            return True
+        try:
+            shell = index.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        # Legacy RenPyWeb uses index.js; a modern renpy.js shell cannot run it.
+        return "renpy.js" not in shell and "renpy.wasm" not in shell
 
     def cached(self, release: str) -> Path | None:
         if release_version(release) != release:
@@ -453,9 +463,10 @@ class RenPySDKManager:
                     )
                     _extract_web(web_archive, payload / "web")
 
+                    modern_shell = (payload / "web" / "renpy.js").is_file()
                     for name in ("index.html", "web-presplash.webp"):
                         custom = self.default_path / "web" / name
-                        if custom.is_file():
+                        if custom.is_file() and (name != "index.html" or modern_shell):
                             shutil.copy2(custom, payload / "web" / name)
 
                     _copy_live2d_support(self.default_path, payload)
@@ -470,7 +481,7 @@ class RenPySDKManager:
                     if target.exists():
                         if self._usable(target):
                             return target
-                        raise RuntimeError(f"Incomplete SDK cache already exists: {target}")
+                        shutil.rmtree(target)
                     payload.rename(target)
                     logger.info("Installed Ren'Py SDK %s at %s", release, target)
                     return target

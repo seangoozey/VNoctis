@@ -13,6 +13,7 @@ import httpx
 from compressor import create_compressed_overlay, cleanup_overlay
 from compatibility import (
     needs_legacy_image_lookup, prepare_build_overlay, adapt_legacy_urlopen_imports,
+    supports_web_build_command, prepare_legacy_web_launcher,
 )
 from save_metadata import prepare_save_metadata, read_save_metadata
 from patches import apply_patches
@@ -447,12 +448,22 @@ class RenPyBuilder:
             # ── web_build via launcher ───────────────────────
             await _log("[vnm-builder] Building web distribution via web_build...")
             await self._notify_api_status(job_id, "building", stage="packaging")
-            launcher_path = os.path.join(str(sdk_path), 'launcher')
+            launcher_basedir = os.path.join(str(sdk_path), 'launcher')
+            if not await owned_file_work(supports_web_build_command, sdk_path):
+                legacy_launcher = staging_dir / 'legacy-launcher'
+                await owned_file_work(
+                    prepare_legacy_web_launcher, sdk_path, legacy_launcher,
+                )
+                launcher_basedir = str(legacy_launcher)
+                await _log(
+                    "[vnm-builder] Compatibility: using legacy build_web() adapter "
+                    f"for Ren'Py {sdk_version}"
+                )
 
             build_cmd = [
                 launcher,           # selected renpy.sh path
-                launcher_path,      # selected SDK launcher as the basedir
-                'web_build',        # the web_build command
+                launcher_basedir,   # selected SDK launcher (or owned legacy overlay)
+                'web_build',        # native or adapter-provided web_build command
                 build_source,       # disposable overlay, with optional compression
                 '--destination',    # destination flag
                 str(output_dir),    # /web-builds/{dirName}

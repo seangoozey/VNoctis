@@ -7,11 +7,35 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from compatibility import (
     create_uncompressed_overlay, needs_legacy_image_lookup, prepare_build_overlay,
-    adapt_legacy_urlopen_imports,
+    adapt_legacy_urlopen_imports, supports_web_build_command,
+    prepare_legacy_web_launcher, _LEGACY_WEB_BUILD_SHIM,
 )
 
 
 class CompatibilityTests(unittest.TestCase):
+    def test_web_build_command_detection_and_legacy_overlay_shim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk = root / "sdk"
+            game = sdk / "launcher/game"
+            game.mkdir(parents=True)
+            script = game / "web.rpy"
+            script.write_text("label web_build:\n    pass\n")
+            self.assertFalse(supports_web_build_command(sdk))
+
+            script.write_text('init python:\n    renpy.arguments.register_command("web_build", command)\n')
+            self.assertTrue(supports_web_build_command(sdk))
+            script.write_text("label web_build:\n    pass\n")
+
+            overlay = prepare_legacy_web_launcher(sdk, root / "overlay")
+            self.assertTrue((overlay / "game/zz_vnm_legacy_web_build.rpy").is_file())
+            shim = (overlay / "game/zz_vnm_legacy_web_build.rpy").read_text()
+            self.assertIn('register_command("web_build"', shim)
+            self.assertIn("build_web(p=p, gui=False)", shim)
+            self.assertIn('globals()["get_web_destination"] = original_get_web_destination', shim)
+            self.assertEqual(script.read_text(), "label web_build:\n    pass\n")
+            self.assertEqual(_LEGACY_WEB_BUILD_SHIM, shim)
+
     def test_engine_default_detection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -52,9 +52,10 @@ def make_sdk_archive(path, release):
 
 
 def make_web_archive(path, release):
+    legacy = release.startswith("7.4")
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr(f"renpy-{release}-web/index.html", "original")
-        archive.writestr(f"renpy-{release}-web/renpy.js", "runtime")
+        archive.writestr(f"renpy-{release}-web/index.html", "legacy index" if legacy else "original")
+        archive.writestr(f"renpy-{release}-web/{'index.js' if legacy else 'renpy.js'}", "runtime")
 
 
 def make_live2d_archive(path, kind, marker):
@@ -230,6 +231,21 @@ class SDKCacheTests(unittest.TestCase):
             output.writestr("README.txt", "wrong archive")
         with self.assertRaisesRegex(ValueError, "Core/live2dcubismcore.js"):
             self.manager.install_live2d_archive("web", missing_web)
+
+    def test_legacy_web_shell_is_not_overwritten_and_wrong_cached_shell_is_repaired(self):
+        with patch.object(self.manager, "_download", side_effect=self.fake_download([])):
+            installed = self.manager.ensure("7.4.4")
+        self.assertEqual((installed / "web/index.html").read_text(), "legacy index")
+        self.assertTrue((installed / "web/index.js").is_file())
+        self.assertIsNotNone(self.manager.cached("7.4.4"))
+
+        (installed / "web/index.html").write_text('<script src="renpy.js"></script>')
+        self.assertIsNone(self.manager.cached("7.4.4"))
+        with patch.object(self.manager, "_download", side_effect=self.fake_download([])):
+            repaired = self.manager.ensure("7.4.4")
+        self.assertEqual(repaired, installed)
+        self.assertEqual((installed / "web/index.html").read_text(), "legacy index")
+        self.assertIsNotNone(self.manager.cached("7.4.4"))
 
     def test_failed_install_leaves_no_apparent_cache(self):
         with patch.object(self.manager, "_download", side_effect=OSError("offline")):
