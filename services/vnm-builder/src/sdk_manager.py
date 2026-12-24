@@ -17,6 +17,41 @@ from logger import setup_logger
 
 logger = setup_logger("vnm-builder.sdk")
 
+_LIVE2D_WEB = "lib/web/live2dcubismcore.js"
+_LIVE2D_SUPPORT_PATHS = (
+    "lib/py3-linux-x86_64/libLive2DCubismCore.so",
+    "lib/py3-windows-x86_64/Live2DCubismCore.dll",
+    "lib/py3-mac-universal/libLive2DCubismCore.dylib",
+    _LIVE2D_WEB,
+)
+
+
+def _copy_live2d_support(source: Path, destination: Path) -> list[str]:
+    """Fill missing optional Live2D runtime files without replacing a release's copy."""
+    copied = []
+    for relative in _LIVE2D_SUPPORT_PATHS:
+        source_file = source / relative
+        destination_file = destination / relative
+        if source_file == destination_file or not source_file.is_file() or destination_file.exists():
+            continue
+        destination_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_file, destination_file)
+        copied.append(relative)
+    return copied
+
+
+def game_uses_live2d(game_path: str | Path) -> bool:
+    """Detect extracted Cubism models without importing game or engine code."""
+    game_directory = Path(game_path) / "game"
+    for directory, _, files in os.walk(game_directory):
+        if any(name.lower().endswith(".model3.json") for name in files):
+            return True
+    return False
+
+
+class Live2DSupportError(RuntimeError):
+    pass
+
 
 class SDKNotCachedError(RuntimeError):
     pass
@@ -237,6 +272,31 @@ class RenPySDKManager:
             logger.info("Removed cached Ren'Py SDK %s", release)
             return True
 
+    def prepare_live2d_support(
+        self,
+        sdk_path: str | Path,
+        game_path: str | Path,
+        build_source: str | Path,
+    ) -> list[str]:
+        """Supply a detected Live2D game with configured or bundled runtime support."""
+        if not game_uses_live2d(build_source):
+            return []
+
+        sdk = Path(sdk_path)
+        release = self._release_for_path(sdk)
+        with self._lock(release):
+            copied = _copy_live2d_support(self.default_path, sdk)
+            copied.extend(_copy_live2d_support(Path(game_path), sdk))
+
+        if not (sdk / _LIVE2D_WEB).is_file():
+            configured_web = self.default_path / _LIVE2D_WEB
+            raise Live2DSupportError(
+                f"Live2D content detected, but Ren'Py SDK {release} has no browser Cubism runtime. "
+                f"Install Cubism SDK for Web as {configured_web}, then retry the build. "
+                "The game cannot run in a browser without it."
+            )
+        return copied
+
     def ensure(self, release: str, cancel_event: threading.Event | None = None) -> Path:
         """Return a complete cached SDK, downloading it atomically if necessary."""
         if release_version(release) != release:
@@ -271,6 +331,8 @@ class RenPySDKManager:
                         custom = self.default_path / "web" / name
                         if custom.is_file():
                             shutil.copy2(custom, payload / "web" / name)
+
+                    _copy_live2d_support(self.default_path, payload)
 
                     if cancel_event and cancel_event.is_set():
                         raise SDKPreparationCancelled("SDK preparation was cancelled")

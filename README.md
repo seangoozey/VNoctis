@@ -1053,6 +1053,8 @@ unzip -l /renpy-sdk/CubismSdkForWeb-*.zip | grep -i "live2dcubismcore.js"
 
 Rebuild the affected game after installing the libraries and verify its animations in the target browser. Supplying the libraries does not guarantee compatibility for custom Live2D wrappers or games built against a different engine/SDK version.
 
+Versioned SDK caches inherit these Live2D files from the configured SDK both when they are prepared and when a build starts, so existing caches pick up a later Web SDK installation without being downloaded again. If an imported PC game includes native Cubism libraries but the selected SDK does not, the builder fills the missing native files from that game. The browser runtime is separate and cannot be recovered from a PC-only distribution; builds containing Cubism models stop with an actionable error when `lib/web/live2dcubismcore.js` is unavailable rather than publishing a game that cannot render them.
+
 > **Tip:** If you rebuild your Docker containers frequently, consider adding these extraction commands to a setup script or placing the pre-extracted files directly in your mounted `RENPY_SDK_PATH` on the host so they persist across container recreations.
 
 ---

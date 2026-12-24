@@ -13,11 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from builder import RenPyBuilder
 from sdk_manager import (
+    Live2DSupportError,
     RenPySDKManager,
     SDKInUseError,
     SDKNotCachedError,
     SDKPreparationCancelled,
     detect_renpy_version,
+    game_uses_live2d,
     release_version,
 )
 
@@ -84,6 +86,10 @@ class SDKCacheTests(unittest.TestCase):
         make_usable_sdk(self.default, "8.5.2.26010301")
         (self.default / "web/index.html").write_text("custom index")
         (self.default / "web/web-presplash.webp").write_bytes(b"custom image")
+        (self.default / "lib/web").mkdir(parents=True)
+        (self.default / "lib/web/live2dcubismcore.js").write_text("web live2d")
+        (self.default / "lib/py3-linux-x86_64").mkdir(parents=True)
+        (self.default / "lib/py3-linux-x86_64/libLive2DCubismCore.so").write_bytes(b"default native")
         self.manager = RenPySDKManager(self.default, "8.5.2.26010301")
 
     def tearDown(self):
@@ -108,11 +114,59 @@ class SDKCacheTests(unittest.TestCase):
                 self.assertTrue((installed / "renpy.sh").stat().st_mode & 0o111)
             self.assertEqual((installed / "web/index.html").read_text(), "custom index")
             self.assertEqual((installed / "web/renpy.js").read_text(), "runtime")
+            self.assertEqual((installed / "lib/web/live2dcubismcore.js").read_text(), "web live2d")
+            self.assertEqual(
+                (installed / "lib/py3-linux-x86_64/libLive2DCubismCore.so").read_bytes(),
+                b"default native",
+            )
             self.assertEqual(detect_renpy_version(installed), "8.6.2.26112614")
             self.assertEqual(self.manager.ensure("8.6.2"), installed)
         self.assertEqual(len(downloads), 2)
         self.assertFalse((installed / "sdk.tar.bz2").exists())
         self.assertFalse((installed / "web.zip").exists())
+
+    def test_live2d_preflight_uses_bundled_native_and_preserves_configured_files(self):
+        with patch.object(self.manager, "_download", side_effect=self.fake_download([])):
+            installed = self.manager.ensure("8.6.2")
+        game = self.root / "game"
+        native = game / "lib/py3-windows-x86_64/Live2DCubismCore.dll"
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b"bundled native")
+        bundled_linux = game / "lib/py3-linux-x86_64/libLive2DCubismCore.so"
+        bundled_linux.parent.mkdir(parents=True)
+        bundled_linux.write_bytes(b"do not replace configured native")
+        model = game / "game/images/model.model3.json"
+        model.parent.mkdir(parents=True)
+        model.write_text("{}")
+
+        copied = self.manager.prepare_live2d_support(installed, game, game)
+
+        self.assertEqual(copied, ["lib/py3-windows-x86_64/Live2DCubismCore.dll"])
+        self.assertEqual((installed / "lib/py3-windows-x86_64/Live2DCubismCore.dll").read_bytes(), b"bundled native")
+        self.assertEqual(
+            (installed / "lib/py3-linux-x86_64/libLive2DCubismCore.so").read_bytes(),
+            b"default native",
+        )
+        self.assertEqual((installed / "lib/web/live2dcubismcore.js").read_text(), "web live2d")
+        self.assertEqual(self.manager.prepare_live2d_support(installed, game, game), [])
+
+    def test_live2d_preflight_rejects_missing_browser_runtime(self):
+        (self.default / "lib/web/live2dcubismcore.js").unlink()
+        with patch.object(self.manager, "_download", side_effect=self.fake_download([])):
+            installed = self.manager.ensure("8.6.2")
+        game = self.root / "game"
+        model = game / "game/images/model.model3.json"
+        model.parent.mkdir(parents=True)
+        model.write_text("{}")
+
+        with self.assertRaisesRegex(Live2DSupportError, "browser Cubism runtime.*retry the build"):
+            self.manager.prepare_live2d_support(installed, game, game)
+
+    def test_live2d_detection_ignores_games_without_models(self):
+        game = self.root / "game"
+        (game / "game").mkdir(parents=True)
+        self.assertFalse(game_uses_live2d(game))
+        self.assertEqual(self.manager.prepare_live2d_support(self.default, game, game), [])
 
     def test_failed_install_leaves_no_apparent_cache(self):
         with patch.object(self.manager, "_download", side_effect=OSError("offline")):

@@ -386,6 +386,15 @@ class RenPyBuilder:
                     await _log(f"[vnm-builder] Applied patch: {name}")
                 build_source = str(overlay_dir)
 
+            live2d_support = await owned_file_work(
+                self.sdk_manager.prepare_live2d_support,
+                sdk_path,
+                game_path,
+                build_source,
+            )
+            for name in live2d_support:
+                await _log(f"[vnm-builder] Installed bundled Live2D support: {name}")
+
             # Both compatibility and metadata hooks share the same disposable
             # overlay in every build mode; neither writes to imported sources.
             await owned_file_work(materialize_mutable_files, overlay_dir)
