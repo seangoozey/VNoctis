@@ -15,6 +15,7 @@ test('SDK jobs have distinct stages and log labels', () => {
 test('build cards expose SDK status and admin dashboard exposes safe cache removal', () => {
   const progress = source('src/components/BuildProgress.jsx');
   assert.equal((progress.match(/<GameSdkStatus gameId=\{gameId\} \/>/g) || []).length, 2);
+  assert.match(source('src/components/GameDetailModal.jsx'), /<CompressionOptions gameId=\{gameId\} onChange=\{setBuildOptions\} \/>\s*<GameSdkStatus gameId=\{gameId\} \/>/);
   assert.match(source('src/components/GameSdkStatus.jsx'), /Start Build will queue the download automatically/);
   assert.match(source('src/pages/Dashboard.jsx'), /!isOffline && isAdmin && <SdkCache \/>/);
   const cache = source('src/components/SdkCache.jsx');

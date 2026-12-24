@@ -4,7 +4,7 @@ import api from '../hooks/useApi';
 import useAuth from '../hooks/useAuth';
 
 const stateLabels = {
-  configured: 'Server SDK ready',
+  configured: 'Configured SDK cached',
   cached: 'Matching SDK cached',
   missing: 'SDK download required',
   preparing: 'SDK download in progress',
@@ -71,6 +71,10 @@ export default function GameSdkStatus({ gameId }) {
         <div className="flex justify-between gap-3">
           <dt className="text-gray-400">Game engine</dt>
           <dd className="font-mono text-gray-200 text-right break-all">{sdk?.gameVersion || (sdk ? 'Not detected' : '—')}</dd>
+        </div>
+        <div className="flex justify-between gap-3">
+          <dt className="text-gray-400">Build SDK</dt>
+          <dd className="font-mono text-gray-200 text-right break-all">{sdk ? (state === 'configured' ? sdk.configuredVersion : sdk.release) || '—' : '—'}</dd>
         </div>
         <div className="flex justify-between gap-3">
           <dt className="text-gray-400">Required release</dt>

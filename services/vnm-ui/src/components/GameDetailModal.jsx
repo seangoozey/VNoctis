@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import CompressionOptions from './CompressionOptions';
+import GameSdkStatus from './GameSdkStatus';
 import ScreenshotLightbox from './ScreenshotLightbox';
 import MetadataEditModal from './MetadataEditModal';
 import SaveHistoryModal from './SaveHistoryModal';
@@ -751,6 +752,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
               Choose how to build <strong>{title}</strong> for the web.
             </p>
             <CompressionOptions gameId={gameId} onChange={setBuildOptions} />
+            <GameSdkStatus gameId={gameId} />
             <div className="flex justify-end gap-3">
               <button
                 onClick={() => setShowBuildOptions(false)}
