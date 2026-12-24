@@ -142,17 +142,27 @@ Keep `.env` and runtime data out of Git.
 ### Build from source
 
 This works without published registry images and builds the checked-out version.
-The overlay preserves the base file's data mounts:
+Set these values in `.env`:
+
+```dotenv
+VNM_PULL_POLICY=never
+VNM_API_IMAGE=vnoctis-vnm-api:local
+VNM_BUILDER_IMAGE=vnoctis-vnm-builder:local
+VNM_UI_IMAGE=vnoctis-vnm-ui:local
+```
+
+Then use the single Compose file:
 
 ```bash
-docker compose -f compose.yml -f compose.build.yml config --quiet
-docker compose -f compose.yml -f compose.build.yml up -d --build
+docker compose config --quiet
+docker compose up -d --build
 ```
 
 ### Use published images
 
 Use this after the fork's [Docker Images workflow](https://github.com/seangoozey/VNoctis/actions/workflows/docker-images.yml)
-has successfully published accessible packages:
+has successfully published accessible packages. Keep `VNM_PULL_POLICY=missing`
+and the published `VNM_*_IMAGE` values in `.env`:
 
 ```bash
 docker compose pull
@@ -211,14 +221,16 @@ ${VNM_ROOT}/
 | Variable | Default | Description |
 |---|---|---|
 | `HOST_PORT` | `6773` | Port exposed on the host for the web UI |
+| `VNM_UI_GROUP_ADD` | *(required)* | Additional numeric group for the UI container; set `999` for the existing server or your host-specific group ID |
 
 ### Images
 
 | Variable | Default | Description |
 |---|---|---|
-| `VNM_API_IMAGE` | `ghcr.io/seangoozey/vnoctis-vnm-api:latest` | Optional override for the API image used by `compose.yml` |
-| `VNM_BUILDER_IMAGE` | `ghcr.io/seangoozey/vnoctis-vnm-builder:latest` | Optional override for the builder image used by `compose.yml` |
-| `VNM_UI_IMAGE` | `ghcr.io/seangoozey/vnoctis-vnm-ui:latest` | Optional override for the UI image used by `compose.yml` |
+| `VNM_PULL_POLICY` | `missing` | Image pull policy for all services; use `never` with local source-build tags |
+| `VNM_API_IMAGE` | `ghcr.io/seangoozey/vnoctis-vnm-api:latest` | API image; use `vnoctis-vnm-api:local` for source builds |
+| `VNM_BUILDER_IMAGE` | `ghcr.io/seangoozey/vnoctis-vnm-builder:latest` | Builder image; use `vnoctis-vnm-builder:local` for source builds |
+| `VNM_UI_IMAGE` | `ghcr.io/seangoozey/vnoctis-vnm-ui:latest` | UI image; use `vnoctis-vnm-ui:local` for source builds |
 
 ### Authentication
 
@@ -914,8 +926,7 @@ see [fork development](docs/fork-development.md).
 
 ```text
 ├── .github/workflows/         # Container image publication
-├── compose.yml               # Published-image stack; bind-mounted data
-├── compose.build.yml         # Thin local source-build overlay; same data mounts
+├── compose.yml               # Unified published-image/source-build stack; bind-mounted data
 ├── compose_local_build.yml   # Legacy standalone named-volume stack
 ├── .env.example              # Compose settings template
 ├── docs/                     # Fork migration, saves, storage and background jobs
@@ -981,7 +992,7 @@ maintainer checkout. It is not supplied by a clone and is not backed up by Git.
 | **Game downloads repeat / offline preparation unavailable** | Use HTTPS or localhost, check Dashboard storage/readiness, and verify the browser supports service workers and has free storage. A rebuild changes cache identity. |
 | **Save backup ZIP does not load in a desktop game** | It is a VNoctis reimport package, not a desktop save conversion. Use **Import backup ZIP** in Save History or Dashboard; native compatibility depends on engine versions. |
 | **Logs disappear when closing a launcher** | Open **Jobs → View log** or `/build-log/<jobId>`. The durable log remains until its job record is explicitly removed. |
-| **Published fork image cannot be pulled** | Verify the fork's Docker Images workflow completed and the GHCR package is public, or authenticate with package access. Use the source-build overlay until publication is ready. |
+| **Published fork image cannot be pulled** | Verify the fork's Docker Images workflow completed and the GHCR package is public, or authenticate with package access. Use the `.env` source-build configuration until publication is ready. |
 | **Static gallery not updating** | Use **Admin → R2 Settings → Regenerate Gallery** (or `POST /api/v1/publish/gallery`) to force a gallery rebuild. This uploads a fresh `index.html` and `gallery.json` without re-uploading any game files. |
 
 ---

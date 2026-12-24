@@ -6,12 +6,17 @@
 # By default, this file pulls the GitHub Container Registry images published
 # from seangoozey/VNoctis. Override VNM_API_IMAGE, VNM_BUILDER_IMAGE, and
 # VNM_UI_IMAGE in .env if you want to use a fork or another registry.
-# To build locally with the same mounts, add -f compose.build.yml.
+# For a source build, set those images to local tags and VNM_PULL_POLICY=never
+# in .env, then run: docker compose up -d --build
+# No additional Compose file or -f option is required.
 
 services:
   vnm-api:
     image: ${VNM_API_IMAGE:-ghcr.io/seangoozey/vnoctis-vnm-api:latest}
-    # build: ./services/vnm-api
+    pull_policy: ${VNM_PULL_POLICY:-missing}
+    build:
+      context: ./services/vnm-api
+      dockerfile: Dockerfile
     container_name: vnm-api
     restart: unless-stopped
     logging:
@@ -59,7 +64,10 @@ services:
 
   vnm-builder:
     image: ${VNM_BUILDER_IMAGE:-ghcr.io/seangoozey/vnoctis-vnm-builder:latest}
-    # build: ./services/vnm-builder
+    pull_policy: ${VNM_PULL_POLICY:-missing}
+    build:
+      context: ./services/vnm-builder
+      dockerfile: Dockerfile
     container_name: vnm-builder
     restart: unless-stopped
     logging:
@@ -105,9 +113,14 @@ services:
 
   vnm-ui:
     image: ${VNM_UI_IMAGE:-ghcr.io/seangoozey/vnoctis-vnm-ui:latest}
-    # build: ./services/vnm-ui
+    pull_policy: ${VNM_PULL_POLICY:-missing}
+    build:
+      context: ./services/vnm-ui
+      dockerfile: Dockerfile
     container_name: vnm-ui
     restart: unless-stopped
+    group_add:
+      - "${VNM_UI_GROUP_ADD:?Set VNM_UI_GROUP_ADD in .env}"
     logging:
       driver: json-file
       options:

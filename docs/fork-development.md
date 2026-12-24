@@ -55,13 +55,23 @@ is enabled. Verify its first successful run and package visibility before using
 anonymous image pulls. This change does not establish that those packages are
 already published. Prefer immutable image tags/digests for a tested deployment.
 
-Source builds need no published package. The thin build overlay keeps the same
-bind mounts and environment as the base Compose file:
+Source builds need no published package. The unified `compose.yml` keeps the same
+bind mounts and environment for builds and published-image deployments. Set these
+values in `.env`:
+
+```dotenv
+VNM_PULL_POLICY=never
+VNM_API_IMAGE=vnoctis-vnm-api:local
+VNM_BUILDER_IMAGE=vnoctis-vnm-builder:local
+VNM_UI_IMAGE=vnoctis-vnm-ui:local
+```
+
+Then run:
 
 ```bash
-sudo docker compose -f compose.yml -f compose.build.yml config --quiet
-sudo docker compose -f compose.yml -f compose.build.yml build vnm-api vnm-builder vnm-ui
-sudo docker compose -f compose.yml -f compose.build.yml up -d --no-build --force-recreate vnm-api vnm-builder vnm-ui
+sudo docker compose config --quiet
+sudo docker compose build vnm-api vnm-builder vnm-ui
+sudo docker compose up -d --no-build --force-recreate vnm-api vnm-builder vnm-ui
 ```
 
 The older standalone `compose_local_build.yml` uses named data volumes. Existing
@@ -91,8 +101,8 @@ Before changing that checkout:
    invocation until its overrides have been compared. In the current server
    setup that means continuing to use **both** `-f compose.yml` and
    `-f compose.save-sync.yml`. Do not drop the latter just because its name is
-   historical. The new source overlay can replace only its build/image entries;
-   retain any other local settings separately.
+   historical. The unified build/image configuration replaces only the old
+   build overlay; retain any other local settings separately.
 5. Build/pull the chosen images, recreate the services and verify users, library,
    save ownership/history, imports, animations, Jobs and storage behavior before
    treating the transition as complete. Keep the pre-transition data backup for
