@@ -997,6 +997,10 @@ maintainer checkout. It is not supplied by a clone and is not backed up by Git.
 
 ---
 
+## 🧰 Legacy SDK Native Runtime
+
+The builder image includes the Mesa OpenGL runtime (`libGL.so.1`, GLX, and Mesa DRI drivers) required by older Ren’Py Linux binaries such as Ren’Py 7.4.4, even when builds use headless SDL drivers. Its Docker build verifies that `libGL.so.1` is registered, so missing native libraries surface while building the image rather than during a game build.
+
 ## 🎭 Live2D Support
 
 Some Ren'Py games use [Live2D Cubism](https://www.live2d.com/) for animated character models. Ren'Py's launcher GUI has a built-in "Install Live2D" button, but in a headless Docker environment you need to manually extract the SDK files into your Ren'Py SDK directory.

@@ -3,6 +3,8 @@ FROM python:3.11-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gosu curl unzip bzip2 \
     jpegoptim pngquant libwebp-dev \
+    libgl1 libglx-mesa0 libgl1-mesa-dri \
+  && ldconfig -p | grep -q 'libGL\.so\.1' \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

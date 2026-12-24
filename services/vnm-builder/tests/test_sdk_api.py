@@ -21,6 +21,15 @@ def web_zip_bytes():
     return data.getvalue()
 
 
+class BuilderImageTests(unittest.TestCase):
+    def test_builder_image_includes_and_verifies_legacy_opengl_runtime(self):
+        dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text(encoding="utf-8")
+        for package in ("libgl1", "libglx-mesa0", "libgl1-mesa-dri"):
+            self.assertIn(package, dockerfile)
+        self.assertIn("ldconfig -p", dockerfile)
+        self.assertIn("libGL\\.so\\.1", dockerfile)
+
+
 class SDKSupportAPITests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
