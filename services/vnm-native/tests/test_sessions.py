@@ -9,6 +9,7 @@ from sessions import (
     basic_auth_header,
     kasm_http_url,
     kasm_ws_url,
+    rewrite_sdp_for_loopback,
 )
 
 
@@ -129,6 +130,29 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SessionError) as ctx:
             mgr.get_session_for_proxy("s1")
         self.assertEqual(ctx.exception.status_code, 409)
+
+
+class SdpRewriteTests(unittest.TestCase):
+    SDP = (
+        "v=0\r\n"
+        "a=candidate:1 1 udp 2130706431 172.18.0.4 10000 typ host generation 0\r\n"
+        "a=candidate:2 1 udp 2130706431 192.168.1.50 54321 typ srflx raddr 172.18.0.4 rport 10000\r\n"
+        "a=candidate:3 1 udp 2130706431 abcd-123.local 10000 typ host generation 0\r\n"
+        "m=video 10000 UDP/TLS/RTP/SAVPF 96\r\n"
+    )
+
+    def test_rewrites_host_candidate_and_drops_others(self):
+        out = rewrite_sdp_for_loopback(self.SDP, 61234)
+        self.assertIn("a=candidate:1 1 udp 2130706431 127.0.0.1 61234 typ host generation 0\r\n", out)
+        self.assertNotIn("typ srflx", out)
+        self.assertNotIn(".local", out)
+        self.assertIn("m=video 10000", out)
+
+    def test_strips_mdns_only_for_offers(self):
+        out = rewrite_sdp_for_loopback(self.SDP, None, strip_mdns=True)
+        self.assertNotIn(".local", out)
+        self.assertIn("172.18.0.4 10000", out)
+        self.assertIn("typ srflx", out)
 
 
 if __name__ == "__main__":

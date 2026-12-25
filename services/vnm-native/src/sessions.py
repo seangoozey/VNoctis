@@ -215,6 +215,7 @@ class SessionManager:
             "createdAt": session["createdAt"],
             "activeStreams": session["activeStreams"],
             "resolution": session["resolution"],
+            "mode": session.get("mode", "vnc"),
         }
 
     async def list_sessions(self) -> list[dict]:
@@ -225,10 +226,13 @@ class SessionManager:
         session = self.sessions.get(session_id)
         return self._public_session(session) if session and session["status"] != "stopped" else None
 
-    async def create_session(self, game_id: str, resolution: str | None = None) -> dict:
+    async def create_session(self, game_id: str, resolution: str | None = None, mode: str | None = None) -> dict:
         entry = next((g for g in self.settings["catalog"] if g["id"] == game_id), None)
         if entry is None:
             raise SessionError("Unknown game.", status_code=404)
+        mode = mode or self.settings.get("default_mode", "webrtc")
+        if mode not in ("vnc", "webrtc"):
+            raise SessionError("mode must be 'vnc' or 'webrtc'", status_code=400)
         seed = self.seed_status.get(game_id, {})
         if seed.get("status") != "ready":
             detail = seed.get("detail") or "Game files are not staged yet."
@@ -247,6 +251,11 @@ class SessionManager:
 
             session_id = uuid.uuid4().hex[:16]
             vnc_pw = secrets.token_urlsafe(24)
+            signal_token = secrets.token_urlsafe(18)
+            image = (
+                self.settings["runtime_image"] if mode == "vnc"
+                else self.settings.get("webrtc_runtime_image", "vnm-native-webrtc:local")
+            )
             user_id = "local-user"
             save_dir_container = f"/saves/{user_id}/{entry['id']}"
             save_dir_host_volume = Path("/saves") / user_id / entry["id"]
@@ -258,16 +267,26 @@ class SessionManager:
 
             def _create_and_run():
                 client = self._docker()
-                return client.containers.run(
-                    self.settings["runtime_image"],
-                    detach=True,
-                    name=f"vnm-native-{session_id}",
-                    environment={
+                if mode == "vnc":
+                    container_env = {
                         "VNC_PW": vnc_pw,
                         "GAME_LAUNCH_SCRIPT": entry["launchScript"],
                         "GAME_SAVE_DIR": save_dir_container,
                         "VNC_RESOLUTION": resolution,
-                    },
+                    }
+                else:
+                    container_env = {
+                        "GAME_LAUNCH_SCRIPT": entry["launchScript"],
+                        "GAME_SAVE_DIR": save_dir_container,
+                        "GAME_RESOLUTION": resolution,
+                        "SIGNAL_TOKEN": signal_token,
+                        "ICE_UDP_PORT": "10000",
+                    }
+                run_kwargs = dict(
+                    image=image,
+                    detach=True,
+                    name=f"vnm-native-{session_id}",
+                    environment=container_env,
                     volumes={
                         entry["volume"]: {"bind": "/game", "mode": "ro"},
                         self.settings["saves_volume"]: {"bind": "/saves", "mode": "rw"},
@@ -284,6 +303,14 @@ class SessionManager:
                     security_opt=["no-new-privileges:true"],
                     restart_policy={"Name": "no"},
                 )
+                if mode == "webrtc":
+                    # Publish aiortc's ICE UDP port ONLY on host loopback with an explicit free port.
+                    import socket
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                        s.bind(("127.0.0.1", 0))
+                        free_port = s.getsockname()[1]
+                    run_kwargs["ports"] = {"10000/udp": ("127.0.0.1", free_port)}
+                return client.containers.run(**run_kwargs)
 
             try:
                 container = await asyncio.to_thread(_create_and_run)
@@ -305,6 +332,8 @@ class SessionManager:
                 "vncPassword": vnc_pw,
                 "ip": None,
                 "resolution": resolution,
+                "mode": mode,
+                "signalToken": signal_token,
             }
             self.sessions[session_id] = session
             asyncio.create_task(self._monitor_session(session_id))
@@ -329,18 +358,32 @@ class SessionManager:
             ip = net.get("IPAddress")
             if not ip:
                 continue
+            if session.get("mode") == "webrtc":
+                ports_map = (attrs.get("NetworkSettings", {}).get("Ports") or {}).get("10000/udp") or []
+                if ports_map and ports_map[0].get("HostPort"):
+                    session["hostUdpPort"] = int(ports_map[0]["HostPort"])
+                else:
+                    continue
             session["ip"] = ip
             try:
-                async with httpx.AsyncClient(verify=False, timeout=3.0) as client:
-                    resp = await client.get(
-                        kasm_http_url(ip, "/"),
-                        headers={"Authorization": basic_auth_header(session["vncPassword"])},
-                    )
-                if resp.status_code == 200:
-                    session["status"] = "running"
-                    ready = True
-                    break
-            except httpx.HTTPError:
+                if session.get("mode") == "webrtc":
+                    async with httpx.AsyncClient(timeout=3.0) as client:
+                        resp = await client.get(f"http://{ip}:8080/healthz")
+                    if resp.status_code == 200 and resp.json().get("ok"):
+                        session["status"] = "running"
+                        ready = True
+                        break
+                else:
+                    async with httpx.AsyncClient(verify=False, timeout=3.0) as client:
+                        resp = await client.get(
+                            kasm_http_url(ip, "/"),
+                            headers={"Authorization": basic_auth_header(session["vncPassword"])},
+                        )
+                    if resp.status_code == 200:
+                        session["status"] = "running"
+                        ready = True
+                        break
+            except (httpx.HTTPError, ValueError):
                 continue
         if not ready and session["status"] != "stopped" and session["status"] != "exited":
             session["status"] = "error"
@@ -411,6 +454,32 @@ class SessionManager:
         if not session.get("ip"):
             raise SessionError("Session stream is still starting.", status_code=409)
         return session
+
+
+def rewrite_sdp_for_loopback(sdp: str, mapped_port: int | None, strip_mdns: bool = False) -> str:
+    """Rewrite host candidate lines to loopback published port (or strip mDNS).
+
+    With port=None only filters mDNS .local candidates; otherwise keeps host
+    candidates rewritten to 127.0.0.1:<mapped_port> and drops non-host candidates.
+    """
+    out: list[str] = []
+    for line in sdp.splitlines(keepends=True):
+        stripped = line.strip()
+        ending = "\r\n" if line.endswith("\r\n") else "\n"
+        if stripped.startswith("a=candidate:"):
+            parts = stripped[len("a=candidate:"):].split()
+            if ".local" in stripped:
+                # Unresolvable mDNS names never route over loopback port mapping.
+                continue
+            if mapped_port is not None:
+                if len(parts) >= 8 and parts[6].lower() == "typ" and parts[7] == "host":
+                    parts[4] = "127.0.0.1"
+                    parts[5] = str(mapped_port)
+                    out.append("a=candidate:" + " ".join(parts) + ending)
+                # Drop non-host candidates when using direct loopback port mapping.
+                continue
+        out.append(line)
+    return "".join(out)
 
 
 def re_resolution(value: str) -> bool:

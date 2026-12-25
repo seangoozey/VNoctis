@@ -70,10 +70,16 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
                 catalog = parsed
         except json.JSONDecodeError:
             pass
+    default_mode = source.get("VNM_NATIVE_STREAM_MODE", "webrtc")
+    if default_mode not in ("vnc", "webrtc"):
+        default_mode = "webrtc"
+
     return {
         "token": token,
         "runtime_image": source.get("VNM_NATIVE_RUNTIME_IMAGE", "vnm-native-runtime:local"),
-        "network_name": source.get("VNM_NATIVE_NETWORK", "vnm-native-local-net"),
+        "webrtc_runtime_image": source.get("VNM_NATIVE_WEBRTC_IMAGE", "vnm-native-webrtc:local"),
+        "default_mode": default_mode,
+        "network_name": source.get("VNM_NATIVE_NETWORK", "vnm-native-ingress"),
         "project_label": source.get("VNM_NATIVE_PROJECT", "vnm-native-local"),
         "saves_volume": source.get("VNM_NATIVE_SAVES_VOLUME", "vnm-native-saves"),
         "max_sessions": max(1, min(16, int(source.get("VNM_NATIVE_MAX_SESSIONS", "2")))
@@ -83,6 +89,6 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "mem_limit": source.get("VNM_NATIVE_MEM_LIMIT", "4g"),
         "cpus": float(source.get("VNM_NATIVE_CPUS", "4"))
             if str(source.get("VNM_NATIVE_CPUS", "4")).replace(".", "", 1).isdigit() else 4.0,
-        "default_resolution": source.get("VNM_NATIVE_RESOLUTION", "1280x960"),
+        "default_resolution": source.get("VNM_NATIVE_RESOLUTION", "1280x720"),
         "catalog": validate_catalog(catalog),
     }

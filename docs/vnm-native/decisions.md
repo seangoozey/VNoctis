@@ -55,6 +55,12 @@ Owner does not need every game made playable — there are always other games. `
 - Docker socket is mounted **only** into the supervisor — never into `vnm-api`, and never exposed to the browser. Supervisor port binds to `127.0.0.1` in local mode; browser traffic to KasmVNC is reverse-proxied by the supervisor with upstream Basic Auth injected server-side, so browsers never see container credentials or container IPs.
 - Security hardening note for later production integration (addresses owner concern 3.b.2): Docker socket access is root-equivalent on the host. Before exposing beyond trusted local admin use, restrict Docker API calls via a socket proxy or rootless Docker and re-validate with owner.
 
+### D13. WebRTC H.264 + Opus in one peer connection over loopback UDP (no TURN) — Decided for prototype spike
+- Owner rejected VNC picture quality (washed out/blurry 720p-like look) and considered chasing VNC audio further low-value ("Let's give webrtc a shot").
+- Native `<video>` WebRTC with H.264 (5–16 Mbps custom libx264 bounds) + Opus in one `RTCPeerConnection` replaces separate RFB + AudioWorklet pipes with browser-native A/V synchronization.
+- Local-only transport uses a single published loopback UDP port per container (`127.0.0.1:<random>:10000/udp`) and SDP candidate rewriting in the supervisor, avoiding TURN/coturn and loopback NAT asymmetry. No external TURN credentials or STUN traffic for local play.
+- Semantic input stays simple: browser mouse/keyboard events → signaling WebSocket → X11 XTest. `RawVideoTrack`/`PulseAudioTrack` remain capture-based (x11grab + Pulse monitor), so any game that renders and plays audio on X11/Pulse works without engine-specific code.
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected
@@ -71,6 +77,12 @@ See D11.
 
 ### R5. Offline native play / native-offline-to-web save merging — Rejected (owner never used offline play)
 Native saves are per-user server-side directories. Web and native saves are not expected to merge offline.
+
+### R6. Custom Ren'Py scene-graph / display-driver interpreter socket — Rejected by owner
+Idea: hook Ren'Py's renderer/display driver in-container and serialize scene graphs or draw commands to re-render natively in browser. Owner rejected: engine-version dependent (Ren'Py 7.4 vs 8.5 internals differ), high complexity for low return over time-cost metric (D10). Keep X11/Pulse capture transport-agnostic.
+
+### R7. TURN/coturn relay for loopback-only prototype — Rejected
+With `external-ip=127.0.0.1`, Docker loopback UDP NAT produced asymmetric endpoint tuples (peer reflexive pair checks failed or only worked intermittently depending on container network mode), and Docker does not publish ports on `internal: true` networks. Direct loopback UDP port publishing + SDP host-candidate rewrite (D13) is simpler and needs zero TURN daemon.
 
 ## Proposed defaults (pending owner confirmation during implementation)
 

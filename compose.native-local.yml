@@ -3,6 +3,7 @@
 #
 # Usage (from repo root):
 #   docker build -t vnm-native-runtime:local ./services/vnm-native/runtime
+#   docker build -t vnm-native-webrtc:local ./services/vnm-native/webrtc-runtime
 #   docker compose -f compose.native-local.yml up -d --build
 #   Open http://127.0.0.1:8310/  (token: vnm-native-local-dev unless overridden)
 
@@ -19,14 +20,16 @@ services:
     environment:
       VNM_NATIVE_LOCAL_TOKEN: ${VNM_NATIVE_LOCAL_TOKEN:-vnm-native-local-dev}
       VNM_NATIVE_RUNTIME_IMAGE: vnm-native-runtime:local
-      VNM_NATIVE_NETWORK: vnm-native-local-net
+      VNM_NATIVE_NETWORK: vnm-native-ingress
       VNM_NATIVE_PROJECT: vnm-native-local
       VNM_NATIVE_SAVES_VOLUME: vnm-native-saves
       VNM_NATIVE_MAX_SESSIONS: ${VNM_NATIVE_MAX_SESSIONS:-2}
       VNM_NATIVE_IDLE_TIMEOUT_SECONDS: ${VNM_NATIVE_IDLE_TIMEOUT_SECONDS:-900}
       VNM_NATIVE_MEM_LIMIT: ${VNM_NATIVE_MEM_LIMIT:-4g}
       VNM_NATIVE_CPUS: ${VNM_NATIVE_CPUS:-4}
-      VNM_NATIVE_RESOLUTION: ${VNM_NATIVE_RESOLUTION:-1280x960}
+      VNM_NATIVE_RESOLUTION: ${VNM_NATIVE_RESOLUTION:-1280x720}
+      VNM_NATIVE_STREAM_MODE: ${VNM_NATIVE_STREAM_MODE:-webrtc}
+      VNM_NATIVE_WEBRTC_IMAGE: vnm-native-webrtc:local
     volumes:
       # Only the supervisor ever talks to Docker; game containers never mount the socket.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -43,8 +46,9 @@ networks:
   # Supervisor is reachable from the host published port on this normal bridge.
   ingress:
     name: vnm-native-ingress
-  # Game containers live ONLY on this internal network (no internet egress).
-  # Supervisor is dual-homed so it can reach game containers here.
+  # Optional isolated network. Game containers currently attach to `ingress`
+  # because WebRTC mode publishes one loopback UDP port (Docker does not apply
+  # published ports on containers attached only to an `internal` network).
   native-net:
     name: vnm-native-local-net
     internal: true

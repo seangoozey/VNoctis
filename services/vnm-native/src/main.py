@@ -99,6 +99,7 @@ class LoginBody(BaseModel):
 class CreateSessionBody(BaseModel):
     gameId: str
     resolution: str | None = None
+    mode: str | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -152,7 +153,7 @@ async def sessions(_=Depends(require_auth)):
 @app.post("/api/sessions")
 async def create_session(body: CreateSessionBody, _=Depends(require_auth)):
     try:
-        session = await app.state.manager.create_session(body.gameId, body.resolution)
+        session = await app.state.manager.create_session(body.gameId, body.resolution, body.mode)
     except SessionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return session
@@ -174,6 +175,90 @@ async def game_log(session_id: str, _=Depends(require_auth)):
     except SessionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return {"log": log}
+
+
+# WebRTC uses direct loopback UDP port forwarding (no TURN relay needed locally).
+
+
+# ── WebRTC signaling bridge (SDP offer/answer + input events; A/V over loopback UDP) ──
+
+@app.websocket("/api/sessions/{session_id}/webrtc")
+async def webrtc_signal_proxy(websocket: WebSocket, session_id: str):
+    token = websocket.cookies.get(COOKIE_NAME) or websocket.query_params.get("token")
+    if not _token_valid(token):
+        await websocket.close(code=4401)
+        return
+    manager: SessionManager = app.state.manager
+    session = manager.sessions.get(session_id)
+    if not session or session.get("mode") != "webrtc" or session["status"] != "running" or not session.get("ip"):
+        await websocket.close(code=4409)
+        return
+
+    upstream_url = f"ws://{session['ip']}:8080/ws?token={session['signalToken']}"
+    try:
+        upstream = await websockets.connect(upstream_url, max_size=4 * 1024 * 1024, ping_interval=None)
+    except Exception as exc:
+        logger.warning("WebRTC signaling upstream failed: %s", exc)
+        await websocket.close(code=1011)
+        return
+
+    await websocket.accept()
+    session["activeStreams"] += 1
+    session["lastViewerAt"] = time.time()
+
+    import json as _json
+    from sessions import rewrite_sdp_for_loopback
+
+    async def browser_to_upstream():
+        while True:
+            event = await websocket.receive()
+            if event.get("type") == "websocket.disconnect":
+                break
+            if event.get("text") is not None:
+                text = event["text"]
+                try:
+                    msg = _json.loads(text)
+                    if msg.get("type") == "offer" and msg.get("sdp"):
+                        # Strip mDNS .local candidates the container cannot resolve.
+                        msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], None, strip_mdns=True)
+                        text = _json.dumps(msg)
+                except ValueError:
+                    pass
+                await upstream.send(text)
+
+    async def upstream_to_browser():
+        async for message in upstream:
+            if isinstance(message, bytes):
+                await websocket.send_bytes(message)
+            else:
+                try:
+                    msg = _json.loads(message)
+                    if msg.get("type") == "answer" and msg.get("sdp") and session.get("hostUdpPort"):
+                        msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"])
+                        message = _json.dumps(msg)
+                except ValueError:
+                    pass
+                await websocket.send_text(message)
+
+    try:
+        done, pending = await asyncio.wait(
+            {asyncio.create_task(browser_to_upstream()), asyncio.create_task(upstream_to_browser())},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        for task in done:
+            with suppress(Exception):
+                task.exception()
+    except Exception as exc:
+        logger.info("WebRTC signaling bridge closed: %s", exc)
+    finally:
+        session["activeStreams"] = max(0, session["activeStreams"] - 1)
+        session["lastViewerAt"] = time.time()
+        with suppress(Exception):
+            await upstream.close()
+        with suppress(Exception):
+            await websocket.close()
 
 
 @app.get("/api/sessions/{session_id}/audio.pcm")

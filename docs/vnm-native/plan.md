@@ -32,6 +32,16 @@ Operational gotchas discovered (documented so future sessions don't rediscover t
 4. Kasm `index.html` `initSetting` reads URL query parameters first — passing `?path=s/<id>/websockify&autoconnect=true&resize=scale` routes noVNC's WebSocket cleanly through our subpath proxy; strip COOP/COEP/CSP/X-Frame-Options headers when proxying.
 5. Kasm serves no files on `HEAD` (returns 404); HTTP proxy uses real method requests from browser `GET`s.
 
+### Phase 0b — WebRTC transport spike (2026-12-24, default transport for owner evaluation)
+
+Owner verdict on VNC spike: interface responsive, proof-of-concept functional, but picture looked washed-out/blurry (Kasm Medium JPEG cap) and custom AudioWorklet PCM audio lagged or dropped out under tightened backlog caps. Rather than keep tuning two independent pipes (RFB pixels + ad-hoc PCM stream), added a native WebRTC transport (`services/vnm-native/webrtc-runtime/`, `mode="webrtc"`, default):
+
+- Per-session WebRTC game containers run Xvfb (default `1280x720` native AC resolution, undecorated Openbox placed at 0,0 — no maximize letterboxing), PulseAudio null sink + monitor, and the native Linux game binary with `--savedir /saves/<userId>/<gameId>`.
+- A small Python `aiortc` server in that container streams **one `RTCPeerConnection`** carrying H.264 video (`x11grab` 30 fps → custom libx264 Baseline `ultrafast`/`zerolatency` 5–16 Mbps encoder) and Opus audio (`vnm_sink.monitor` 48 kHz stereo 20 ms frames). Browser renders into native `<video>` (`autoplay playsinline`), getting native browser A/V sync.
+- Loopback UDP transport without TURN: one fixed container UDP port (`10000`) published on a random host loopback port (`127.0.0.1:<port>`); supervisor proxies signaling WS and rewrites answer SDP host candidates to `127.0.0.1:<mapped_port>` (offers strip `.local` mDNS). Containers must attach to normal bridge `vnm-native-ingress` because Docker ignores published ports on `internal: true` networks.
+- Mouse/wheel/keyboard forwarded as JSON over the signaling WebSocket and injected via X11 XTest (`libX11`/`libXtst` ctypes, letterbox-normalized coordinates).
+- Verified with Playwright on AC: `1280x720` ~30 fps H.264, ~4.9 Mbps on detailed menu art, ~120 kbps Opus audio during menu music, XTest click passed Content Warning and started New Game, `Space` advanced dialogue, reconnect attaches to the same game process and existing `--savedir` saves, 11/11 unit tests pass. Subjectively comparing A/V sync and feel is now with the owner.
+
 ---
 
 ## Original full-integration draft (kept for reference once prototype is validated)

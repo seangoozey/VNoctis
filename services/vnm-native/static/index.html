@@ -34,6 +34,8 @@
     .hidden { display: none !important; }
     #playerBar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 22px; background: #111827; border-bottom: 1px solid rgba(255,255,255,.08); position: sticky; top: 0; z-index: 5; }
     #streamFrame { display: block; width: 100%; height: calc(100vh - 62px); border: 0; background: #000; }
+    #rtcVideo { display: block; width: 100%; height: calc(100vh - 62px); background: #000; object-fit: contain; }
+    select { background: #1f2937; color: #e5e7eb; border: 1px solid rgba(255,255,255,.15); border-radius: 8px; padding: 7px 10px; font-size: 13px; }
     dialog { background: #111827; color: #e5e7eb; border: 1px solid rgba(255,255,255,.15); border-radius: 12px; max-width: 900px; width: 90vw; }
     pre { background: #050814; padding: 12px; border-radius: 8px; max-height: 65vh; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
     .error { color: #fca5a5; font-size: 13px; }
@@ -60,6 +62,15 @@
 
   <main id="appMain" class="hidden">
     <div id="globalError" class="error"></div>
+    <section class="card" style="margin-bottom:14px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding:12px 16px;">
+      <div style="font-size:13px;">Stream transport:
+        <select id="modeSelect" style="margin-left:8px;">
+          <option value="webrtc" selected>WebRTC (H.264 video + Opus audio — new spike)</option>
+          <option value="vnc">VNC (KasmVNC baseline — for A/B comparison)</option>
+        </select>
+      </div>
+      <div class="muted small">Same native Linux container, save directory, and loopback auth for both transports.</div>
+    </section>
     <section class="grid" id="gamesGrid"></section>
 
     <section class="card">
@@ -84,7 +95,8 @@
         <button id="stopBtn" class="danger">Stop session</button>
       </div>
     </div>
-    <iframe id="streamFrame" allow="autoplay; fullscreen; gamepad; clipboard-read; clipboard-write; unload=*"></iframe>
+    <iframe id="streamFrame" class="hidden" allow="autoplay; fullscreen; gamepad; clipboard-read; clipboard-write; unload=*"></iframe>
+    <video id="rtcVideo" class="hidden" autoplay playsinline tabindex="0"></video>
   </div>
 
   <dialog id="logDialog">
@@ -99,6 +111,136 @@
     let currentPlayerId = null;
     let currentLogId = null;
     let knownSessions = [];
+    let rtcPc = null;
+    let rtcWs = null;
+    let rtcSessionId = null;
+
+    function stopWebRTC() {
+      if (rtcWs) { try { rtcWs.close(); } catch {} rtcWs = null; }
+      if (rtcPc) { try { rtcPc.close(); } catch {} rtcPc = null; }
+      rtcSessionId = null;
+      const video = document.getElementById('rtcVideo');
+      video.srcObject = null;
+    }
+
+    async function startWebRTC(id) {
+      stopWebRTC();
+      rtcSessionId = id;
+      const video = document.getElementById('rtcVideo');
+      video.muted = false;
+      document.getElementById('soundBtn').textContent = 'Mute sound';
+      const pc = new RTCPeerConnection({ iceServers: [] });
+      rtcPc = pc;
+      const mediaStream = new MediaStream();
+      video.srcObject = mediaStream;
+      pc.ontrack = e => {
+        if (!mediaStream.getTracks().includes(e.track)) mediaStream.addTrack(e.track);
+        video.srcObject = mediaStream;
+      };
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+      window.__vnmRtc = { pc, video, state: 'connecting' };
+
+      const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${wsProto}://${location.host}/api/sessions/${id}/webrtc`);
+      rtcWs = ws;
+      ws.onopen = async () => {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          if (pc.iceGatheringState !== 'complete') {
+            await new Promise(resolve => {
+              const timer = setTimeout(resolve, 4000);
+              const check = () => {
+                if (pc.iceGatheringState === 'complete') { clearTimeout(timer); pc.removeEventListener('icegatheringstatechange', check); resolve(); }
+              };
+              pc.addEventListener('icegatheringstatechange', check);
+              check();
+            });
+          }
+          window.__vnmRtc.state = 'offered';
+          ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
+        } catch (err) {
+          window.__vnmRtcError = String(err);
+        }
+      };
+      ws.onmessage = async ev => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'answer' && rtcPc === pc) {
+            await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+            window.__vnmRtc.state = 'answered';
+          }
+        } catch (err) {
+          window.__vnmRtcError = String(err);
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (window.__vnmRtc && rtcPc === pc) window.__vnmRtc.connectionState = pc.connectionState;
+      };
+    }
+    // ── WebRTC input forwarding (browser -> signaling WS -> XTest in container) ──
+    let lastRtcMove = 0;
+    function sendRtcInput(event) {
+      if (!rtcWs || rtcWs.readyState !== WebSocket.OPEN || !rtcSessionId || rtcSessionId !== currentPlayerId) return;
+      if (!rtcPc || rtcPc.connectionState !== 'connected') return;
+      try { rtcWs.send(JSON.stringify({ type: 'input', event })); } catch {}
+    }
+    function rtcNormPos(e) {
+      const video = document.getElementById('rtcVideo');
+      const r = video.getBoundingClientRect();
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 960;
+      const scale = Math.min(r.width / vw, r.height / vh) || 1;
+      const dispW = vw * scale, dispH = vh * scale;
+      const ox = r.left + (r.width - dispW) / 2, oy = r.top + (r.height - dispH) / 2;
+      return {
+        nx: Math.min(1, Math.max(0, (e.clientX - ox) / dispW)),
+        ny: Math.min(1, Math.max(0, (e.clientY - oy) / dispH)),
+      };
+    }
+    (function bindRtcInput() {
+      const video = document.getElementById('rtcVideo');
+      video.addEventListener('mousemove', e => {
+        const now = performance.now();
+        if (now - lastRtcMove < 16) return;
+        lastRtcMove = now;
+        sendRtcInput({ kind: 'mousemove', ...rtcNormPos(e) });
+      });
+      video.addEventListener('mousedown', e => {
+        e.preventDefault();
+        video.focus({ preventScroll: true });
+        sendRtcInput({ kind: 'mousemove', ...rtcNormPos(e) });
+        sendRtcInput({ kind: 'mousedown', button: e.button === 0 ? 1 : e.button === 1 ? 2 : 3, ...rtcNormPos(e) });
+      });
+      video.addEventListener('mouseup', e => {
+        e.preventDefault();
+        sendRtcInput({ kind: 'mouseup', button: e.button === 0 ? 1 : e.button === 1 ? 2 : 3, ...rtcNormPos(e) });
+      });
+      video.addEventListener('contextmenu', e => e.preventDefault());
+      video.addEventListener('wheel', e => {
+        e.preventDefault();
+        sendRtcInput({ kind: 'wheel', deltaY: e.deltaY });
+      }, { passive: false });
+      window.addEventListener('keydown', e => {
+        if (!currentPlayerId || rtcSessionId !== currentPlayerId) return;
+        if (!rtcPc || rtcPc.connectionState !== 'connected') return;
+        const tag = (e.target && e.target.tagName) || '';
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || e.metaKey || e.ctrlKey) return;
+        if (e.repeat) return;
+        e.preventDefault();
+        sendRtcInput({ kind: 'keydown', key: e.key });
+      });
+      window.addEventListener('keyup', e => {
+        if (!currentPlayerId || rtcSessionId !== currentPlayerId) return;
+        if (!rtcPc || rtcPc.connectionState !== 'connected') return;
+        const tag = (e.target && e.target.tagName) || '';
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+        e.preventDefault();
+        sendRtcInput({ kind: 'keyup', key: e.key });
+      });
+    })();
+
     let audioCtx = null;
     let audioAbort = null;
     let audioSessionId = null;
@@ -288,12 +430,26 @@
     }
 
     function syncPlayerStream(id) {
+      const s = knownSessions.find(x => x.id === id);
+      const mode = (s && s.mode) || 'vnc';
       const frame = document.getElementById('streamFrame');
-      if (frame.dataset.session !== id) {
-        frame.dataset.session = id;
-        frame.src = streamUrl(id);
+      const video = document.getElementById('rtcVideo');
+      if (mode === 'webrtc') {
+        if (audioSessionId) stopAudio();
+        document.getElementById('soundBtn').textContent = video.muted ? 'Unmute sound' : 'Mute sound';
+        frame.classList.add('hidden');
+        video.classList.remove('hidden');
+        if (rtcSessionId !== id) startWebRTC(id);
+      } else {
+        stopWebRTC();
+        video.classList.add('hidden');
+        frame.classList.remove('hidden');
+        if (frame.dataset.session !== id) {
+          frame.dataset.session = id;
+          frame.src = streamUrl(id);
+        }
+        if (audioSessionId !== id) startAudio(id);
       }
-      if (audioSessionId !== id) startAudio(id);
     }
 
     function openPlayer(id) {
@@ -301,9 +457,16 @@
       currentPlayerId = id;
       document.getElementById('appMain').classList.add('hidden');
       document.getElementById('playerView').classList.remove('hidden');
+      document.body.style.overflow = 'hidden';
       document.getElementById('playerTitle').textContent = s ? s.title : id;
       if (s && s.status === 'running') syncPlayerStream(id);
-      else document.getElementById('playerStatus').textContent = 'Starting game & stream…';
+      else {
+        document.getElementById('playerStatus').textContent = 'Starting game & stream…';
+        if (s && s.mode === 'webrtc') {
+          document.getElementById('streamFrame').classList.add('hidden');
+          document.getElementById('rtcVideo').classList.remove('hidden');
+        }
+      }
     }
 
     async function stopSession(id) {
@@ -318,11 +481,14 @@
 
     function closePlayer() {
       stopAudio();
+      stopWebRTC();
+      document.getElementById('streamFrame').dataset.session = '';
       currentPlayerId = null;
       const frame = document.getElementById('streamFrame');
       frame.src = 'about:blank';
       frame.dataset.session = '';
       document.getElementById('playerView').classList.add('hidden');
+      document.body.style.overflow = '';
       showApp();
       refresh();
     }
@@ -364,7 +530,8 @@
       if (ds.launch) {
         target.disabled = true;
         try {
-          const session = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ gameId: ds.launch }) });
+          const mode = document.getElementById('modeSelect').value || 'webrtc';
+          const session = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ gameId: ds.launch, mode }) });
           await refresh();
           // Open immediately; Kasm client auto-reconnects while starting.
           openPlayer(session.id);
@@ -382,18 +549,27 @@
     document.getElementById('reconnectBtn').addEventListener('click', () => {
       const frame = document.getElementById('streamFrame');
       if (currentPlayerId) {
+        if (rtcSessionId === currentPlayerId) { stopWebRTC(); startWebRTC(currentPlayerId); return; }
         frame.dataset.session = '';
         syncPlayerStream(currentPlayerId);
       }
     });
     document.getElementById('soundBtn').addEventListener('click', () => {
       if (!currentPlayerId) return;
+      const s = knownSessions.find(x => x.id === currentPlayerId);
+      if (s && s.mode === 'webrtc') {
+        const video = document.getElementById('rtcVideo');
+        video.muted = !video.muted;
+        document.getElementById('soundBtn').textContent = video.muted ? 'Unmute sound' : 'Mute sound';
+        return;
+      }
       if (audioSessionId === currentPlayerId && audioCtx && audioCtx.state === 'running') stopAudio();
       else startAudio(currentPlayerId);
     });
     document.getElementById('fullscreenBtn').addEventListener('click', () => {
-      const frame = document.getElementById('streamFrame');
-      if (frame.requestFullscreen) frame.requestFullscreen();
+      const video = document.getElementById('rtcVideo');
+      const target = !video.classList.contains('hidden') ? video : document.getElementById('streamFrame');
+      if (target.requestFullscreen) target.requestFullscreen();
     });
     document.getElementById('stopBtn').addEventListener('click', () => { if (currentPlayerId) stopSession(currentPlayerId); });
     document.getElementById('logBtn').addEventListener('click', () => { if (currentPlayerId) openLog(currentPlayerId); });
