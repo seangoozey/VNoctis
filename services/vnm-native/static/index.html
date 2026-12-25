@@ -102,9 +102,14 @@
     let audioCtx = null;
     let audioAbort = null;
     let audioSessionId = null;
+    let audioWorkletNode = null;
 
     function stopAudio() {
       if (audioAbort) { try { audioAbort.abort(); } catch {} audioAbort = null; }
+      if (audioWorkletNode) {
+        try { audioWorkletNode.port.onmessage = null; audioWorkletNode.disconnect(); audioWorkletNode.port.close(); } catch {}
+        audioWorkletNode = null;
+      }
       if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
       audioSessionId = null;
       const btn = document.getElementById('soundBtn');
@@ -116,14 +121,28 @@
       audioSessionId = id;
       audioAbort = new AbortController();
       try {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        await audioCtx.audioWorklet.addModule('/audio-worklet.js');
+        if (audioSessionId !== id) return;
         await audioCtx.resume();
+
+        const gain = audioCtx.createGain();
+        gain.gain.value = 0.85;
+        const worklet = new AudioWorkletNode(audioCtx, 'vnm-pcm-ring', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        worklet.connect(gain);
+        gain.connect(audioCtx.destination);
+        audioWorkletNode = worklet;
+
         const btn = document.getElementById('soundBtn');
         btn.textContent = audioCtx.state === 'running' ? 'Mute sound' : 'Click to enable sound';
         audioCtx.onstatechange = () => {
           if (audioSessionId === id && audioCtx) btn.textContent = audioCtx.state === 'running' ? 'Mute sound' : 'Click to enable sound';
         };
-        let nextTime = 0;
+
         let remainder = new Uint8Array(0);
         let chunks = 0, bytes = 0;
         window.__vnmAudioStats = { chunks: 0, bytes: 0, state: audioCtx.state };
@@ -132,7 +151,7 @@
         const reader = response.body.getReader();
         while (true) {
           const { value, done } = await reader.read();
-          if (done || audioSessionId !== id || !audioCtx) break;
+          if (done || audioSessionId !== id || audioWorkletNode !== worklet) break;
           if (!value || !value.byteLength) continue;
           const merged = new Uint8Array(remainder.length + value.byteLength);
           merged.set(remainder, 0);
@@ -140,26 +159,17 @@
           const evenLen = merged.byteLength - (merged.byteLength % 2);
           remainder = merged.slice(evenLen);
           if (!evenLen) continue;
-          const pcm = new Int16Array(merged.buffer, merged.byteOffset, evenLen / 2);
+          const pcm = new Int16Array(merged.buffer, 0, evenLen / 2);
           const floatData = new Float32Array(pcm.length);
           for (let i = 0; i < pcm.length; i++) floatData[i] = pcm[i] / 32768;
-          const buffer = audioCtx.createBuffer(1, floatData.length, 44100);
-          buffer.getChannelData(0).set(floatData);
-          if (nextTime < audioCtx.currentTime + 0.03 || nextTime - audioCtx.currentTime > 1.0) {
-            nextTime = audioCtx.currentTime + 0.06;
-          }
-          const src = audioCtx.createBufferSource();
-          src.buffer = buffer;
-          src.connect(audioCtx.destination);
-          src.start(nextTime);
-          nextTime += buffer.duration;
+          worklet.port.postMessage(floatData.buffer, [floatData.buffer]);
           chunks += 1; bytes += evenLen;
           window.__vnmAudioStats = { chunks, bytes, state: audioCtx.state };
         }
       } catch (err) {
         if (err.name !== 'AbortError') {
           window.__vnmAudioError = String(err);
-          document.getElementById('soundBtn').textContent = 'Enable sound';
+          stopAudio();
         }
       }
     }

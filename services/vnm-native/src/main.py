@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager, suppress
 import logging
 from pathlib import Path
@@ -106,6 +107,16 @@ async def index_page():
     return HTMLResponse(html_path.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/audio-worklet.js", include_in_schema=False)
+async def audio_worklet_js():
+    path = STATIC_DIR / "audio-worklet.js"
+    return HTMLResponse(
+        path.read_text(encoding="utf-8"),
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/health")
 async def health():
     settings = app.state.settings
@@ -169,8 +180,9 @@ async def game_log(session_id: str, _=Depends(require_auth)):
 async def audio_pcm(session_id: str, request: Request, _=Depends(require_auth)):
     """Stream raw 16-bit mono 44.1kHz PCM from the container's PulseAudio monitor.
 
-    Decoded and scheduled by Web Audio API in the browser (D3 fallback: Kasm core's
-    standalone web client does not ship Kasm Workspaces' audio player).
+    Talks to Docker's HTTP API directly over the Unix socket with Tty=true so output
+    is a single raw byte stream (no multiplex frame headers). Async streaming means
+    disconnects immediately close the ffmpeg pipe (SIGPIPE) with no stuck threads.
     """
     manager: SessionManager = app.state.manager
     session = manager.sessions.get(session_id)
@@ -179,30 +191,58 @@ async def audio_pcm(session_id: str, request: Request, _=Depends(require_auth)):
     if session["status"] != "running":
         raise HTTPException(status_code=409, detail="Audio is available once the session is running.")
 
+    docker_version = manager.docker_api_version()
+    transport = httpx.AsyncHTTPTransport(uds="/var/run/docker.sock")
+    client = httpx.AsyncClient(transport=transport, base_url="http://docker", timeout=None)
+
     try:
-        raw_stream = await asyncio.to_thread(manager.open_audio_exec, session["containerId"])
-        iterator = iter(raw_stream)
+        create_resp = await client.post(
+            f"/v{docker_version}/containers/{session['containerId']}/exec",
+            json={
+                "AttachStdout": True,
+                "AttachStderr": False,
+                "Tty": True,
+                "Cmd": [
+                    "timeout", "3600", "sh", "-c",
+                    "ffmpeg -v error -f pulse -fragment_size 2000 -i default "
+                    "-f s16le -ac 1 -ar 44100 pipe:1 | base64",
+                ],
+                "Env": ["HOME=/var/run/pulse", "PULSE_RUNTIME_PATH=/var/run/pulse"],
+            },
+        )
+        create_resp.raise_for_status()
+        exec_id = create_resp.json()["Id"]
+        req = client.build_request(
+            "POST",
+            f"/v{docker_version}/exec/{exec_id}/start",
+            json={"Detach": False, "Tty": True},
+        )
+        # Do not request Upgrade hijack; standard chunked raw-stream HTTP response.
+        req.headers.pop("Connection", None)
+        upstream = await client.send(req, stream=True)
+        if upstream.status_code != 200:
+            body = await upstream.aread()
+            raise RuntimeError(f"exec start failed ({upstream.status_code}): {body[:200]!r}")
     except Exception as exc:
+        await client.aclose()
         raise HTTPException(status_code=502, detail=f"Could not start audio stream: {exc}") from exc
 
-    def _next_chunk():
-        try:
-            return next(iterator)
-        except StopIteration:
-            return None
-
     async def stream_bytes():
+        # Decode base64 incrementally after stripping CR/LF so PTY newline rewrites
+        # and line wraps never shift PCM sample byte alignment.
+        b64_buf = bytearray()
         try:
-            while True:
+            async for chunk in upstream.aiter_bytes():
                 if await request.is_disconnected():
                     break
-                chunk = await asyncio.to_thread(_next_chunk)
-                if not chunk:
-                    break
-                yield chunk
+                b64_buf.extend(b for b in chunk if b not in (10, 13))
+                usable = len(b64_buf) - (len(b64_buf) % 4)
+                if usable:
+                    yield base64.b64decode(bytes(b64_buf[:usable]))
+                    del b64_buf[:usable]
         finally:
-            with suppress(Exception):
-                raw_stream.close()
+            await upstream.aclose()
+            await client.aclose()
 
     return StreamingResponse(
         stream_bytes(),

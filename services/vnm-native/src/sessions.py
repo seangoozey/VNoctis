@@ -378,22 +378,10 @@ class SessionManager:
         for session_id in list(self.sessions):
             await self.stop_session(session_id)
 
-    def open_audio_exec(self, container_id: str):
-        """Start an ffmpeg raw PCM stream via docker exec; caller closes generator."""
+    def docker_api_version(self) -> str:
         client = self._docker()
-        container = client.containers.get(container_id)
-        cmd = [
-            "timeout", "3600", "ffmpeg", "-v", "error",
-            "-f", "pulse", "-fragment_size", "2000", "-i", "default",
-            "-f", "s16le", "-ac", "1", "-ar", "44100", "pipe:1",
-        ]
-        exec_info = client.api.exec_create(
-            container.id,
-            cmd,
-            environment={"HOME": "/var/run/pulse", "PULSE_RUNTIME_PATH": "/var/run/pulse"},
-            tty=False,
-        )
-        return client.api.exec_start(exec_info["Id"], stream=True, detach=False, tty=False, socket=False)
+        version = client.api.version()
+        return str(version.get("ApiVersion", "1.43"))
 
     async def game_log(self, session_id: str) -> str:
         session = self.sessions.get(session_id)
