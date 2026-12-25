@@ -350,3 +350,15 @@ Env overrides in `.env` / shell: `VNM_VIDEO_CAPTURE` (default `direct`), `VNM_NA
 - HUD adds a `render:` line showing active path, canvas draw cost, and stale drops. Benchmark works in both modes and labels its endpoint honestly (`X draw → canvas draw` vs `X draw → screen` — canvas draw precedes final screen vsync composite by a few ms).
 
 **Local test results:** fresh canvas connections measured ~56–59 ms median (min ~35–37 ms) at 720p with 24/24 samples passing, audio active, and 0 leftover containers on stop. Repeat runs on the same session can step up ~1 frame (~33 ms) on WebRTC scheduling plateaus. Test on the P40 server via your HTTPS URL with your top↔bottom hover jerk test is the real gate.
+
+### 60 fps experiment to reach <50 ms (2026-12-25, D26)
+
+Owner's P40 server canvas results: median **116.9 ms** at 720p (min 91.3, p90 125.5, max 126.9) and **116.7 ms** at 1080p — tight ~9 ms spread (no more `<video>` queue ratcheting), and identical at 720/1080. Notice **116.5 ms = 3.5 frame intervals at 30 fps**, pointing to a fixed *frame-count* pipeline depth. Perceptually owner notes <50 ms is the real target.
+
+At **60 fps** locally (canvas + NVENC, 720p), median dropped to **39.5 ms (min 22.1, p90 45.0)** with 60.1 fps decoded and 0 drops/freezes; `<video>` at 60 fps measured 66.1 ms median.
+
+To try 60 fps on the P40 server (no code change; existing `VNM_NATIVE_GAME_FPS` knob sets capture FPS, NVENC framerate, and initial game FPS cap):
+```bash
+VNM_NATIVE_GAME_FPS=60 bash scripts/vnm-native-server.sh up
+```
+Or persist `VNM_NATIVE_GAME_FPS=60` in `.env` (Docker Compose reads `.env` automatically) and run `bash scripts/vnm-native-server.sh up`. Relaunch the game from the page and use Canvas render mode (default on HTTPS). For 1080p60, raise the Bitrate slider to ~16–20 Mbps if motion looks soft. To revert to 30 fps, run `bash scripts/vnm-native-server.sh up` without the override (unset `.env` entry too).

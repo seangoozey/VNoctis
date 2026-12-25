@@ -214,6 +214,20 @@ Bounded A/B run on Windows Docker Desktop + Chrome (AC main menu after CW, fresh
 - Clean teardown verified: stop session closes processor reader/cancels frames, `canvasRender.active=false`, 0 leftover game containers, audio continues in canvas mode (1 audio track, not paused, not muted).
 - Unit tests remain 21/21 (Python suite unchanged by static UI change). Branch stays `feature/vnm-native` (no merge).
 
+### D26. Server canvas results confirm fixed frame-count queue; 60 fps capture path validated locally (2026-12-25) — Decided for R&D
+- **Owner P40 server canvas results (HTTPS, GPU GL active, NVENC, `direct` capture):**
+  - 720p: X-draw→canvas-draw median **116.9 ms**, min 91.3, p90 125.5, max 126.9.
+  - 1080p: median **116.7 ms**, min 94.7, p90 123.5, max 129.
+  - WS RTT 1.1 ms, jb 0.1 ms, decode ~0 ms, ICE RTT 1 ms. Variance is now **very tight (~9 ms p90−median spread)** vs prior `<video>` 33–100 ms jumps — Chrome `<video>` render-queue ratcheting eliminated.
+- **Owner perceptual verdict:** 50 ms is within human tolerance; cutting ~50 ms while still >100 ms is only marginal perceptually. At 1080p canvas it looks good and is "still reasonably responsive." Do NOT treat incremental ~20–30 ms reductions above 100 ms as wins.
+- **Key observation — frame-count hypothesis:** server canvas latency **116.7 ms ≈ 3.5 × 33.33 ms (3.5 frame intervals at 30 fps)**. Consistent across 720p and 1080p → fixed-depth frame pipeline (jitter buffer/decoder/frame cadence), not ms-bound compute. Prediction: at 60 fps capture (16.67 ms interval), same frame-count depth should cost ~half the ms.
+- **Local 60 fps validation (`VNM_NATIVE_GAME_FPS=60` passed to supervisor env — existing knob flows into `GAME_VIDEO_FPS`, capture FPS, encoder framerate, and initial `game_fps` interval file; no code change needed):**
+  - Canvas 60 fps fresh session: **median 39.5 ms, min 22.1 ms, p90 45.0 ms, max 130 ms** (one outlier sample), 24/24 samples ok.
+  - `<video>` 60 fps on fresh reconnect: median 66.1 ms (min 39.6, p90 85.2).
+  - Stream health at 60 fps: `fps 60.1`, `jbDelayMs 0`, `decodeMs 0.01`, `dropped 0`, `freezeCount 0`, `pli 0`, NVENC active, ~13.3 Mbps at 16 Mbps cap, canvas `drawn` tracked ~60 fps (`671` frames over ~11 s window). Clean stop with 0 leftover game containers.
+- **Decision:** 30 fps stays default (`VNM_NATIVE_GAME_FPS` default 30 unchanged) for broad compatibility; **60 fps via env override is the recommended next server experiment** to chase <50 ms hover latency now that GPU GL and NVENC have headroom: `VNM_NATIVE_GAME_FPS=60 bash scripts/vnm-native-server.sh up`. For 1080p60, also raise session bitrate to ~16–20 Mbps if motion softens (restart-scoped Bitrate slider). Watch server `capture+convert` log avg for `direct` at 1080p (~15 ms isolated earlier — close to 16.7 ms frame budget; if tight, 720p60 or `VNM_NATIVE_CPUS` bump helps).
+- Branch stays `feature/vnm-native` (no merge).
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected
