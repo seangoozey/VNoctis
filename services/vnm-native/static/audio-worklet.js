@@ -9,8 +9,8 @@ class VnmPcmRingProcessor extends AudioWorkletProcessor {
     this.writePos = 0;     // monotonic total samples written
     this.readPos = 0;      // monotonic (fractional) read cursor
     this.playing = false;
-    this.prebufferSamples = Math.floor(44100 * 0.15); // 150 ms startup jitter buffer
-    this.maxBacklog = Math.floor(44100 * 0.6);         // bound latency to 600 ms
+    this.prebufferSamples = Math.floor(44100 * 0.07); // 70 ms startup jitter buffer
+    this.maxBacklog = Math.floor(44100 * 0.2);         // bound backlog to 200 ms (drop excess to avoid drift)
 
     this.port.onmessage = (event) => {
       const data = event.data;

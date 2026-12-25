@@ -83,6 +83,6 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "mem_limit": source.get("VNM_NATIVE_MEM_LIMIT", "4g"),
         "cpus": float(source.get("VNM_NATIVE_CPUS", "4"))
             if str(source.get("VNM_NATIVE_CPUS", "4")).replace(".", "", 1).isdigit() else 4.0,
-        "default_resolution": source.get("VNM_NATIVE_RESOLUTION", "1280x720"),
+        "default_resolution": source.get("VNM_NATIVE_RESOLUTION", "1280x960"),
         "catalog": validate_catalog(catalog),
     }

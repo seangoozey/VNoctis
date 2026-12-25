@@ -204,10 +204,15 @@ async def audio_pcm(session_id: str, request: Request, _=Depends(require_auth)):
                 "Tty": True,
                 "Cmd": [
                     "timeout", "3600", "sh", "-c",
-                    "ffmpeg -v error -f pulse -fragment_size 2000 -i default "
-                    "-f s16le -ac 1 -ar 44100 pipe:1 | base64",
+                    "ffmpeg -v error -f pulse -fragment_size 2000 "
+                    "-sample_rate 44100 -channels 1 -i default "
+                    "-f s16le pipe:1 | base64",
                 ],
-                "Env": ["HOME=/var/run/pulse", "PULSE_RUNTIME_PATH=/var/run/pulse"],
+                "Env": [
+                    "HOME=/var/run/pulse",
+                    "PULSE_RUNTIME_PATH=/var/run/pulse",
+                    "PULSE_LATENCY_MSEC=20",
+                ],
             },
         )
         create_resp.raise_for_status()

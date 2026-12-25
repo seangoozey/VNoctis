@@ -37,7 +37,7 @@ Saves and staged game volumes survive `down` (named volumes `vnm-native-saves` a
 | `VNM_NATIVE_LOCAL_TOKEN` | `vnm-native-local-dev` | Local access token (stored in HttpOnly cookie for iframe/WS) |
 | `VNM_NATIVE_MAX_SESSIONS` | `2` | Maximum simultaneously active game containers |
 | `VNM_NATIVE_IDLE_TIMEOUT_SECONDS` | `900` | Stop a session when it has had **zero** connected stream viewers for this long |
-| `VNM_NATIVE_RESOLUTION` | `1280x720` | Default virtual display resolution (`WxH`) |
+| `VNM_NATIVE_RESOLUTION` | `1280x960` | Default virtual display resolution (`WxH`; 4:3 matches AC without letterboxing; use `1280x720`/`1920x1080` for 16:9 games) |
 | `VNM_NATIVE_MEM_LIMIT` | `4g` | Per-game container memory limit |
 | `VNM_NATIVE_CPUS` | `4` | Per-game CPU limit |
 
@@ -64,7 +64,8 @@ Notes from real testing on Ren'Py 7.4.4 (Another Chance):
 - Kasm `core-ubuntu-jammy:1.16.0` runs KasmVNC with `-sslOnly` on port `6901` and HTTP Basic Auth user `kasm_user`. The supervisor uses an unverified SSL context internally because containers use self-signed certificates on an internal-only network.
 - Do **not** set `KASM_SVC_SEND_CUT_TEXT=0` — Kasm's startup script interpolates that variable as raw `vncserver` flags, so literal `0` crashes Xvnc with `Unrecognized option: 0`.
 - Kasm's standalone web client (`index.html`) does **not** include Kasm Workspaces' audio player. Instead we use decision D3's fallback: `ffmpeg -f pulse -fragment_size 2000 -i default -f s16le -ac 1 -ar 44100 pipe:1` from PulseAudio's monitor, **base64-encoded over a raw `Tty: true` Docker exec HTTP stream** (Unix socket, no hijack), decoded back to raw PCM in the supervisor, and played by an **AudioWorklet ring buffer** (`static/audio-worklet.js`) in the browser (~88 KB/s mono 44.1 kHz PCM).
-  - **Why base64 + AudioWorklet:** raw binary PCM over a PTY gets corrupted by terminal output processing (`onlcr` rewrites byte `0x0A` into `0x0D 0x0A`), shifting Int16 sample alignment into full-scale white noise. And scheduling `AudioBufferSourceNode` chunks with manual `nextTime` resets stacks overlapping buffers. Base64 makes transport immune to newline rewriting, and the AudioWorklet ring buffer consumes one continuous sample stream with linear resampling, a 150 ms prebuffer, and clean digital silence on underruns.
+  - **Why base64 + AudioWorklet:** raw binary PCM over a PTY gets corrupted by terminal output processing (`onlcr` rewrites byte `0x0A` into `0x0D 0x0A`), shifting Int16 sample alignment into full-scale white noise. And scheduling `AudioBufferSourceNode` chunks with manual `nextTime` resets stacks overlapping buffers. Base64 makes transport immune to newline rewriting, and the AudioWorklet ring buffer consumes one continuous sample stream with linear resampling, a 70 ms prebuffer, a 200 ms backlog cap, and clean digital silence on underruns.
+  - **Resolution sharpness:** Kasm's default `video_quality=2` (Medium) caps video regions at 960×540 JPEG q5. The launcher passes `video_quality=4` (Extreme: up to 1920×1200, JPEG/WebP q9, 60 fps) so the stream is sharp on modern displays.
 - Game files are staged once into a named Docker volume rather than bind-mounted by host path. This avoids Docker-out-of-Docker host path translation bugs on Windows Docker Desktop and works identically on Linux. Executable bits on `.sh` and `lib/linux-x86_64` are restored after staging.
 
 ## Tests
