@@ -70,6 +70,10 @@ Work stays on `feature/vnm-native` (no merge to `main` until owner asks). Order:
 
 ---
 
+## Planned objective bench suite (design only, not implemented)
+
+- Proposal document: [`docs/vnm-native/benchmark-plan.md`](benchmark-plan.md) — modest, sequence-matched client→server→client probes (`wsPing`, `loopRtt` game-loop RTT, deterministic X-window stream tail `xTail`, plus `streamHealth`), strict anti-D30 statistical rules (browser clock only, timeouts counted with timeout-cap percentile, raw samples kept, Python unit-tested summary math), session-grouped Quick/Single/Extended batteries, preflight confound checks (tab visibility, ICE candidate/relay reporting, baseline RTT), per-case server-side persistence on a dedicated Docker volume with JSON/CSV export and cross-instance import, History / Run detail / Compare UI design, and Milestones B1 (core probes + storage + UI) and B2 (game-loop RTT overlay) with fault-injection validation of the bench itself.
+
 ## Original full-integration draft (kept for reference once prototype is validated)
 
 ## 1. Topology and services
