@@ -196,7 +196,7 @@
     <main>
       <div id="bnPageNew">
         <div class="bn-card">
-          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.1</span>
+          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.2</span>
           <div style="margin-top:10px; display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:10px 20px;">
             <div>
               <label style="display:flex; flex-direction:column; align-items:flex-start; gap:4px;">Environment preset
@@ -405,12 +405,35 @@
     return groups;
   }
 
+  function applyPresetUI() {
+    const p = document.getElementById('bnPreset').value;
+    const isQuick = p === 'quick';
+    const canvasChk = document.getElementById('bnModeCanvas');
+    if (isQuick) {
+      canvasChk.checked = false;
+      document.getElementById('bnFps30').checked = true;
+      document.getElementById('bnFps60').checked = false;
+      document.getElementById('bnBr4').checked = false;
+      document.getElementById('bnBr12').checked = true;
+      document.getElementById('bnBr20').checked = false;
+    }
+    canvasChk.disabled = isQuick;
+    for (const id of ['bnFps30', 'bnFps60', 'bnBr4', 'bnBr12', 'bnBr20']) {
+      document.getElementById(id).disabled = isQuick;
+    }
+    canvasChk.closest('label').style.opacity = isQuick ? '0.45' : '1';
+    const extWrap = document.querySelector('.bn-ext-wrap');
+    if (extWrap) extWrap.style.opacity = isQuick ? '0.45' : '1';
+    renderPlanPreview();
+  }
+
   function renderPlanPreview() {
     const groups = readMatrixSelection();
     const caseCount = groups.reduce((n, g) => n + g.modes.length, 0);
     const estMin = ((groups.length * 55 + caseCount * 12) / 60).toFixed(1);
+    const combos = groups.map(g => `${g.resolution} ${g.modes.join('+')} ${g.gameFps}fps ${g.bitrateMbps}Mbps`).join('; ');
     document.getElementById('bnPlanPreview').textContent =
-      `Plan: ${groups.length} session group(s), ${caseCount} case(s) · est. ~${estMin} min (depends on game boot time). Cases per mode: wsPing (20+2 warmup) + stream-latency X-probe (24).`;
+      `Plan: ${groups.length} session group(s), ${caseCount} case(s) · est. ~${estMin} min · ${combos} (wsPing 20+2 warmup + stream tail 24 per case).`;
   }
 
   async function refreshPreflight() {
@@ -1470,15 +1493,11 @@
       await sleep(1000);
       refreshPreflight();
     };
-    document.getElementById('bnPreset').onchange = () => {
-      const p = document.getElementById('bnPreset').value;
-      document.getElementById('bnModeCanvas').disabled = p === 'quick';
-      renderPlanPreview();
-    };
+    document.getElementById('bnPreset').onchange = applyPresetUI;
     for (const id of ['bnRes720', 'bnRes1080', 'bnModeVideo', 'bnModeCanvas', 'bnFps30', 'bnFps60', 'bnBr4', 'bnBr12', 'bnBr20']) {
       document.getElementById(id).addEventListener('change', renderPlanPreview);
     }
-    renderPlanPreview();
+    applyPresetUI();
 
     document.getElementById('bnStartBtn').onclick = () => startBattery().catch(e => alert('Battery failed to start: ' + e.message));
     document.getElementById('bnCancelBtn').onclick = () => {
