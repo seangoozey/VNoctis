@@ -120,7 +120,7 @@
 
       <div id="tuningPanel" class="hidden">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <strong>Live stream tuning <span style="font-weight:normal; font-size:11px; opacity:.75;">(UI 2026-12-25-r3 · audiofix)</span></strong>
+          <strong>Live stream tuning <span style="font-weight:normal; font-size:11px; opacity:.75;">(UI 2026-12-25-r4 · videodefault)</span></strong>
           <button id="closeTuningBtn" style="padding:2px 8px;">×</button>
         </div>
         <label>Game render FPS cap <span><span id="tgGameFpsVal">30</span> <input type="range" id="tgGameFps" min="15" max="60" value="30"></span></label>
@@ -170,7 +170,7 @@
     const cursorOffscreen = document.createElement('canvas');
     const cursorOffCtx = cursorOffscreen.getContext('2d');
     const supportsDirectCanvas = typeof MediaStreamTrackProcessor !== 'undefined';
-    const liveCfg = { gameFps: 30, bitrateMbps: 12, cursorOverlay: true, renderMode: supportsDirectCanvas ? 'canvas' : 'video' };
+    const liveCfg = { gameFps: 30, bitrateMbps: 12, cursorOverlay: true, renderMode: 'video' };
     window.__vnmIceServers = [];
     let rtcHello = null;
     window.__vnmLiveCfg = liveCfg;
