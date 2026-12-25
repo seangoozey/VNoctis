@@ -362,3 +362,20 @@ To try 60 fps on the P40 server (no code change; existing `VNM_NATIVE_GAME_FPS` 
 VNM_NATIVE_GAME_FPS=60 bash scripts/vnm-native-server.sh up
 ```
 Or persist `VNM_NATIVE_GAME_FPS=60` in `.env` (Docker Compose reads `.env` automatically) and run `bash scripts/vnm-native-server.sh up`. Relaunch the game from the page and use Canvas render mode (default on HTTPS). For 1080p60, raise the Bitrate slider to ~16–20 Mbps if motion looks soft. To revert to 30 fps, run `bash scripts/vnm-native-server.sh up` without the override (unset `.env` entry too).
+
+### Measuring TRUE hover lag vs the X-window probe (2026-12-25, D28)
+
+The "Run responsiveness benchmark" X-window probe paints a tiny override-redirect window directly onto Xvfb and measures **Xvfb paint → browser canvas draw**. It **excludes**:
+1. Input delivery + the game's event loop + our `draw_screen` FPS-cap sleep + OpenGL render + VirtualGL's GPU→Xvfb copy before Xvfb pixels change (measured **~40–72 ms** on AC locally at 30 fps game cap, ~52 ms median).
+2. Final browser page composite + monitor vsync after `<canvas>` draw (~10–16 ms).
+
+So a 31.4 ms X-probe median at 60 fps corresponds to roughly **~70–90 ms input-to-photon** — matching owner feel. This is also why real hover (`input send → button highlight on canvas`) measured ~171–174 ms when the X-probe on the same session measured 118 ms (~53 ms gap = pre-Xvfb game time), with a median of **5 video frames drawn** before the highlight appeared.
+
+**1080p60 capture ceiling (why HUD showed 48 fps at 1080 vs 61 fps at 720):** on idle 1080p Xvfb, `XGetSubImage` alone averages ~13 ms and total capture+convert wall time averages **16.1 ms** against the **16.67 ms** 60 fps frame budget (8.3 MB BGRA read over X11 socket per frame, competing with VirtualGL `proxy` XPutImage writes on the same single-threaded X server). 720p capture+convert is only ~5.4 ms, so 720p60 fits comfortably.
+
+**New Tuning button — `Measure real hover response (5x, use cursor)`:**
+1. Move your mouse over a game button that visibly changes on hover (this records the point; clicking the Tuning button afterward does not lose it).
+2. Open Tuning → click **Measure real hover response**. Takes ~8 s.
+3. It reports median/min/max **input-WS → game pixel change on the stream** and median video frames drawn before the reaction appears. Works in both Canvas and Video render modes, and on any game (no hardcoded coordinates). Also callable via `measureRealHover(5, {nx: 0.09, ny: 0.55})` in DevTools.
+
+Pure UI change in `static/index.html` — served by the supervisor; game runtime image is unchanged.
