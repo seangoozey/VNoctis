@@ -61,6 +61,15 @@ Owner does not need every game made playable — there are always other games. `
 - Local-only transport uses a single published loopback UDP port per container (`127.0.0.1:<random>:10000/udp`) and SDP candidate rewriting in the supervisor, avoiding TURN/coturn and loopback NAT asymmetry. No external TURN credentials or STUN traffic for local play.
 - Semantic input stays simple: browser mouse/keyboard events → signaling WebSocket → X11 XTest. `RawVideoTrack`/`PulseAudioTrack` remain capture-based (x11grab + Pulse monitor), so any game that renders and plays audio on X11/Pulse works without engine-specific code.
 
+### D14. Offload H.264 encode to GPU NVENC; keep game rendering on paced llvmpipe under Xvfb — Decided
+- Root causes of WebRTC lag/high CPU found on measurement (not guesswork):
+  1. Custom `CrispH264Encoder` was never invoked (wrong `aiortc.codecs.CODECS` registration key); actual stream was stock x264 `medium` at ~1 Mbps Baseline.
+  2. `x11grab` ffmpeg processes leaked on viewer disconnect (`SIGTERM` alone blocked on full pipe write + `break` skipped `kill()`), multiplying CPU capture load across viewers/reconnects.
+  3. Xvfb has no vsync (`SDL_GL_SetSwapInterval` = -1), so Ren'Py GL `should_redraw` renders uncapped on animated menus (llvmpipe ~225% CPU).
+  4. aiortc Opus defaulted to `voip` (music distortion) + 44.1 kHz sink resampled to 48 kHz capture.
+- Fixes verified: NVENC `h264_nvenc` High profile 12 Mbps (via `get_encoder.__globals__` patch + WSL2 `/usr/lib/wsl/lib` `ctypes` preload, auto-fallback to libx264 ultrafast CRF 20); single active peer per container + hard kill/close-pipe teardown; direct yuv420p single-thread ffmpeg capture; `LP_NUM_THREADS=4`; `RENPY_SEARCHPATH` overlay pacing `Interface.draw_screen` at 30 fps from a tiny supervisor volume (game files untouched); Opus `application="audio"` 160 kbps VBR + native 48 kHz sink.
+- WSL2 GPU OpenGL rendering rejected for local prototype (D3D12 `dri2` screen init fails outside WSLg; would require VirtualGL/WSLg reimplementation). GPU video encode + 30 fps software render for 2D VNs brings container CPU from ~341% to ~190% with zero leaked captures.
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected

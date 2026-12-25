@@ -23,6 +23,8 @@ services:
       VNM_NATIVE_NETWORK: vnm-native-ingress
       VNM_NATIVE_PROJECT: vnm-native-local
       VNM_NATIVE_SAVES_VOLUME: vnm-native-saves
+      VNM_NATIVE_CONFIG_VOLUME: vnm-native-config
+      VNM_NATIVE_GAME_FPS: ${VNM_NATIVE_GAME_FPS:-30}
       VNM_NATIVE_MAX_SESSIONS: ${VNM_NATIVE_MAX_SESSIONS:-2}
       VNM_NATIVE_IDLE_TIMEOUT_SECONDS: ${VNM_NATIVE_IDLE_TIMEOUT_SECONDS:-900}
       VNM_NATIVE_MEM_LIMIT: ${VNM_NATIVE_MEM_LIMIT:-4g}
@@ -30,6 +32,8 @@ services:
       VNM_NATIVE_RESOLUTION: ${VNM_NATIVE_RESOLUTION:-1280x720}
       VNM_NATIVE_STREAM_MODE: ${VNM_NATIVE_STREAM_MODE:-webrtc}
       VNM_NATIVE_WEBRTC_IMAGE: vnm-native-webrtc:local
+      VNM_NATIVE_GPU: ${VNM_NATIVE_GPU:-1}
+      VNM_NATIVE_WSL_GPU_LIBS: ${VNM_NATIVE_WSL_GPU_LIBS:-1}
     volumes:
       # Only the supervisor ever talks to Docker; game containers never mount the socket.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -38,6 +42,7 @@ services:
       # Named volumes shared with game containers (no Windows host path translation needed).
       - game-cache-ac:/game-cache/another-chance
       - native-saves:/saves
+      - config-cache:/vnm-config
     networks:
       - ingress
       - native-net
@@ -58,3 +63,5 @@ volumes:
     name: vnm-native-game-ac
   native-saves:
     name: vnm-native-saves
+  config-cache:
+    name: vnm-native-config

@@ -18,6 +18,7 @@ import uuid
 
 import httpx
 
+from docker.types import DeviceRequest
 logger = logging.getLogger("vnm-native.sessions")
 
 
@@ -226,6 +227,46 @@ class SessionManager:
         session = self.sessions.get(session_id)
         return self._public_session(session) if session and session["status"] != "stopped" else None
 
+    def _stage_fps_overlay(self, fps: int) -> None:
+        """Write a tiny RenPy script that paces GL redraws without editing game files."""
+        lines = [
+            'init -100 python:',
+            '    import time as _vnm_time',
+            '    _vnm_interval = 1.0 / FPSVAL.0',
+            '    _vnm_last_draw = [0.0]',
+            '    _vnm_orig_ds = [None]',
+            '    def _vnm_paced_ds(*args, **kwargs):',
+            '        try:',
+            '            now = _vnm_time.time()',
+            '            target = _vnm_last_draw[0] + _vnm_interval',
+            '            if now < target:',
+            '                _vnm_time.sleep(target - now)',
+            '            _vnm_last_draw[0] = _vnm_time.time()',
+            '        except Exception:',
+            '            pass',
+            '        return _vnm_orig_ds[0](*args, **kwargs)',
+            '    def _vnm_install_pacer():',
+            '        try:',
+            '            if renpy.display.interface is not None and _vnm_orig_ds[0] is None:',
+            '                _vnm_orig_ds[0] = renpy.display.interface.draw_screen',
+            '                renpy.display.interface.draw_screen = _vnm_paced_ds',
+            '        except Exception:',
+            '            pass',
+            '    config.periodic_callbacks.append(_vnm_install_pacer)',
+        ]
+        script = (chr(10).join(lines) + chr(10)).replace("FPSVAL", str(max(15, min(60, fps))))
+        target_dir = Path("/vnm-config")
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target_file = target_dir / "zzz_vnm_native_fps.rpy"
+            rpyc_file = target_dir / "zzz_vnm_native_fps.rpyc"
+            if not target_file.is_file() or target_file.read_text(encoding="utf-8") != script:
+                target_file.write_text(script, encoding="utf-8")
+                if rpyc_file.is_file():
+                    rpyc_file.unlink()
+        except OSError as exc:
+            logger.warning("Could not write FPS pacing overlay: %s", exc)
+
     async def create_session(self, game_id: str, resolution: str | None = None, mode: str | None = None) -> dict:
         entry = next((g for g in self.settings["catalog"] if g["id"] == game_id), None)
         if entry is None:
@@ -265,6 +306,8 @@ class SessionManager:
             except OSError:
                 pass
 
+            self._stage_fps_overlay(int(self.settings.get("game_fps", 30)))
+
             def _create_and_run():
                 client = self._docker()
                 if mode == "vnc":
@@ -279,6 +322,8 @@ class SessionManager:
                         "GAME_LAUNCH_SCRIPT": entry["launchScript"],
                         "GAME_SAVE_DIR": save_dir_container,
                         "GAME_RESOLUTION": resolution,
+                        "RENPY_SEARCHPATH": "/opt/vnm-config",
+                        "GAME_VIDEO_FPS": str(self.settings.get("game_fps", 30)),
                         "SIGNAL_TOKEN": signal_token,
                         "ICE_UDP_PORT": "10000",
                     }
@@ -290,7 +335,12 @@ class SessionManager:
                     volumes={
                         entry["volume"]: {"bind": "/game", "mode": "ro"},
                         self.settings["saves_volume"]: {"bind": "/saves", "mode": "rw"},
+                        self.settings["config_volume"]: {"bind": "/opt/vnm-config", "mode": "rw"},
                     },
+                    device_requests=(
+                        [DeviceRequest(count=-1, capabilities=[["gpu"]])]
+                        if mode == "webrtc" and self.settings.get("gpu_enabled") else []
+                    ),
                     network=self.settings["network_name"],
                     labels={
                         "vnm.native.managed": "true",
@@ -310,6 +360,9 @@ class SessionManager:
                         s.bind(("127.0.0.1", 0))
                         free_port = s.getsockname()[1]
                     run_kwargs["ports"] = {"10000/udp": ("127.0.0.1", free_port)}
+                    if self.settings.get("wsl_gpu_libs"):
+                        # Windows Docker Desktop (WSL2) driver libs for NVENC preload.
+                        run_kwargs["volumes"]["/usr/lib/wsl"] = {"bind": "/usr/lib/wsl", "mode": "ro"}
                 return client.containers.run(**run_kwargs)
 
             try:

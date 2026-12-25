@@ -55,8 +55,12 @@ Browser (http://127.0.0.1:8310)
 Key implementation details (all hard-won from local testing):
 
 - **Native container stack (`services/vnm-native/webrtc-runtime/entry.py`):** runs Xvfb at `GAME_RESOLUTION` (default `1280x720`, matching AC's native render size so there is no internal letterboxing), Openbox configured with **no window decorations** and windows placed at `(0,0)` (no maximize scaling), PulseAudio null sink `vnm_sink` as default sink + monitor source, and `/game/<launchScript> --savedir <save_dir>`.
-- **Video capture & encoding:** `ffmpeg -f x11grab -draw_mouse 1 -framerate 30 -pix_fmt bgra` → PyAV frames → custom `CrispH264Encoder` (libx264 Baseline level 40, `ultrafast` + `zerolatency`, bitrate bounds **5–16 Mbps**, target 8 Mbps). aiortc's stock encoder defaults (1 Mbps target, 3 Mbps cap) visibly smeared UI text and gradients. `setCodecPreferences` restricts video to H.264.
-- **Audio capture & encoding:** `ffmpeg -f pulse -fragment_size 3840 -sample_rate 48000 -channels 2 -i vnm_sink.monitor -f s16le` → 20 ms PyAV frames (`av.AudioFrame.from_ndarray`, PyAV 19 removed `frombytes`/`from_bytes`) → aiortc Opus encoder in the **same `RTCPeerConnection`** as video. Sharing one peer connection gives the browser RTP-timestamp A/V sync instead of our old manual AudioWorklet buffering. PyAV `AudioFrame.pts` increments by 960 per 20 ms frame at 48 kHz.
+- **Video capture & encoding:** `ffmpeg -threads 1 -filter_threads 1 -f x11grab -draw_mouse 0 -framerate 30 -pix_fmt yuv420p` (direct YUV420p — no Python BGRA→YUV swscale pass, single capture thread) → `CrispH264Encoder`:
+  - **Hardware NVENC (`h264_nvenc`)** when GPU is enabled: `High` profile (CABAC + 8×8 transform for sharp text — Baseline forbids both), `preset=p1`, `tune=ll`, `rc=vbr` at target 12 Mbps (`VNM_VIDEO_BITRATE`). Benchmarked at ~250 fps encode throughput on an RTX 5060 Ti with ~0% CPU cost. Encoders are registered by patching `aiortc.codecs.get_encoder.__globals__` (`H264Encoder` / `OpusEncoder`); patching `CODECS` does **not** hook custom classes in aiortc 1.18.
+  - **Fallback libx264** (`preset=ultrafast`, `tune=zerolatency`, `crf=20`) if NVENC probing fails, so non-GPU machines still run fast.
+- **Single active peer + hard capture teardown:** each game container serves **one** `RTCPeerConnection` at a time — a new viewer closes the previous one. Tracks stop immediately on peer `closed`/`failed`, and `stop()` closes the pipe read FD and sends `SIGKILL` then `wait()` (plain `SIGTERM` leaves ffmpeg blocked on a full stdout pipe, leaking captures at ~50–130% CPU per ghost viewer). Verified **zero** leftover `ffmpeg` processes after disconnect or repeated reconnects.
+- **Render-loop pacing on Xvfb (`RENPY_SEARCHPATH` overlay):** Xvfb's GLX is software-only (`llvmpipe`) and `SDL_GL_SetSwapInterval` returns `-1` (no vsync). Ren'Py's GL `should_redraw` relies on vsync, so animated menus render flat-out on CPU (measured 225%+ game CPU). The supervisor stages `zzz_vnm_native_fps.rpy` into a tiny shared volume (`vnm-native-config` at `/opt/vnm-config`) without touching read-only game files, and `entry.py` sets `RENPY_SEARCHPATH=/opt/vnm-config`. The script wraps pure-Python `Interface.draw_screen` (Cython `GLDraw` attrs are read-only, and `renpy.display.draw` is `None` during early `init`) to sleep out the `VNM_NATIVE_GAME_FPS` (default 30) frame budget, with `try/except` guards so an overlay failure can never crash the game. `LP_NUM_THREADS=4` caps llvmpipe worker threads.
+- **Audio capture & encoding:** PulseAudio null sink `vnm_sink` is explicitly created with `rate=48000 channels=2` (avoiding default 44.1 kHz sink → 48 kHz capture double resampling). `ffmpeg -threads 1 -f pulse -sample_rate 48000 -channels 2 -i vnm_sink.monitor -f s16le` → 20 ms PyAV frames (`av.AudioFrame.from_ndarray`) → **`MusicOpusEncoder`** (aiortc's stock Opus encoder defaults to `application="voip"` at 96 kbps unless `track.contentHint == "music"`, which distorts music into a metallic/lossy sound). Ours forces `application="audio"`, `bit_rate=160_000`, VBR on, `compression_level=10` in the same `RTCPeerConnection` as video.
 - **Loopback WebRTC without TURN (D13):** ICE/TURN on loopback failed earlier because `external-ip=127.0.0.1` produced asymmetric NAT mappings (browser→container vs. container→browser tuples didn't match). Instead:
   - Supervisor picks a free host UDP port on `127.0.0.1` and starts the game container with `-p 127.0.0.1:<free_port>:10000/udp` (`ICE_UDP_PORT=10000`; a small `create_datagram_endpoint` hook binds aiortc's ICE socket to port `10000` inside the container).
   - Game containers attach to normal bridge `vnm-native-ingress`. **Docker does not apply published ports to containers attached only to an `internal: true` network.**
@@ -92,8 +96,31 @@ Key implementation details (all hard-won from local testing):
 | `VNM_NATIVE_RESOLUTION` | `1280x720` | Virtual display `WxH` (native 16:9 for AC; use `1920x1080` etc. for 1080p games) |
 | `VNM_NATIVE_MEM_LIMIT` | `4g` | Per-game memory limit |
 | `VNM_NATIVE_CPUS` | `4` | Per-game CPU limit |
+| `VNM_NATIVE_GPU` | `1` in local compose (`0` in code) | Pass GPU to WebRTC containers (`DeviceRequest` `--gpus all` equivalent); NVENC auto-detected at runtime |
+| `VNM_NATIVE_WSL_GPU_LIBS` | `1` in local compose (`0` in code) | Bind `/usr/lib/wsl` read-only for Windows Docker Desktop (WSL2) NVENC libs. Set `0` on native Linux servers |
+| `VNM_NATIVE_GAME_FPS` | `30` | Target game render pacing via overlay (also sets capture `GAME_VIDEO_FPS`) |
 
 Adding another local game for testing: mount its folder into the supervisor at `/library/<name>:ro`, add a volume mount for `/game-cache/<id>`, and pass `VNM_NATIVE_GAMES_JSON` (JSON array of `{id, title, launchScript, volume, sourceDir}`). Entries are strictly validated (no path traversal, `.sh` basename only, named volumes only).
+
+## Performance & GPU findings (2026-12-24 late tuning pass)
+
+Measured on Another Chance animated main menu, Windows Docker Desktop, NVIDIA RTX 5060 Ti:
+
+| Metric | Before tuning pass | After tuning pass |
+|---|---|---|
+| Video encoder actually used | stock aiortc `libx264` `medium` (~1 Mbps Baseline — custom class never hooked!) | GPU `h264_nvenc` `High` (~11–12 Mbps VBR) |
+| Video RTP throughput | ~0.3–4.9 Mbps | ~11 Mbps steady, 30.1 fps |
+| Audio Opus | ~120 kbps or 96 kbps voip with double resampling | ~176 kbps music-mode stereo, native 48 kHz sink (~440 B packets) |
+| Container CPU (`docker stats` per-core scale) | **~341%** (~3.4 cores; higher with leaked captures) | **~190%** (~1.9 cores) |
+| Game process CPU | ~225% | ~127% |
+| `x11grab` ffmpeg CPU | up to ~128% each, **multiple leaked instances** | **~11%**, exactly one instance ever |
+| Processes 2 s after viewer disconnect | orphaned `x11grab` still capturing | **none** |
+| Hover-to-frame-change latency | up to ~1 s under CPU starvation | ~40–143 ms (mostly Ren'Py button hover fade + 33 ms frame interval) |
+
+**About GPU OpenGL rendering (not just NVENC encode):**
+- `--gpus all` on Docker Desktop WSL2 exposes the NVIDIA GPU (`nvidia-smi` works inside containers with `nvidia` runtime). Video encode via NVENC is offloaded to GPU.
+- **Game OpenGL rendering remains software (`llvmpipe`) under Xvfb:** Xvfb's GLX extension cannot use hardware GL, and in WSL2 non-WSLg containers Mesa's `d3d12` driver failed `dri2 screen` creation. Getting GPU OpenGL inside X11 without WSLg requires VirtualGL + EGL/GBM or a hardware Xorg server (works on native Linux with NVIDIA drivers, not on Windows WSL2 loopback). Given llvmpipe is now only ~1.3 cores for 30 fps and NVENC handles encode on GPU, CPU starvation (the cause of cursor lag) is addressed without fragile WSLg plumbing.
+- On native Linux servers with NVIDIA Container Toolkit, `VNM_NATIVE_GPU=1` + `VNM_NATIVE_WSL_GPU_LIBS=0` enables NVENC out of the box (no `/usr/lib/wsl` mount).
 
 ## Verification (2026-12-24, Windows Docker Desktop + Chrome via Playwright)
 

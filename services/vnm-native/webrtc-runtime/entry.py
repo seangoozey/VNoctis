@@ -1,29 +1,37 @@
 """In-container native game launcher + WebRTC (H.264 video / Opus audio) server.
 
-Runs Xvfb (software OpenGL via Mesa), Openbox, PulseAudio, and the game's own Linux
-binary. Exposes a tiny health endpoint and an authenticated WebSocket signaling
-endpoint (non-trickle SDP offer/answer). Video comes from ffmpeg x11grab on Xvfb;
-audio comes from ffmpeg on PulseAudio's null-sink monitor. Browser receives both
-RTP tracks inside one RTCPeerConnection with native A/V synchronization.
+Runs Xvfb (software OpenGL via Mesa/llvmpipe), Openbox, PulseAudio (48 kHz null
+sink), and the game's own Linux binary. Exposes an authenticated WebSocket
+signaling endpoint (non-trickle SDP offer/answer + XTest input events) and a
+health endpoint. Video is captured via ffmpeg x11grab as yuv420p and encoded with
+hardware NVENC (h264_nvenc) when available, falling back to libx264 ultrafast.
+Audio is captured from PulseAudio's null-sink monitor and encoded as music-mode
+Opus in the same RTCPeerConnection for native browser A/V synchronization.
+
+Only ONE peer connection is served at a time per container: a new peer closes the
+previous one so capture/encode resources never stack across reconnects.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import fractions
 from fractions import Fraction
+import glob
 import json
 import logging
 import os
 from pathlib import Path
 import re
 import signal
-
-import fractions
 import subprocess
+
 import av
 from aiohttp import web
 import aiortc.codecs as aiortc_codecs
 import aiortc.codecs.h264 as h264_codec
+import aiortc.codecs.opus as opus_codec
 from aiortc import (
     RTCConfiguration,
     RTCPeerConnection,
@@ -36,35 +44,79 @@ import numpy as np
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s vnm-webrtc %(message)s")
 logger = logging.getLogger("vnm-webrtc")
 
-# Visual novels/UI text need far more than aiortc's default 1 Mbps (3 Mbps cap).
-h264_codec.MIN_BITRATE = 5_000_000
-h264_codec.DEFAULT_BITRATE = 8_000_000
-h264_codec.MAX_BITRATE = 16_000_000
+VIDEO_BITRATE = int(os.environ.get("VNM_VIDEO_BITRATE", "12000000"))
+
+
+def _preload_gpu_libs() -> None:
+    """Preload CUDA / NVENC shared libs (WSL2 mounts them outside default ld paths)."""
+    candidates: list[str] = []
+    for pattern in (
+        "/usr/lib/wsl/lib/libcuda.so.1",
+        "/usr/lib/wsl/lib/libnvcuvid.so.1",
+        "/usr/lib/wsl/lib/libnvidia-encode.so.1",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    for path in candidates:
+        try:
+            ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+        except OSError as exc:
+            logger.debug("GPU lib preload skipped (%s): %s", path, exc)
+
+
+def _probe_nvenc() -> bool:
+    if os.environ.get("VNM_DISABLE_NVENC", "0") in ("1", "true"):
+        return False
+    _preload_gpu_libs()
+    try:
+        codec = av.CodecContext.create("h264_nvenc", "w")
+        codec.width, codec.height = 320, 180
+        codec.pix_fmt = "yuv420p"
+        codec.bit_rate = VIDEO_BITRATE
+        codec.framerate = fractions.Fraction(30, 1)
+        codec.time_base = fractions.Fraction(1, 30)
+        codec.options = {"preset": "p1", "tune": "ll", "zerolatency": "1", "rc": "vbr"}
+        codec.open()
+        codec.encode(av.VideoFrame.from_ndarray(np.zeros((270, 320), dtype=np.uint8), format="yuv420p"))
+        return True
+    except Exception as exc:
+        logger.info("NVENC unavailable, falling back to libx264: %s", exc)
+        return False
+
+
+USE_NVENC = _probe_nvenc()
+logger.info("Video encoder selected: %s", "h264_nvenc (GPU)" if USE_NVENC else "libx264 (CPU)")
 
 
 class CrispH264Encoder(h264_codec.H264Encoder):
+    """H.264 encoder that avoids x264-medium default and never resets on REMB jitter."""
+
     def _encode_frame(self, frame, *, force_keyframe, target_bitrate):
-        if self.codec and (
-            frame.width != self.codec.width
-            or frame.height != self.codec.height
-            or abs(target_bitrate - self.codec.bit_rate) / self.codec.bit_rate > 0.1
-        ):
+        if self.codec and (frame.width != self.codec.width or frame.height != self.codec.height):
             self.reset()
         frame.pict_type = av.video.frame.PictureType.I if force_keyframe else av.video.frame.PictureType.NONE
         if self.codec is None:
-            self.codec = av.CodecContext.create("libx264", "w")
+            self.codec = av.CodecContext.create("h264_nvenc" if USE_NVENC else "libx264", "w")
             self.codec.width = frame.width
             self.codec.height = frame.height
-            self.codec.bit_rate = target_bitrate
             self.codec.pix_fmt = "yuv420p"
             self.codec.framerate = fractions.Fraction(h264_codec.MAX_FRAME_RATE, 1)
             self.codec.time_base = fractions.Fraction(1, h264_codec.MAX_FRAME_RATE)
-            self.codec.options = {
-                "level": "40",
-                "preset": "ultrafast",
-                "tune": "zerolatency",
-            }
-            self.codec.profile = "Baseline"
+            if USE_NVENC:
+                self.codec.bit_rate = VIDEO_BITRATE
+                self.codec.profile = "High"
+                self.codec.options = {
+                    "preset": "p1",
+                    "tune": "ll",
+                    "zerolatency": "1",
+                    "rc": "vbr",
+                }
+            else:
+                # Constant-quality ultrafast fallback (independent of REMB estimates).
+                self.codec.options = {
+                    "preset": "ultrafast",
+                    "tune": "zerolatency",
+                    "crf": "20",
+                }
         data_to_send = b""
         for package in self.codec.encode(frame):
             data_to_send += bytes(package)
@@ -72,19 +124,67 @@ class CrispH264Encoder(h264_codec.H264Encoder):
             yield from self._split_bitstream(data_to_send)
 
 
-h264_codec.H264Encoder = CrispH264Encoder
-aiortc_codecs.CODECS["video/H264"] = CrispH264Encoder
+class MusicOpusEncoder(opus_codec.OpusEncoder):
+    """Opus configured for music (not speech/voip) at 160 kbps stereo VBR."""
+
+    def encode(self, frame, *, config, force_keyframe: bool = False):
+        assert isinstance(frame, av.AudioFrame)
+        assert frame.format.name == "s16"
+        assert frame.layout.name in ("mono", "stereo")
+
+        if self.codec is None:
+            self.application = "audio"
+            self.codec = av.CodecContext.create("libopus", "w")
+            self.codec.bit_rate = 160_000
+            self.codec.format = "s16"
+            self.codec.layout = "stereo"
+            self.codec.options = {"application": "audio", "vbr": "on", "compression_level": "10"}
+            self.codec.sample_rate = opus_codec.SAMPLE_RATE
+            self.codec.time_base = opus_codec.TIME_BASE
+
+        packets: list = []
+        for f in self.resampler.resample(frame):
+            packets += self.codec.encode(f)
+
+        if self.first_packet_pts is None and packets:
+            self.first_packet_pts = packets[0].pts
+        if packets:
+            return [bytes(p) for p in packets], packets[0].pts - self.first_packet_pts
+        return [], None
+
+
+# aiortc's get_encoder resolves H264Encoder / OpusEncoder from its module globals.
+for namespace in (aiortc_codecs.get_encoder.__globals__, aiortc_codecs.__dict__, h264_codec.__dict__):
+    namespace["H264Encoder"] = CrispH264Encoder
+for namespace in (aiortc_codecs.get_encoder.__globals__, aiortc_codecs.__dict__, opus_codec.__dict__):
+    namespace["OpusEncoder"] = MusicOpusEncoder
 
 
 def parse_resolution(value: str) -> tuple[int, int]:
     m = re.fullmatch(r"(\d{3,4})x(\d{3,4})", value or "")
     if not m:
-        return 1280, 960
+        return 1280, 720
     w, h = int(m.group(1)), int(m.group(2))
-    if not (640 <= w <= 3840 and 480 <= h <= 2160):
-        return 1280, 960
-    # x264 + 4:2:0 prefers even dimensions.
+    w = max(640, min(3840, w))
+    h = max(480, min(2160, h))
     return w - (w % 2), h - (h % 2)
+
+
+def _kill_proc(proc: subprocess.Popen) -> None:
+    """Hard-stop a capture subprocess and unblock any threads reading its pipe."""
+    try:
+        if proc.stdout:
+            proc.stdout.close()
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
 
 
 class RawVideoTrack(MediaStreamTrack):
@@ -95,17 +195,18 @@ class RawVideoTrack(MediaStreamTrack):
         self.width = width
         self.height = height
         self.fps = fps
-        self.frame_bytes = width * height * 4
+        self.frame_bytes = width * height * 3 // 2
         self._pts = 0
         self._pts_step = 90000 // fps
         self._closed = False
         self.proc = subprocess.Popen(
             [
                 "ffmpeg", "-loglevel", "error",
-                "-f", "x11grab", "-draw_mouse", "1",
+                "-threads", "1", "-filter_threads", "1",
+                "-f", "x11grab", "-draw_mouse", "0",
                 "-video_size", f"{width}x{height}", "-framerate", str(fps),
                 "-i", ":1.0",
-                "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1",
+                "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1",
             ],
             stdout=subprocess.PIPE,
             bufsize=self.frame_bytes * 4,
@@ -116,10 +217,10 @@ class RawVideoTrack(MediaStreamTrack):
             raise MediaStreamError("Video track closed")
         loop = asyncio.get_running_loop()
         raw = await loop.run_in_executor(None, self._read_exact, self.frame_bytes)
-        if raw is None:
-            raise RuntimeError("x11grab ffmpeg stream ended")
-        arr = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 4))
-        frame = av.VideoFrame.from_ndarray(arr, format="bgra")
+        if raw is None or self._closed:
+            raise MediaStreamError("Video stream ended")
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape((self.height * 3 // 2, self.width))
+        frame = av.VideoFrame.from_ndarray(arr, format="yuv420p")
         frame.pts = self._pts
         frame.time_base = Fraction(1, 90000)
         self._pts += self._pts_step
@@ -128,7 +229,10 @@ class RawVideoTrack(MediaStreamTrack):
     def _read_exact(self, n: int):
         chunks = bytearray()
         while len(chunks) < n:
-            part = self.proc.stdout.read(n - len(chunks))
+            try:
+                part = self.proc.stdout.read(n - len(chunks))
+            except (ValueError, OSError):
+                return None
             if not part:
                 return None
             chunks.extend(part)
@@ -137,16 +241,8 @@ class RawVideoTrack(MediaStreamTrack):
     def stop(self):
         if not self._closed:
             self._closed = True
-            for fn in (self.proc.terminate, self.proc.kill):
-                try:
-                    fn()
-                    break
-                except ProcessLookupError:
-                    break
-                except Exception:
-                    pass
+            _kill_proc(self.proc)
         super().stop()
-
 
 
 class PulseAudioTrack(MediaStreamTrack):
@@ -156,14 +252,12 @@ class PulseAudioTrack(MediaStreamTrack):
         super().__init__()
         self._pts = 0
         self._closed = False
-        self._frames = 0
-        import subprocess
-        # 20 ms frames at 48 kHz stereo s16le -> clean input for libopus.
-        self.bytes_per_frame = int(48000 * 0.02) * 4
+        self.bytes_per_frame = int(48000 * 0.02) * 4  # 20 ms stereo s16le @ 48 kHz
         self.proc = subprocess.Popen(
             [
                 "ffmpeg", "-loglevel", "error",
-                "-f", "pulse", "-fragment_size", "3840",
+                "-threads", "1", "-filter_threads", "1",
+                "-f", "pulse",
                 "-sample_rate", "48000", "-channels", "2", "-i", "vnm_sink.monitor",
                 "-f", "s16le", "pipe:1",
             ],
@@ -176,12 +270,9 @@ class PulseAudioTrack(MediaStreamTrack):
             raise MediaStreamError("Audio track closed")
         loop = asyncio.get_running_loop()
         raw = await loop.run_in_executor(None, self._read_exact, self.bytes_per_frame)
-        if raw is None:
-            raise RuntimeError("Pulse ffmpeg stream ended")
+        if raw is None or self._closed:
+            raise MediaStreamError("Audio stream ended")
         samples = np.frombuffer(raw, dtype=np.int16).reshape(1, -1)
-        self._frames += 1
-        if self._frames % 250 == 1:
-            logger.info("Audio RMS=%.1f peak=%d", float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))), int(np.abs(samples).max()))
         frame = av.AudioFrame.from_ndarray(samples, format="s16", layout="stereo")
         frame.sample_rate = 48000
         frame.pts = self._pts
@@ -192,7 +283,10 @@ class PulseAudioTrack(MediaStreamTrack):
     def _read_exact(self, n: int):
         chunks = bytearray()
         while len(chunks) < n:
-            part = self.proc.stdout.read(n - len(chunks))
+            try:
+                part = self.proc.stdout.read(n - len(chunks))
+            except (ValueError, OSError):
+                return None
             if not part:
                 return None
             chunks.extend(part)
@@ -201,14 +295,7 @@ class PulseAudioTrack(MediaStreamTrack):
     def stop(self):
         if not self._closed:
             self._closed = True
-            try:
-                self.proc.terminate()
-            except Exception:
-                pass
-            try:
-                self.proc.kill()
-            except Exception:
-                pass
+            _kill_proc(self.proc)
         super().stop()
 
 
@@ -222,6 +309,7 @@ class NativeSession:
         self.game_proc: asyncio.subprocess.Process | None = None
         self.ready = False
         self.children: list[asyncio.subprocess.Process] = []
+        self.active_peer: dict | None = None
 
     async def _run_cmd(self, args: list[str], env: dict | None = None) -> int:
         proc = await asyncio.create_subprocess_exec(
@@ -244,11 +332,9 @@ class NativeSession:
     async def start_stack(self):
         Path(self.save_dir).mkdir(parents=True, exist_ok=True)
         env = self._env()
-
-        # Export DISPLAY and PULSE_RUNTIME_PATH into os.environ so ffmpeg tracks inherit them.
         os.environ.update(env)
 
-        # 1. Xvfb with GLX for native Ren'Py OpenGL.
+        # 1. Xvfb with GLX (llvmpipe software OpenGL, bounded worker thread count).
         xvfb = await asyncio.create_subprocess_exec(
             "Xvfb", ":1", "-screen", "0", f"{self.width}x{self.height}x24",
             "+extension", "GLX", "+render", "-noreset",
@@ -262,7 +348,7 @@ class NativeSession:
         else:
             raise RuntimeError("Xvfb did not become ready")
 
-        # 2. PulseAudio with explicit null sink + monitor.
+        # 2. PulseAudio with explicit 48 kHz null sink + monitor (no double resampling).
         pulse = await asyncio.create_subprocess_exec(
             "pulseaudio", "--daemonize=no", "--exit-idle-time=-1", "--disallow-exit",
             env=env, stdout=open("/tmp/pulse.log", "ab"), stderr=asyncio.subprocess.STDOUT,
@@ -272,11 +358,14 @@ class NativeSession:
             if await self._run_cmd(["pactl", "info"], env) == 0:
                 break
             await asyncio.sleep(0.25)
-        await self._run_cmd(["pactl", "load-module", "module-null-sink", "sink_name=vnm_sink"], env)
+        await self._run_cmd([
+            "pactl", "load-module", "module-null-sink",
+            "sink_name=vnm_sink", "rate=48000", "channels=2",
+        ], env)
         await self._run_cmd(["pactl", "set-default-sink", "vnm_sink"], env)
         await self._run_cmd(["pactl", "set-default-source", "vnm_sink.monitor"], env)
 
-        # 3. Window manager (Openbox).
+        # 3. Window manager (Openbox, no decorations, windows placed at 0,0).
         Path("/tmp/openbox-vnm.xml").write_text(
             "<openbox_config><theme><name>Clearlooks</name></theme>"
             "<applications><application class='*'><decor>no</decor><position force='yes'><x>0</x><y>0</y></position></application></applications>"
@@ -297,6 +386,7 @@ class NativeSession:
             "PULSE_SINK": "vnm_sink",
             "PYTHONUNBUFFERED": "1",
             "SDL_VIDEO_CENTERED": "1",
+            "LP_NUM_THREADS": os.environ.get("VNM_LP_THREADS", "4"),
         }
         if not script_path.is_file():
             log_file.write(f"Launch script missing: {script_path}\n".encode())
@@ -308,7 +398,7 @@ class NativeSession:
                 cwd="/game", env=game_env, stdout=log_file, stderr=asyncio.subprocess.STDOUT,
             )
             asyncio.create_task(self._watch_game(self.game_proc))
-            asyncio.create_task(self._maximize_window())
+            asyncio.create_task(self._place_window())
 
         self.ready = True
         logger.info("Native stack ready (%sx%s, script=%s)", self.width, self.height, self.launch_script)
@@ -318,7 +408,7 @@ class NativeSession:
         Path("/tmp/vnm-game-exit-code").write_text(str(code))
         logger.info("Game process exited with code %s", code)
 
-    async def _maximize_window(self):
+    async def _place_window(self):
         env = self._env()
         for _ in range(40):
             await asyncio.sleep(1)
@@ -336,8 +426,6 @@ class NativeSession:
                     return
 
     def _ice_config(self) -> RTCConfiguration:
-        # Local loopback transport: plain host candidate on fixed UDP port (published
-        # on 127.0.0.1 by supervisor). No STUN/TURN needed.
         return RTCConfiguration(iceServers=[])
 
     async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
@@ -351,21 +439,40 @@ class NativeSession:
         ws = web.WebSocketResponse(heartbeat=15)
         await ws.prepare(request)
 
+        # Single-peer policy: closing a new player replaces any stale capture session.
+        if self.active_peer is not None:
+            prev = self.active_peer
+            try:
+                await prev["ws"].close()
+            except Exception:
+                pass
+            try:
+                await prev["pc"].close()
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+            self.active_peer = None
+
         pc = RTCPeerConnection(configuration=self._ice_config())
         video_track = RawVideoTrack(self.width, self.height, self.fps)
         audio_track = PulseAudioTrack()
+        audio_track.contentHint = "music"
+        self.active_peer = {"ws": ws, "pc": pc}
 
-        # Prefer H.264 explicitly so browsers use crisp H.264 decode instead of default VP8.
         caps = RTCRtpSender.getCapabilities("video").codecs
         h264_codecs = [c for c in caps if c.mimeType.lower() == "video/h264"]
-
         v_trans = pc.addTransceiver(video_track, direction="sendonly")
         if h264_codecs:
             v_trans.setCodecPreferences(h264_codecs)
         pc.addTransceiver(audio_track, direction="sendonly")
 
         async def on_closed_state():
-            await ws.close()
+            video_track.stop()
+            audio_track.stop()
+            try:
+                await ws.close()
+            except Exception:
+                pass
 
         @pc.on("connectionstatechange")
         async def on_state_change():
@@ -396,6 +503,8 @@ class NativeSession:
                 await pc.close()
             except Exception:
                 pass
+            if self.active_peer and self.active_peer["pc"] is pc:
+                self.active_peer = None
         return ws
 
 
@@ -410,7 +519,6 @@ class XInputInjector:
     }
 
     def __init__(self, width: int, height: int):
-        import ctypes
         self.ctypes = ctypes
         self.x11 = ctypes.CDLL("libX11.so.6")
         self.xtst = ctypes.CDLL("libXtst.so.6")
@@ -429,7 +537,6 @@ class XInputInjector:
         self.height = height
 
     def ensure_dpy(self):
-        # Lazy open: XInputInjector is constructed at module import before Xvfb starts.
         if not self.dpy:
             self.dpy = self.x11.XOpenDisplay(os.environ.get("DISPLAY", ":1").encode())
         return self.dpy
@@ -512,7 +619,7 @@ async def _fixed_datagram_endpoint(self, protocol_factory, local_addr=None, *arg
                 self, protocol_factory, local_addr=(local_addr[0], ICE_UDP_PORT), *args, **kwargs
             )
         except OSError:
-            pass  # Fallback to ephemeral if fixed port already bound
+            pass
     return await _orig_datagram_endpoint(self, protocol_factory, local_addr=local_addr, *args, **kwargs)
 
 

@@ -79,9 +79,13 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "runtime_image": source.get("VNM_NATIVE_RUNTIME_IMAGE", "vnm-native-runtime:local"),
         "webrtc_runtime_image": source.get("VNM_NATIVE_WEBRTC_IMAGE", "vnm-native-webrtc:local"),
         "default_mode": default_mode,
+        "gpu_enabled": source.get("VNM_NATIVE_GPU", "0").lower() in ("1", "true", "yes"),
+        "wsl_gpu_libs": source.get("VNM_NATIVE_WSL_GPU_LIBS", "0").lower() in ("1", "true", "yes"),
         "network_name": source.get("VNM_NATIVE_NETWORK", "vnm-native-ingress"),
         "project_label": source.get("VNM_NATIVE_PROJECT", "vnm-native-local"),
         "saves_volume": source.get("VNM_NATIVE_SAVES_VOLUME", "vnm-native-saves"),
+        "config_volume": source.get("VNM_NATIVE_CONFIG_VOLUME", "vnm-native-config"),
+        "game_fps": max(15, min(60, int(source.get("VNM_NATIVE_GAME_FPS", "30")) if str(source.get("VNM_NATIVE_GAME_FPS", "30")).isdigit() else 30)),
         "max_sessions": max(1, min(16, int(source.get("VNM_NATIVE_MAX_SESSIONS", "2")))
             if str(source.get("VNM_NATIVE_MAX_SESSIONS", "2")).lstrip("-").isdigit() else 2),
         "idle_timeout_seconds": max(30, int(source.get("VNM_NATIVE_IDLE_TIMEOUT_SECONDS", "900"))
