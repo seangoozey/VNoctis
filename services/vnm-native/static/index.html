@@ -34,12 +34,12 @@
     .hidden { display: none !important; }
     #playerBar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 22px; background: #111827; border-bottom: 1px solid rgba(255,255,255,.08); position: sticky; top: 0; z-index: 5; }
     #streamFrame { display: block; width: 100%; height: calc(100vh - 62px); border: 0; background: #000; }
-    #rtcVideo { display: block; width: 100%; height: calc(100vh - 62px); background: #000; object-fit: contain; }
+    #rtcVideo, #rtcCanvas { display: block; width: 100%; height: calc(100vh - 62px); background: #000; object-fit: contain; }
     #playerStage { position: relative; width: 100%; background: #000; }
     #playerStage:fullscreen { width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; }
-    #playerStage:fullscreen #rtcVideo, #playerStage:fullscreen #streamFrame { width: 100%; height: 100%; }
+    #playerStage:fullscreen #rtcVideo, #playerStage:fullscreen #rtcCanvas, #playerStage:fullscreen #streamFrame { width: 100%; height: 100%; }
     #rtcCursor { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 40; display: none; }
-    #rtcVideo.custom-cursor-on { cursor: none; }
+    #rtcVideo.custom-cursor-on, #rtcCanvas.custom-cursor-on { cursor: none; }
     #tuningPanel { position: absolute; top: 12px; right: 12px; width: 380px; max-height: calc(100% - 24px); overflow-y: auto; background: rgba(17,24,39,.94); border: 1px solid rgba(255,255,255,.18); border-radius: 10px; padding: 12px 14px; z-index: 50; font-size: 12px; box-shadow: 0 8px 28px rgba(0,0,0,.45); }
     #tuningPanel label { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 8px 0; }
     #tuningPanel input[type=range] { width: 145px; }
@@ -114,6 +114,8 @@
     <div id="playerStage">
       <iframe id="streamFrame" class="hidden" allow="autoplay; fullscreen; gamepad; clipboard-read; clipboard-write; unload=*"></iframe>
       <video id="rtcVideo" class="hidden" autoplay playsinline tabindex="0"></video>
+      <canvas id="rtcCanvas" class="hidden" tabindex="0"></canvas>
+      <audio id="rtcAudio" class="hidden" autoplay></audio>
       <canvas id="rtcCursor"></canvas>
 
       <div id="tuningPanel" class="hidden">
@@ -123,6 +125,10 @@
         </div>
         <label>Game render FPS cap <span><span id="tgGameFpsVal">30</span> <input type="range" id="tgGameFps" min="15" max="60" value="30"></span></label>
         <label>Bitrate Mbps (restart) <span><span id="tgBitrateVal">12</span> <input type="range" id="tgBitrate" min="4" max="30" step="0.5" value="12"></span></label>
+        <label>Render mode <select id="tgRenderMode">
+          <option value="canvas">Canvas (direct draw, low latency)</option>
+          <option value="video">Video tag (native Chrome)</option>
+        </select></label>
         <label>Custom cursor overlay <input type="checkbox" id="tgCursorOverlay" checked></label>
         <label>Resolution (restart) <select id="tgResolution">
           <option value="1280x720">1280×720</option>
@@ -163,24 +169,171 @@
     let cursorMeta = { xhot: 0, yhot: 0, scale: 1, visible: true, has: false };
     const cursorOffscreen = document.createElement('canvas');
     const cursorOffCtx = cursorOffscreen.getContext('2d');
-    const liveCfg = { gameFps: 30, bitrateMbps: 12, cursorOverlay: true };
+    const supportsDirectCanvas = typeof MediaStreamTrackProcessor !== 'undefined';
+    const liveCfg = { gameFps: 30, bitrateMbps: 12, cursorOverlay: true, renderMode: supportsDirectCanvas ? 'canvas' : 'video' };
     window.__vnmIceServers = [];
     let rtcHello = null;
     window.__vnmLiveCfg = liveCfg;
     window.__vnmCursorMeta = cursorMeta;
     window.__vnmCursorCount = 0;
     let lastRtcStatsSample = null;
+    let rtcMuted = false;
+    let rtcVideoTrack = null;
+    let rtcMediaStream = null;
+    let rtcAudioStream = null;
+
+    // Direct canvas rendering state. Frames arriving faster than we draw replace
+    // pendingFrame and are closed immediately so browser main-thread hiccups never
+    // build a playback queue (the failure mode of <video> render queue ratcheting).
+    const canvasRender = {
+      active: false, gen: 0, reader: null, pendingFrame: null,
+      drawScheduled: false, drawn: 0, dropped: 0, lastDrawMs: 0, lastError: '',
+    };
+    const drawChannel = new MessageChannel();
+    drawChannel.port1.onmessage = () => { canvasRender.drawScheduled = false; flushCanvasFrame(); };
+    drawChannel.port1.start();
+
+    function flushCanvasFrame() {
+      if (!canvasRender.active) return;
+      const frame = canvasRender.pendingFrame;
+      canvasRender.pendingFrame = null;
+      if (!frame) return;
+      try {
+        const c = document.getElementById('rtcCanvas');
+        const fw = frame.displayWidth || frame.codedWidth;
+        const fh = frame.displayHeight || frame.codedHeight;
+        if (c.width !== fw || c.height !== fh) { c.width = fw; c.height = fh; }
+        const t0 = performance.now();
+        c.getContext('2d').drawImage(frame, 0, 0);
+        canvasRender.lastDrawMs = +(performance.now() - t0).toFixed(2);
+        canvasRender.drawn++;
+      } catch (e) {
+        canvasRender.lastError = String(e);
+      } finally {
+        try { frame.close(); } catch {}
+      }
+    }
+
+    function stopCanvasRender() {
+      canvasRender.active = false;
+      canvasRender.gen++;
+      canvasRender.drawScheduled = false;
+      if (canvasRender.reader) { try { canvasRender.reader.cancel().catch(() => {}); } catch {} canvasRender.reader = null; }
+      if (canvasRender.pendingFrame) { try { canvasRender.pendingFrame.close(); } catch {} canvasRender.pendingFrame = null; }
+      const c = document.getElementById('rtcCanvas');
+      try { c.getContext('2d').clearRect(0, 0, c.width, c.height); } catch {}
+    }
+
+    function startCanvasRender(track) {
+      if (!supportsDirectCanvas || !track) return false;
+      stopCanvasRender();
+      try {
+        canvasRender.gen++;
+        const gen = canvasRender.gen;
+        const processor = new MediaStreamTrackProcessor({ track });
+        const reader = processor.readable.getReader();
+        canvasRender.reader = reader;
+        canvasRender.active = true;
+        (async () => {
+          try {
+            while (canvasRender.active && canvasRender.gen === gen) {
+              const { value: frame, done } = await reader.read();
+              if (done || !frame) break;
+              if (!canvasRender.active || canvasRender.gen !== gen) { try { frame.close(); } catch {} break; }
+              if (canvasRender.pendingFrame) { canvasRender.dropped++; try { canvasRender.pendingFrame.close(); } catch {} }
+              canvasRender.pendingFrame = frame;
+              if (!canvasRender.drawScheduled) {
+                canvasRender.drawScheduled = true;
+                drawChannel.port2.postMessage(0);
+              }
+            }
+          } catch (e) {
+            canvasRender.lastError = String(e);
+          }
+        })();
+        return true;
+      } catch (e) {
+        canvasRender.lastError = String(e);
+        canvasRender.active = false;
+        return false;
+      }
+    }
+
+    function isCanvasModeActive() { return liveCfg.renderMode === 'canvas' && canvasRender.active; }
+
+    function syncSurfaceVisibility() {
+      const canvasOn = isCanvasModeActive();
+      document.getElementById('rtcCanvas').classList.toggle('hidden', !canvasOn);
+      if (rtcSessionId) document.getElementById('rtcVideo').classList.toggle('hidden', canvasOn);
+      updateCursorVisibility();
+    }
+
+    function applyAudioRouting() {
+      const video = document.getElementById('rtcVideo');
+      const audio = document.getElementById('rtcAudio');
+      if (liveCfg.renderMode === 'canvas' && canvasRender.active) {
+        video.muted = true;
+        if (audio.srcObject !== rtcAudioStream) audio.srcObject = rtcAudioStream;
+        audio.muted = rtcMuted;
+        audio.play().catch(() => {});
+      } else {
+        audio.pause();
+        audio.srcObject = null;
+        audio.muted = true;
+        if (rtcMediaStream && video.srcObject !== rtcMediaStream) video.srcObject = rtcMediaStream;
+        video.muted = rtcMuted;
+        video.play().catch(() => {});
+      }
+      document.getElementById('soundBtn').textContent = rtcMuted ? 'Unmute sound' : 'Mute sound';
+    }
+
+    function setRenderMode(mode) {
+      const target = (mode === 'canvas' && supportsDirectCanvas) ? 'canvas' : 'video';
+      const changed = target !== liveCfg.renderMode;
+      liveCfg.renderMode = target;
+      document.getElementById('tgRenderMode').value = target;
+      // Reconnect WebRTC on mode change rather than hot-swapping track sinks: Chrome's
+      // <video> adapter + MediaStreamTrackProcessor on one track accumulate keyframe
+      // requests and multi-hundred-ms backlog when switched back and forth live.
+      if (changed && rtcSessionId) {
+        const id = rtcSessionId;
+        stopWebRTC();
+        startWebRTC(id);
+        return target;
+      }
+      if (target === 'video') {
+        stopCanvasRender();
+      } else if (rtcVideoTrack) {
+        const v = document.getElementById('rtcVideo');
+        v.srcObject = null;
+        if (!startCanvasRender(rtcVideoTrack)) liveCfg.renderMode = 'video';
+      }
+      applyAudioRouting();
+      syncSurfaceVisibility();
+      updateRtcStats();
+      return liveCfg.renderMode;
+    }
+    window.__vnmSetRenderMode = setRenderMode;
 
     function stopWebRTC() {
       if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
       if (sendRtcInput._moveTimer) { clearTimeout(sendRtcInput._moveTimer); sendRtcInput._moveTimer = null; }
+      stopCanvasRender();
       if (rtcWs) { try { rtcWs.close(); } catch {} rtcWs = null; }
       if (rtcPc) { try { rtcPc.close(); } catch {} rtcPc = null; }
       rtcSessionId = null;
       rtcHello = null;
+      rtcVideoTrack = null;
+      rtcMediaStream = null;
+      rtcAudioStream = null;
+      const audio = document.getElementById('rtcAudio');
+      audio.pause(); audio.srcObject = null;
       const video = document.getElementById('rtcVideo');
       video.srcObject = null;
       video.classList.remove('custom-cursor-on');
+      const cv = document.getElementById('rtcCanvas');
+      cv.classList.remove('custom-cursor-on');
+      cv.classList.add('hidden');
       document.getElementById('rtcCursor').style.display = 'none';
       lastRtcStatsSample = null;
     }
@@ -211,11 +364,19 @@
       updateCursorVisibility();
     }
 
-    function getVideoScale() {
+    function activeSurfaceBox() {
+      if (isCanvasModeActive()) {
+        const c = document.getElementById('rtcCanvas');
+        if (c.width > 0) return { el: c, w: c.width, h: c.height };
+      }
       const v = document.getElementById('rtcVideo');
-      const r = v.getBoundingClientRect();
-      const vw = v.videoWidth || 1280;
-      const scale = Math.min(r.width / vw, r.height / (v.videoHeight || 720));
+      return { el: v, w: v.videoWidth || 1280, h: v.videoHeight || 720 };
+    }
+
+    function getVideoScale() {
+      const s = activeSurfaceBox();
+      const r = s.el.getBoundingClientRect();
+      const scale = Math.min(r.width / s.w, r.height / s.h);
       return scale || 1;
     }
 
@@ -237,7 +398,9 @@
       const active = liveCfg.cursorOverlay && rtcSessionId && rtcPc && rtcPc.connectionState === 'connected' && overVideo;
       const showArt = active && cursorMeta.has && cursorMeta.visible;
       cv.style.display = showArt ? 'block' : 'none';
-      video.classList.toggle('custom-cursor-on', !!active && cursorMeta.has);
+      const hideNative = !!active && cursorMeta.has;
+      video.classList.toggle('custom-cursor-on', hideNative && !isCanvasModeActive());
+      document.getElementById('rtcCanvas').classList.toggle('custom-cursor-on', hideNative && isCanvasModeActive());
     }
 
     function showLinkToast(url) {
@@ -309,7 +472,9 @@
           `keyframes: ${summary.keyFrames} · PLI sent: ${summary.pli} · freezes: ${summary.freezeCount}\n` +
           `server: ${rtcHello ? rtcHello.encoder + ' · ' + (rtcHello.captureMode || 'direct') + ' · ' + rtcHello.width + 'x' + rtcHello.height + ' · ' + rtcHello.fps + ' fps · ' + rtcHello.bitrateMbps + ' Mbps' : '—'}\n` +
           `GL: ${rtcHello && rtcHello.glRenderer ? rtcHello.glRenderer : '—'}` +
-          `${rtcHello && rtcHello.glDetail && !rtcHello.glDetail.startsWith('CPU OpenGL (') ? ' [' + rtcHello.glDetail + ']' : ''}`;
+          `${rtcHello && rtcHello.glDetail && !rtcHello.glDetail.startsWith('CPU OpenGL (') ? ' [' + rtcHello.glDetail + ']' : ''}\n` +
+          `render: ${isCanvasModeActive() ? 'canvas direct (draw ' + canvasRender.lastDrawMs + ' ms · dropped stale ' + canvasRender.dropped + ')' : 'video tag'}` +
+          `${(!supportsDirectCanvas && liveCfg.renderMode !== 'canvas') ? ' [canvas needs https/localhost]' : ''}`;
       } catch {}
     }
 
@@ -317,16 +482,35 @@
       stopWebRTC();
       rtcSessionId = id;
       const video = document.getElementById('rtcVideo');
-      video.muted = false;
+      rtcMuted = false;
+      if (liveCfg.renderMode !== 'canvas' || !supportsDirectCanvas) video.classList.remove('hidden');
+      document.getElementById('tgRenderMode').value = liveCfg.renderMode;
       document.getElementById('soundBtn').textContent = 'Mute sound';
       const pc = new RTCPeerConnection({ iceServers: window.__vnmIceServers || [] });
       rtcPc = pc;
 
       const mediaStream = new MediaStream();
-      video.srcObject = mediaStream;
+      const audioStream = new MediaStream();
+      rtcMediaStream = mediaStream;
+      rtcAudioStream = audioStream;
       pc.ontrack = e => {
-        if (!mediaStream.getTracks().includes(e.track)) mediaStream.addTrack(e.track);
-        video.srcObject = mediaStream;
+        if (e.track.kind === 'video') {
+          rtcVideoTrack = e.track;
+          if (!mediaStream.getTracks().includes(e.track)) mediaStream.addTrack(e.track);
+          if (liveCfg.renderMode === 'canvas' && supportsDirectCanvas) {
+            if (startCanvasRender(e.track)) {
+              video.srcObject = null;
+            } else {
+              liveCfg.renderMode = 'video';
+              document.getElementById('tgRenderMode').value = 'video';
+            }
+          }
+          applyAudioRouting();
+          syncSurfaceVisibility();
+        } else if (e.track.kind === 'audio') {
+          if (!audioStream.getTracks().includes(e.track)) audioStream.addTrack(e.track);
+          applyAudioRouting();
+        }
       };
       pc.addTransceiver('video', { direction: 'recvonly' });
       pc.addTransceiver('audio', { direction: 'recvonly' });
@@ -416,10 +600,10 @@
     }
 
     function rtcNormPos(e) {
-      const video = document.getElementById('rtcVideo');
-      const r = video.getBoundingClientRect();
-      const vw = video.videoWidth || 1280;
-      const vh = video.videoHeight || 960;
+      const s = activeSurfaceBox();
+      const r = s.el.getBoundingClientRect();
+      const vw = s.w || 1280;
+      const vh = s.h || 720;
       const scale = Math.min(r.width / vw, r.height / vh) || 1;
       const dispW = vw * scale, dispH = vh * scale;
       const ox = r.left + (r.width - dispW) / 2, oy = r.top + (r.height - dispH) / 2;
@@ -433,29 +617,31 @@
       const video = document.getElementById('rtcVideo');
       video.addEventListener('pause', () => {
         // Guard against browser click-to-pause on video playback: this is a live game stream.
-        if (rtcSessionId && rtcPc && rtcPc.connectionState !== 'closed') video.play().catch(() => {});
+        if (rtcSessionId && !isCanvasModeActive() && rtcPc && rtcPc.connectionState !== 'closed') video.play().catch(() => {});
       });
-      video.addEventListener('mousemove', e => {
-        if (liveCfg.cursorOverlay && cursorMeta.has) updateCursorPosition(e.clientX, e.clientY);
-        sendRtcInput({ kind: 'mousemove', ...rtcNormPos(e) });
-      });
-      video.addEventListener('mouseleave', () => { updateCursorVisibility(false); });
-      video.addEventListener('mouseenter', e => { if (cursorMeta.has) updateCursorPosition(e.clientX, e.clientY); });
-      video.addEventListener('mousedown', e => {
-        e.preventDefault();
-        video.focus({ preventScroll: true });
-        sendRtcInput({ kind: 'mousemove', ...rtcNormPos(e) });
-        sendRtcInput({ kind: 'mousedown', button: e.button === 0 ? 1 : e.button === 1 ? 2 : 3, ...rtcNormPos(e) });
-      });
-      video.addEventListener('mouseup', e => {
-        e.preventDefault();
-        sendRtcInput({ kind: 'mouseup', button: e.button === 0 ? 1 : e.button === 1 ? 2 : 3, ...rtcNormPos(e) });
-      });
-      video.addEventListener('contextmenu', e => e.preventDefault());
-      video.addEventListener('wheel', e => {
-        e.preventDefault();
-        sendRtcInput({ kind: 'wheel', deltaY: e.deltaY });
-      }, { passive: false });
+      for (const surface of [video, document.getElementById('rtcCanvas')]) {
+        surface.addEventListener('mousemove', e => {
+          if (liveCfg.cursorOverlay && cursorMeta.has) updateCursorPosition(e.clientX, e.clientY);
+          sendRtcInput({ kind: 'mousemove', ...rtcNormPos(e) });
+        });
+        surface.addEventListener('mouseleave', () => { updateCursorVisibility(false); });
+        surface.addEventListener('mouseenter', e => { if (cursorMeta.has) updateCursorPosition(e.clientX, e.clientY); });
+        surface.addEventListener('mousedown', e => {
+          e.preventDefault();
+          surface.focus({ preventScroll: true });
+          sendRtcInput({ kind: 'mousemove', ...rtcNormPos(e) });
+          sendRtcInput({ kind: 'mousedown', button: e.button === 0 ? 1 : e.button === 1 ? 2 : 3, ...rtcNormPos(e) });
+        });
+        surface.addEventListener('mouseup', e => {
+          e.preventDefault();
+          sendRtcInput({ kind: 'mouseup', button: e.button === 0 ? 1 : e.button === 1 ? 2 : 3, ...rtcNormPos(e) });
+        });
+        surface.addEventListener('contextmenu', e => e.preventDefault());
+        surface.addEventListener('wheel', e => {
+          e.preventDefault();
+          sendRtcInput({ kind: 'wheel', deltaY: e.deltaY });
+        }, { passive: false });
+      }
       window.addEventListener('keydown', e => {
         if (!currentPlayerId || rtcSessionId !== currentPlayerId) return;
         if (!rtcPc || rtcPc.connectionState !== 'connected') return;
@@ -681,13 +867,14 @@
       const video = document.getElementById('rtcVideo');
       if (mode === 'webrtc') {
         if (audioSessionId) stopAudio();
-        document.getElementById('soundBtn').textContent = video.muted ? 'Unmute sound' : 'Mute sound';
+        document.getElementById('soundBtn').textContent = rtcMuted ? 'Unmute sound' : 'Mute sound';
         frame.classList.add('hidden');
-        video.classList.remove('hidden');
         if (rtcSessionId !== id) startWebRTC(id);
+        syncSurfaceVisibility();
       } else {
         stopWebRTC();
         video.classList.add('hidden');
+        document.getElementById('rtcCanvas').classList.add('hidden');
         frame.classList.remove('hidden');
         if (frame.dataset.session !== id) {
           frame.dataset.session = id;
@@ -809,9 +996,8 @@
       if (!currentPlayerId) return;
       const s = knownSessions.find(x => x.id === currentPlayerId);
       if (s && s.mode === 'webrtc') {
-        const video = document.getElementById('rtcVideo');
-        video.muted = !video.muted;
-        document.getElementById('soundBtn').textContent = video.muted ? 'Unmute sound' : 'Mute sound';
+        rtcMuted = !rtcMuted;
+        applyAudioRouting();
         return;
       }
       if (audioSessionId === currentPlayerId && audioCtx && audioCtx.state === 'running') stopAudio();
@@ -837,6 +1023,8 @@
       };
       wire('tgGameFps', 'tgGameFpsVal', v => sendRtcTuning({ gameFps: +v }));
       wire('tgBitrate', 'tgBitrateVal', v => { liveCfg.bitrateMbps = +v; });
+      document.getElementById('tgRenderMode').value = liveCfg.renderMode;
+      document.getElementById('tgRenderMode').addEventListener('change', e => setRenderMode(e.target.value));
       document.getElementById('tgCursorOverlay').addEventListener('change', e => {
         liveCfg.cursorOverlay = e.target.checked;
         if (liveCfg.cursorOverlay && lastPointerClient) updateCursorPosition(lastPointerClient.x, lastPointerClient.y);
@@ -905,8 +1093,10 @@
       const promise = (async () => {
         try {
           const video = document.getElementById('rtcVideo');
-          if (!rtcWs || rtcWs.readyState !== WebSocket.OPEN || !video || !video.videoWidth) throw new Error('Stream is not connected.');
-          if (typeof VideoFrame === 'undefined' || !video.requestVideoFrameCallback) throw new Error('Browser lacks VideoFrame / requestVideoFrameCallback support.');
+          const isCanvasBench = isCanvasModeActive();
+          const srcEl = isCanvasBench ? document.getElementById('rtcCanvas') : video;
+          const srcWidth = () => (isCanvasBench ? srcEl.width : video.videoWidth) || 0;
+          if (!rtcWs || rtcWs.readyState !== WebSocket.OPEN || !srcWidth()) throw new Error('Stream is not connected.');
 
           btn.disabled = true;
           btn.textContent = 'Benchmark running…';
@@ -916,21 +1106,14 @@
           const cv = document.createElement('canvas');
           cv.width = 16; cv.height = 16;
           const ctx = cv.getContext('2d', { willReadFrequently: true });
-          const hasVideoFrame = typeof VideoFrame !== 'undefined';
           let lastLum = null;
           benchState.active = true;
           function tick() {
             if (!benchState.active) return;
-            let vf = null;
             try {
-              const s = Math.min(48, video.videoWidth || 1280);
-              if (hasVideoFrame) {
-                vf = new VideoFrame(video);
-                ctx.drawImage(vf, 0, 0, s, s, 0, 0, 16, 16);
-              } else {
-                // Fallback for non-secure HTTP LAN origins where WebCodecs is hidden.
-                ctx.drawImage(video, 0, 0, s, s, 0, 0, 16, 16);
-              }
+              const s = Math.min(48, srcWidth() || 1280);
+              // Draw straight from the displayed surface (canvas or video): no VideoFrame copy needed.
+              ctx.drawImage(srcEl, 0, 0, s, s, 0, 0, 16, 16);
               const d = ctx.getImageData(0, 0, 16, 16).data;
               let sum = 0;
               for (let i = 0; i < d.length; i += 16) sum += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
@@ -946,14 +1129,15 @@
               }
             } catch (e) {
               if (!window.__vnmBenchErr) window.__vnmBenchErr = String(e);
-            } finally { if (vf) vf.close(); }
+            }
             if (benchState.active) {
-              if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick);
+              if (isCanvasBench) setTimeout(tick, 4); // 250 Hz pixel poll on canvas (measures X draw -> canvas draw)
+              else if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick);
               else setTimeout(tick, 16);
             }
           }
-          if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick);
-          else setTimeout(tick, 16);
+          if (!isCanvasBench && video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick);
+          else setTimeout(tick, isCanvasBench ? 4 : 16);
 
           const started = await sendBenchMsg({ type: 'bench-start' }, 'stage:start', 4000);
           if (!started) throw new Error('Server did not acknowledge bench-start.');
@@ -1010,18 +1194,19 @@
             wsAckMedianMs: percentileSorted(okAck, 0.5),
             serverDrawMedianMs: percentileSorted(okDraw, 0.5),
             encoder: rtcHello ? rtcHello.encoder : null,
+            renderMode: isCanvasBench ? 'canvas' : 'video',
             stats: { fps: st.fps, jbDelayMs: st.jbDelayMs, decodeMs: st.decodeMs, rttMs: st.rttMs, freezeCount: st.freezeCount },
             samples,
           };
           window.__vnmBenchResult = result;
           const tail = (result.g2gMedianMs !== null && result.wsAckMedianMs !== null) ? (result.g2gMedianMs - result.wsAckMedianMs).toFixed(1) : '—';
           outEl.textContent =
-            `Glass-to-glass (X draw → screen, ${result.okSamples}/${result.totalSamples} ok):\n` +
+            `Glass-to-glass (X draw → ${isCanvasBench ? 'canvas draw' : 'screen'}, ${result.okSamples}/${result.totalSamples} ok):\n` +
             `median ${result.g2gMedianMs ?? '—'} ms · min ${result.g2gMinMs ?? '—'} · p90 ${result.g2gP90Ms ?? '—'} · max ${result.g2gMaxMs ?? '—'} ms\n` +
             `WS control round trip: median ${result.wsAckMedianMs ?? '—'} ms · server X paint+flush: ${result.serverDrawMedianMs ?? '—'} ms\n` +
-            `Est. stream tail (capture+encode+net+decode): ~${tail} ms\n` +
+            `Est. tail after WS ack (capture+encode+net+decode+render): ~${tail} ms\n` +
             `video ${st.fps ?? '—'} fps · jb ${st.jbDelayMs ?? '—'} ms · decode ${st.decodeMs ?? '—'} ms · ICE RTT ${st.rttMs ?? '—'} ms\n` +
-            `encoder: ${result.encoder || '—'}`;
+            `render: ${isCanvasBench ? 'canvas direct draw' : 'video tag'} · encoder: ${result.encoder || '—'}`;
           return result;
         } catch (err) {
           benchState.active = false;

@@ -336,3 +336,17 @@ bash scripts/vnm-native-server.sh down   # optional: clear old game containers u
 bash scripts/vnm-native-server.sh up
 ```
 Env overrides in `.env` / shell: `VNM_VIDEO_CAPTURE` (default `direct`), `VNM_NATIVE_GL_MODE` (default `vgl` on server compose, `cpu` locally), `VNM_NATIVE_VGL_DISPLAY` (default `egl0`).
+
+## Canvas direct-draw render mode vs Chrome `<video>` (2026-12-25, D25)
+
+**P40 GPU OpenGL server result (confirmed by owner):** `glRenderer` = `Tesla P40/PCIe/SSE2` via `VirtualGL -d egl0 -c proxy`, and game container CPU dropped from **~400% to ~62.5%**. However 720p and 1080p felt identical on menu hover and hover-overshoot lag remained (~150 ms class). That points at Chrome's native `<video>` playback queue as the remaining fixed-time buffer.
+
+**What canvas mode does:**
+- Reads already-decoded WebRTC `VideoFrame`s via `new MediaStreamTrackProcessor({ track })` and draws them straight to `<canvas id="rtcCanvas">` (`drawImage` + `frame.close()`), bypassing Chrome's `<video>` playback queue entirely (`#rtcVideo` `srcObject` left `null` in canvas mode).
+- Audio is routed to a hidden `<audio id="rtcAudio">` element; mute button and XFixes custom cursor overlay work on both surfaces.
+- **Backpressure by dropping stale frames:** if frames arrive faster than draws, older un-drawn frames are closed immediately (`dropped stale` counter in HUD), never queued for later playback. Draws are scheduled over a `MessageChannel` macrotask so bursts coalesce to the newest frame before drawing.
+- **Default & toggle:** defaults to `canvas` wherever `MediaStreamTrackProcessor` exists (HTTPS or `http://localhost`/`127.0.0.1`). **On plain `http://<LAN-IP>` Chrome hides `MediaStreamTrackProcessor` (secure-context-only)** — there it automatically defaults to `video` and shows `[canvas needs https/localhost]` in the HUD. Use your HTTPS URL (or localhost) to test canvas mode remotely.
+- **Live A/B in Tuning:** `Render mode` select (`Canvas (direct draw, low latency)` vs `Video tag (native Chrome)`) **reconnects WebRTC** (~2–4 s) rather than hot-swapping sinks on the same track — hot-swapping was tested and produced 728 ms backlog and a keyframe-request storm when returning from `<video>` to canvas. Reconnecting resets Chrome's decoder/jitter/sink state cleanly every time.
+- HUD adds a `render:` line showing active path, canvas draw cost, and stale drops. Benchmark works in both modes and labels its endpoint honestly (`X draw → canvas draw` vs `X draw → screen` — canvas draw precedes final screen vsync composite by a few ms).
+
+**Local test results:** fresh canvas connections measured ~56–59 ms median (min ~35–37 ms) at 720p with 24/24 samples passing, audio active, and 0 leftover containers on stop. Repeat runs on the same session can step up ~1 frame (~33 ms) on WebRTC scheduling plateaus. Test on the P40 server via your HTTPS URL with your top↔bottom hover jerk test is the real gate.
