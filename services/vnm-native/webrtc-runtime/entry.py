@@ -134,7 +134,9 @@ class CrispH264Encoder(h264_codec.H264Encoder):
             self.codec.height = frame.height
             self.codec.pix_fmt = "yuv420p"
             self.codec.framerate = fractions.Fraction(VIDEO_FPS, 1)
-            self.codec.time_base = fractions.Fraction(1, VIDEO_FPS)
+            # 90 kHz codec time_base matches RTP clock 1:1 so real capture-time PTS
+            # (variable micro/millisecond deltas) are never rounded to whole frame ticks.
+            self.codec.time_base = fractions.Fraction(1, 90000)
             self.codec.gop_size = 2 * VIDEO_FPS  # 2s periodic IDR backstop at any fps
             if USE_NVENC:
                 self.codec.bit_rate = VIDEO_BITRATE
@@ -308,8 +310,8 @@ class DirectX11VideoTrack(MediaStreamTrack):
         self.fps = fps
         self._interval = 1.0 / max(1, fps)
         self._next_deadline: float | None = None
-        self._pts = 0
-        self._pts_step = 90000 // fps
+        self._t_origin: float | None = None
+        self._last_pts = -1
         self._closed = False
         self._frames_done = 0
         self._cap_acc_ms = 0.0
@@ -372,14 +374,13 @@ class DirectX11VideoTrack(MediaStreamTrack):
         t0 = time.perf_counter()
         res = x11.XGetSubImage(self.dpy, self.root, 0, 0, self.width, self.height, 0xFFFFFFFFFFFFFFFF, 2, self.ximg, 0, 0)
         x11.XSync(self.dpy, 0)
+        t_snap = time.perf_counter()  # pixels snapshot complete on X server
         if not res:
             raise RuntimeError("XGetSubImage failed")
         raw = np.ctypeslib.as_array((ctypes.c_uint8 * self.buf_size).from_address(self.buf_ptr)).reshape(self.height, self.bpl)[:, :self.width * 4].reshape(self.height, self.width, 4)
         yuv = av.VideoFrame.from_ndarray(np.ascontiguousarray(raw), format="bgra").reformat(format="yuv420p")
         t1 = time.perf_counter()
-        yuv.pts = self._pts
-        yuv.time_base = Fraction(1, 90000)
-        return yuv, (t1 - t0) * 1000.0
+        return yuv, (t1 - t0) * 1000.0, t_snap
 
     async def recv(self):
         import time
@@ -403,10 +404,19 @@ class DirectX11VideoTrack(MediaStreamTrack):
             raise MediaStreamError("Video track closed")
 
         loop = asyncio.get_running_loop()
-        yuv, cap_ms = await loop.run_in_executor(self._executor, self._capture_and_convert)
-        yuv.pts = self._pts
+        yuv, cap_ms, t_snap = await loop.run_in_executor(self._executor, self._capture_and_convert)
+        # RTP timestamps must track REAL capture wall-clock time, not emitted-frame count.
+        # aiortc maps RTP timestamps directly from frame.pts while RTCP SRs use real time;
+        # a rigid counter lies on skipped slots/sleep overshoot and makes Chrome's playout
+        # estimator inflate its target buffer depth by whole frame periods.
+        if self._t_origin is None:
+            self._t_origin = t_snap
+        pts = int(round((t_snap - self._t_origin) * 90000.0))
+        if pts <= self._last_pts:
+            pts = self._last_pts + 1
+        self._last_pts = pts
+        yuv.pts = pts
         yuv.time_base = Fraction(1, 90000)
-        self._pts += self._pts_step
 
         self._frames_done += 1
         self._cap_acc_ms += cap_ms
