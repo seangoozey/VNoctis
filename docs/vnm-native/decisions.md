@@ -135,6 +135,22 @@ Owner tested the stabilized build (`d5489b4`) on Windows Docker Desktop + Chrome
 
 **Implication:** local WebRTC native-streaming viability is no longer in question for AC. Further work shifts from local codec/capture rescue to **WAN readiness** (NAT traversal / TURN-STUN, non-loopback candidate handling, upload-bandwidth-aware bitrate so fixed bitrate never saturates home upload and causes bufferbloat, HTTPS/TLS termination and auth exposure for signaling). Server GPU OpenGL (Linux native NVIDIA GL instead of WSL2 llvmpipe) also becomes relevant for 1080p render headroom and multi-session scaling.
 
+### D19. Measured 60 fps cost vs. latency on software OpenGL (2026-12-24) — 60 fps not justified on llvmpipe
+Bounded A/B run on Windows Docker Desktop + Chrome (AC main menu after CW, fresh containers, `GAME_VIDEO_FPS` and `.rpy` initial interval set together via `VNM_NATIVE_GAME_FPS`, bitrate `12 Mbps`, 4-core container cgroup limit). Supervisor restored to `VNM_NATIVE_GAME_FPS=30` afterwards.
+
+| Config | Avg container CPU | Game process CPU (top sample) | Delivered stream fps | Browser-sampled frame cadence (rVFC interval mean / p10 / p90 / max) | Hover glass-to-glass (browser-internal luma, 20 legs) |
+|---|---|---|---|---|---|
+| 30 fps 720p | **206.7%** (~2.1 cores) | ~180% | 30.2 fps (`fps` stat) | 33.4 ms mean (~29.9 unique/s), 16.5 / 50.1 / 68.6 ms | min **215**, median **253**, max 273 ms |
+| 60 fps 720p | **286.2%** (~2.9 cores, +38%) | ~200% | 60.3 fps (`framesDecoded` rate incl. repeated frames) | 18.6 ms mean (**53.8 unique/s**), 16.2 / 31.7 / 83.4 ms (mixed 16/33 ms intervals) | min **203**, median **233**, max 250 ms |
+| 30 fps 1080p | **346.7%** (~3.5 cores) | **~310%** | 29.8 fps | 33.5 ms mean (~29.9/s), 16.5 / 50.2 / 83.2 ms | min **205**, median **270**, max 287 ms |
+| 60 fps 1080p | **390.1%** (~3.9 cores — **pinned at 4-core limit**) | ~255% (throttled by cgroup budget) | 55 fps (`framesDecoded` rate) | 22.75 ms mean (**44 unique/s**), 16.2 / 33.5 / **99.5 ms** (irregular pacing) | Not cleanly measurable (uneven luma crossings) |
+
+**Findings:**
+- `game_fps` env alone without raising container CPU budget or moving off `llvmpipe` buys very little: 720p hover median improved only **~20 ms** (253 → 233 ms) for **+38% CPU**, and 1080p slammed into the 4-core cgroup ceiling (~390% CPU) with irregular 16/33 ms frame intervals and ~100 ms tail gaps.
+- At 1080p30 on `llvmpipe` the game process itself already consumes ~3.1 of 4 allowed cores — explaining owner's felt 1080p lag gap vs 720p.
+- Network Mbps does NOT double with fps at fixed bitrate, but `gop_size=60` in frames became a **1 s GOP at 60 fps** (vs 2 s at 30 fps), roughly doubling IDR frequency (`keyFrames` ~61 in window vs ~30); GOP length must scale with fps (`gop_size = 2 * fps`) if higher fps is ever enabled.
+- **Conclusion:** keep **30 fps capture/render cap as default**. Revisit 60 fps only after native Linux **GPU OpenGL** removes the `llvmpipe` CPU bottleneck (and scale `gop_size` proportionally). WAN latency math (D18 follow-up): on a 50 ms RTT link, input-up (~25 ms) + video-back (~25 ms) already sets a ~50 ms network floor before rendering, so software-GL 30 fps WAN glass-to-glass is expected ~180–280 ms click-to-pixel; GPU OpenGL is the main remaining render lever.
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected
