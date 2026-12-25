@@ -217,6 +217,7 @@ class SessionManager:
             "activeStreams": session["activeStreams"],
             "resolution": session["resolution"],
             "mode": session.get("mode", "vnc"),
+            "bitrateMbps": session.get("bitrateMbps"),
         }
 
     async def list_sessions(self) -> list[dict]:
@@ -299,7 +300,13 @@ class SessionManager:
         except OSError as exc:
             logger.warning("Could not write FPS pacing overlay: %s", exc)
 
-    async def create_session(self, game_id: str, resolution: str | None = None, mode: str | None = None) -> dict:
+    async def create_session(
+        self,
+        game_id: str,
+        resolution: str | None = None,
+        mode: str | None = None,
+        bitrate_mbps: float | None = None,
+    ) -> dict:
         entry = next((g for g in self.settings["catalog"] if g["id"] == game_id), None)
         if entry is None:
             raise SessionError("Unknown game.", status_code=404)
@@ -313,6 +320,11 @@ class SessionManager:
         resolution = resolution or self.settings.get("default_resolution", "1280x720")
         if not re_resolution(resolution):
             resolution = "1280x720"
+        try:
+            bitrate_val = float(bitrate_mbps) if bitrate_mbps is not None else 12.0
+        except (TypeError, ValueError):
+            bitrate_val = 12.0
+        bitrate_bps = int(max(4.0, min(30.0, bitrate_val)) * 1_000_000)
 
         async with self._lock:
             active_count = sum(1 for s in self.sessions.values() if s["status"] not in ("stopped", "exited"))
@@ -356,6 +368,7 @@ class SessionManager:
                         "GAME_RESOLUTION": resolution,
                         "RENPY_SEARCHPATH": "/opt/vnm-config",
                         "GAME_VIDEO_FPS": str(self.settings.get("game_fps", 30)),
+                        "VNM_VIDEO_BITRATE": str(bitrate_bps),
                         "SIGNAL_TOKEN": signal_token,
                         "ICE_UDP_PORT": "10000",
                     }
@@ -418,6 +431,7 @@ class SessionManager:
                 "ip": None,
                 "resolution": resolution,
                 "mode": mode,
+                "bitrateMbps": round(bitrate_bps / 1_000_000, 2),
                 "signalToken": signal_token,
             }
             self.sessions[session_id] = session

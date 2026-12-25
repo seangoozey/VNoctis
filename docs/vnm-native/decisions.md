@@ -98,7 +98,7 @@ Project is still in the **"is it worth it" evaluation phase**. These notes captu
   - Resolution selector (restart-required session setting — clearly labeled separately from live knobs).
   - **Live metrics readout** alongside controls so tweaks are measurable: video fps, actual Mbps, `jitterBufferTargetDelay` & avg `jitterBufferDelay`, decode ms/frame, dropped frames, ICE RTT, audio jitter/buffer. Cursor feel judged by owner side-by-side.
 
-### D16. Phase 0c implementation choices verified in code (2026-12-24) — Decided for prototype
+### D16. Phase 0c first-pass implementation (2026-12-24) — **SUPERSEDED by D17** (regressed badly in owner testing)
 - Zero-lookahead NVENC (`tune=ull`, `delay=0`, `rc-lookahead=0`, `bf=0`, `spatial-aq`) verified to emit 10/10 packets without holdback; every encoder context rebuild must force IDR on first frame (non-IDR rebuild stalls Chrome decoder).
 - Adaptive REMB bitrate clamped 4–20 Mbps (>25% change, ≥1.5 s throttle); manual HUD bitrate via context rebuild (PyAV `bit_rate` setter on open NVENC context does not reconfigure encoder).
 - Non-blocking `x11grab` pipe drained to newest whole frame; `recv()` explicitly paces FPS with wall-clock RTP `pts` (aiortc sender does not pace itself).
@@ -108,6 +108,23 @@ Project is still in the **"is it worth it" evaluation phase**. These notes captu
 - Fullscreen uses `#playerStage` wrapper `<div>` + `<video>` `pause` auto-resume guard (no native controls, clicking never pauses).
 - External `http(s)` links intercepted by wrapping Python `webbrowser.open*` in `.rpy` overlay and surfaced to host browser via non-blocking clickable link toast (no `xdg-open` inside container).
 - Owner has live tuning HUD with metrics to evaluate against ~50 ms glass-to-glass target; subjective verdict pending before server GPU OpenGL prep.
+
+### D17. Phase 0c regression postmortem & stabilization (2026-12-24 late) — Decided for prototype
+**Owner result on D16 build:** ~150× worse — "8 seconds for a click to register and another 12 or so seconds to finally load the next screen", even at 720p. Many Phase 0c claims in D16 above were tested only in short isolated runs before stacking all changes together; D16's input and bitrate-rebuild design is **rejected and reverted**.
+
+**Root causes (verified on runtime NVENC + code inspection):**
+1. NVENC `forced-idr` defaults to `false` in this ffmpeg build: `PictureType.I` produced **non-IDR I-slices (`NAL 1`) without SPS/PPS** instead of IDRs.
+2. D16 rebuilt NVENC context on REMB `target_bitrate` (>25% gap, 1.5 s throttle) and manual bitrate slider, forcing Chrome decoder reference-frame resets repeatedly. Non-IDR requests from PLI could not recover a wiped decoder → Chrome froze until periodic IDR (8–12 s at default keyint / 30 fps).
+3. `tune=ll` buffered 2 frames in lookahead; `RawVideoTrack` non-blocking `_drain()` + wall-clock `pts` + `MediaStreamError` on transient empty pipe reads added fragile failure modes (any `MediaStreamError` ends aiortc's RTP sender loop permanently until track replacement).
+4. Input opened/closed a fresh `XOpenDisplay` and called `XSync` + `XQueryPointer` **on the main asyncio loop thread** on every click, and funneled WS + dual DataChannels through a cross-thread `call_soon_threadsafe` queue. Main-loop X stalls froze RTP/audio/WS simultaneously.
+
+**Decisions now enforced (stabilized Phase 0c):**
+- **Fixed bitrate per encoder context (`VNM_VIDEO_BITRATE` / session `bitrateMbps`), never rebuilt on REMB.** Bitrate & resolution are restart-scoped settings via `POST /api/sessions` (`bitrateMbps` clamped 4–30).
+- **NVENC:** `tune=ull`, `delay=0`, `rc-lookahead=0`, `bf=0`, `zerolatency=1`, **`forced-idr=1`**, `spatial-aq=1`, `gop_size=60`. Verified true IDR + SPS/PPS on every `force_keyframe` and zero lookahead.
+- **Capture:** `54938ee` blocking pipe read at fixed `-framerate` + fixed 90 kHz pts step (self-clocking in aiortc). No live capture-FPS changes.
+- **Input:** single ordered WebSocket channel → direct main-loop `XTest` on one persistent `XOpenDisplay` with `XFlush` (motion position + button on same connection). Verified 20/20 click and 20/20 key close cycles. DataChannel input channels removed.
+- **Kept (isolated & verified):** fullscreen `#playerStage` wrapper + pause guard, XFixes styled cursor canvas overlay (`-draw_mouse 0`), `webbrowser` external-link toast, game render-FPS interval-file cap, `getStats()` HUD, locked WS sends. `playoutDelayHint` remains removed.
+- **Latency honesty:** stabilized build is back to the `54938ee` latency regime (browser-internal hover glass-to-glass min 131 / median 221 ms at 30 fps capture, zero >200 ms frame gaps in clean run, 20/20 click reliability). Reaching owner's ~50 ms target will require **60 fps capture/pacing** (to be tested as a separate bounded change), not NVENC resets or `playoutDelayHint`. Owner subjective check of this build is the gate before GPU OpenGL server work.
 
 ## Rejected (do not re-propose as default architecture)
 

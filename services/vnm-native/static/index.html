@@ -118,17 +118,15 @@
           <strong>Live stream tuning</strong>
           <button id="closeTuningBtn" style="padding:2px 8px;">×</button>
         </div>
-        <label>Game render FPS <span><span id="tgGameFpsVal">30</span> <input type="range" id="tgGameFps" min="15" max="60" value="30"></span></label>
-        <label>Capture FPS <span><span id="tgCapFpsVal">30</span> <input type="range" id="tgCapFps" min="15" max="60" value="30"></span></label>
-        <label>Bitrate Mbps <span><span id="tgBitrateVal">12</span> <input type="range" id="tgBitrate" min="2" max="30" step="0.5" value="12"></span></label>
-        <label>Auto bitrate (REMB) <input type="checkbox" id="tgAutoBitrate" checked></label>
+        <label>Game render FPS cap <span><span id="tgGameFpsVal">30</span> <input type="range" id="tgGameFps" min="15" max="60" value="30"></span></label>
+        <label>Bitrate Mbps (restart) <span><span id="tgBitrateVal">12</span> <input type="range" id="tgBitrate" min="4" max="30" step="0.5" value="12"></span></label>
         <label>Custom cursor overlay <input type="checkbox" id="tgCursorOverlay" checked></label>
         <label>Resolution (restart) <select id="tgResolution">
           <option value="1280x720">1280×720</option>
           <option value="1920x1080">1920×1080</option>
           <option value="2560x1440">2560×1440</option>
         </select></label>
-        <div class="actions" style="margin-top:6px;"><button id="tgApplyRes" style="width:100%;">Apply resolution &amp; restart game</button></div>
+        <div class="actions" style="margin-top:6px;"><button id="tgApplyRes" style="width:100%;">Apply resolution / bitrate &amp; restart game</button></div>
         <pre id="tuningStats">Waiting for stats…</pre>
       </div>
 
@@ -156,13 +154,11 @@
     let rtcWs = null;
     let rtcSessionId = null;
 
-    let dcFast = null;
-    let dcRel = null;
     let statsTimer = null;
     let cursorMeta = { xhot: 0, yhot: 0, scale: 1, visible: true, has: false };
     const cursorOffscreen = document.createElement('canvas');
     const cursorOffCtx = cursorOffscreen.getContext('2d');
-    const liveCfg = { gameFps: 30, capFps: 30, bitrateMbps: 12, autoBitrate: true, playoutDelayMs: 0, cursorOverlay: true };
+    const liveCfg = { gameFps: 30, bitrateMbps: 12, cursorOverlay: true };
     window.__vnmLiveCfg = liveCfg;
     window.__vnmCursorMeta = cursorMeta;
     window.__vnmCursorCount = 0;
@@ -170,8 +166,7 @@
 
     function stopWebRTC() {
       if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
-      for (const ch of [dcFast, dcRel]) { if (ch) { try { ch.close(); } catch {} } }
-      dcFast = null; dcRel = null;
+      if (sendRtcInput._moveTimer) { clearTimeout(sendRtcInput._moveTimer); sendRtcInput._moveTimer = null; }
       if (rtcWs) { try { rtcWs.close(); } catch {} rtcWs = null; }
       if (rtcPc) { try { rtcPc.close(); } catch {} rtcPc = null; }
       rtcSessionId = null;
@@ -246,14 +241,10 @@
 
     function sendRtcTuning(partial, immediate = false) {
       Object.assign(liveCfg, partial);
-      const payload = {
-        gameFps: liveCfg.gameFps, captureFps: liveCfg.capFps,
-        bitrateMbps: liveCfg.bitrateMbps, autoBitrate: liveCfg.autoBitrate,
-      };
       if (sendRtcTuning._timer) clearTimeout(sendRtcTuning._timer);
       const fire = () => {
         if (rtcWs && rtcWs.readyState === WebSocket.OPEN) {
-          try { rtcWs.send(JSON.stringify({ type: 'tuning', ...payload })); } catch {}
+          try { rtcWs.send(JSON.stringify({ type: 'tuning', gameFps: liveCfg.gameFps })); } catch {}
         }
       };
       if (immediate) fire();
@@ -288,23 +279,27 @@
             jbTargetMs: +((v.jitterBufferTargetDelay - prev.jbTarget) / Math.max(1, dEmit)).toFixed(1),
             decodeMs: +((v.totalDecodeTime - prev.decodeT) / Math.max(1, dFrames)).toFixed(2),
             dropped: (v.framesDropped || 0) - prev.dropped,
+            keyFrames: v.keyFramesDecoded || 0,
+            pli: v.pliCount || 0,
+            freezeCount: v.freezeCount || 0,
           };
         }
         lastRtcStatsSample = { now, frames: v.framesDecoded || 0, bytes: v.bytesReceived || 0, emitted: v.jitterBufferEmittedCount || 0, jbDelay: v.jitterBufferDelay || 0, jbTarget: v.jitterBufferTargetDelay || 0, decodeT: v.totalDecodeTime || 0, dropped: v.framesDropped || 0 };
         const summary = {
           ...out,
+          keyFrames: v.keyFramesDecoded || 0,
+          pli: v.pliCount || 0,
+          freezeCount: v.freezeCount || 0,
+          totalDropped: v.framesDropped || 0,
           rttMs: pair && pair.currentRoundTripTime !== undefined ? Math.round(pair.currentRoundTripTime * 1000) : null,
-          dcFast: dcFast ? dcFast.readyState : 'none',
-          dcRel: dcRel ? dcRel.readyState : 'none',
-          playoutHint: (() => { for (const r of rtcPc.getReceivers()) { if (r.track && r.track.kind === 'video') return r.playoutDelayHint; } return null; })(),
         };
         window.__vnmRtcStats = summary;
         document.getElementById('tuningStats').textContent =
           `video: ${summary.fps || '—'} fps · ${summary.mbps || '—'} Mbps\n` +
           `jitter buf: avg ${summary.jbDelayMs ?? '—'} ms (target ${summary.jbTargetMs ?? '—'} ms)\n` +
           `decode: ${summary.decodeMs ?? '—'} ms/frame · dropped: ${summary.dropped ?? 0} · RTT: ${summary.rttMs ?? '—'} ms\n` +
-          `input DC: fast=${summary.dcFast} rel=${summary.dcRel}\n` +
-          `server: game ${liveCfg.gameFps} fps / cap ${liveCfg.capFps} fps · ${liveCfg.autoBitrate ? 'auto' : liveCfg.bitrateMbps + ' Mbps'} bitrate`;
+          `keyframes: ${summary.keyFrames} · PLI sent: ${summary.pli} · freezes: ${summary.freezeCount}\n` +
+          `stream: capture FPS fixed per session · game render cap ${liveCfg.gameFps} fps · ${liveCfg.bitrateMbps} Mbps`;
       } catch {}
     }
 
@@ -317,10 +312,6 @@
       const pc = new RTCPeerConnection({ iceServers: [] });
       rtcPc = pc;
 
-      // Unordered/unreliable for mouse moves (drop stale positions); reliable ordered for clicks/keys.
-      dcFast = pc.createDataChannel('vnm-input-fast', { ordered: false, maxRetransmits: 0 });
-      dcRel = pc.createDataChannel('vnm-input-rel', { ordered: true });
-
       const mediaStream = new MediaStream();
       video.srcObject = mediaStream;
       pc.ontrack = e => {
@@ -329,7 +320,7 @@
       };
       pc.addTransceiver('video', { direction: 'recvonly' });
       pc.addTransceiver('audio', { direction: 'recvonly' });
-      window.__vnmRtc = { pc, video, state: 'connecting', dcFast, dcRel };
+      window.__vnmRtc = { pc, video, state: 'connecting' };
 
       const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(`${wsProto}://${location.host}/api/sessions/${id}/webrtc`);
@@ -381,7 +372,7 @@
       if (!statsTimer) statsTimer = setInterval(updateRtcStats, 1000);
     }
 
-    // ── WebRTC input forwarding (DataChannel first, WS fallback) ──
+    // ── WebRTC input forwarding (single ordered WebSocket channel) ──
     let lastRtcMove = 0;
     function sendRtcInput(event) {
       if (!rtcSessionId || rtcSessionId !== currentPlayerId) return;
@@ -392,18 +383,19 @@
           const evCopy = event;
           clearTimeout(sendRtcInput._moveTimer);
           sendRtcInput._moveTimer = setTimeout(() => {
-            if (dcFast && dcFast.readyState === 'open' && rtcSessionId === currentPlayerId) {
-              try { dcFast.send(JSON.stringify(evCopy)); } catch {}
+            sendRtcInput._moveTimer = null;
+            if (rtcSessionId === currentPlayerId && rtcWs && rtcWs.readyState === WebSocket.OPEN) {
+              lastRtcMove = performance.now();
+              try { rtcWs.send(JSON.stringify({ type: 'input', event: evCopy })); } catch {}
             }
-          }, 14);
+          }, 12);
           return;
         }
         lastRtcMove = now;
+      } else if (event.kind === 'mousedown') {
+        // Cancel any trailing throttled move so an older position never lands after the click.
+        if (sendRtcInput._moveTimer) { clearTimeout(sendRtcInput._moveTimer); sendRtcInput._moveTimer = null; }
       }
-      const ch = event.kind === 'mousemove' ? dcFast : dcRel;
-      try {
-        if (ch && ch.readyState === 'open') { ch.send(JSON.stringify(event)); return; }
-      } catch {}
       if (rtcWs && rtcWs.readyState === WebSocket.OPEN) {
         try { rtcWs.send(JSON.stringify({ type: 'input', event })); } catch {}
       }
@@ -683,6 +675,11 @@
 
     function openPlayer(id) {
       const s = knownSessions.find(x => x.id === id);
+      if (s && s.bitrateMbps) {
+        liveCfg.bitrateMbps = s.bitrateMbps;
+        document.getElementById('tgBitrate').value = s.bitrateMbps;
+        document.getElementById('tgBitrateVal').textContent = s.bitrateMbps;
+      }
       currentPlayerId = id;
       document.getElementById('appMain').classList.add('hidden');
       document.getElementById('playerView').classList.remove('hidden');
@@ -814,9 +811,7 @@
         el.addEventListener('input', () => { document.getElementById(valId).textContent = el.value; fn(el.value); });
       };
       wire('tgGameFps', 'tgGameFpsVal', v => sendRtcTuning({ gameFps: +v }));
-      wire('tgCapFps', 'tgCapFpsVal', v => sendRtcTuning({ capFps: +v }));
-      wire('tgBitrate', 'tgBitrateVal', v => sendRtcTuning({ bitrateMbps: +v }));
-      document.getElementById('tgAutoBitrate').addEventListener('change', e => sendRtcTuning({ autoBitrate: e.target.checked }, true));
+      wire('tgBitrate', 'tgBitrateVal', v => { liveCfg.bitrateMbps = +v; });
       document.getElementById('tgCursorOverlay').addEventListener('change', e => {
         liveCfg.cursorOverlay = e.target.checked;
         if (liveCfg.cursorOverlay && lastPointerClient) updateCursorPosition(lastPointerClient.x, lastPointerClient.y);
@@ -831,7 +826,7 @@
         try {
           await api(`/api/sessions/${oldId}/stop`, { method: 'POST', body: '{}' });
           closePlayer();
-          const session = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ gameId, mode: 'webrtc', resolution: res }) });
+          const session = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ gameId, mode: 'webrtc', resolution: res, bitrateMbps: liveCfg.bitrateMbps }) });
           await refresh();
           openPlayer(session.id);
           document.getElementById('tuningPanel').classList.remove('hidden');

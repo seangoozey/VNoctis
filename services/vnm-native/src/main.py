@@ -100,6 +100,7 @@ class CreateSessionBody(BaseModel):
     gameId: str
     resolution: str | None = None
     mode: str | None = None
+    bitrateMbps: float | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -153,7 +154,7 @@ async def sessions(_=Depends(require_auth)):
 @app.post("/api/sessions")
 async def create_session(body: CreateSessionBody, _=Depends(require_auth)):
     try:
-        session = await app.state.manager.create_session(body.gameId, body.resolution, body.mode)
+        session = await app.state.manager.create_session(body.gameId, body.resolution, body.mode, body.bitrateMbps)
     except SessionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return session

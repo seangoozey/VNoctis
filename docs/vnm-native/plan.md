@@ -44,7 +44,7 @@ Owner verdict on VNC spike: interface responsive, proof-of-concept functional, b
 
 ## Phase 0c (BUILT 2026-12-24): Latency/sharpness optimization & live tuning bench
 
-Built on `feature/vnm-native` per owner go-ahead. Decisions in D15/D16; full controls and measured numbers in `services/vnm-native/README.md` under "Phase 0c". Items 1–6 below implemented (except `playoutDelayHint` live slider, dropped after testing showed Chrome video receiver `playoutDelayHint` freezes video decode). Styled cursor uses XFixes bitmap+hotspot (custom art, no OS cursor). Next: owner subjective evaluation (~50 ms target) then native Linux server GPU OpenGL prep.
+**Status: stabilized after owner regression report (see D17).** D16's first pass (DataChannel input, REMB/manual NVENC context rebuilds, non-blocking latest-frame drain, per-click XOpenDisplay/XSync) caused 8–12 s freezes in owner testing and was reverted. Kept: zero-lookahead NVENC with `forced-idr=1` at fixed per-session bitrate (no REMB rebuilds), `54938ee` blocking pipe-paced capture at fixed FPS, direct WS XTest input on one persistent display, XFixes styled cursor canvas (custom art, no OS cursor), fullscreen wrapper + pause guard, external-link toast, game render-FPS cap slider, and `getStats` HUD. `playoutDelayHint` and live REMB/context-rebuild sliders are deliberately excluded. Next: owner subjective re-test on `http://127.0.0.1:8310/`; only then bounded 60 fps capture experiment or server GPU OpenGL prep.
 
 Summary of next prototype pass once owner approves:
 1. **Zero-buffer NVENC:** `tune=ull`, `zerolatency=1`, `delay=0`, `rc-lookahead=0`, `bf=0` — measured 10/10 input frames emitted immediately vs. 8/10 with `tune=ll` (~67 ms saved). Verify visually for artifacts.

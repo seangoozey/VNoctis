@@ -119,6 +119,28 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await mgr.create_session("ac")
             self.assertEqual(ctx.exception.status_code, 409)
 
+    async def test_bitrate_applies_per_session_env(self):
+        mgr = self.make_manager(VNM_NATIVE_MAX_SESSIONS="5")
+
+        async def noop_monitor(self, sid):
+            return None
+
+        with patch("sessions.Path") as mock_path, patch("os.makedirs"), patch("os.chown"), patch.object(
+            SessionManager, "_monitor_session", new=noop_monitor
+        ):
+            mock_path.return_value.__truediv__.return_value = mock_path.return_value
+            s_default = await mgr.create_session("ac")
+            self.assertEqual(s_default["bitrateMbps"], 12.0)
+            self.assertEqual(mgr._docker().containers.last_kwargs["environment"]["VNM_VIDEO_BITRATE"], "12000000")
+
+            s_custom = await mgr.create_session("ac", "1280x720", "webrtc", 20.5)
+            self.assertEqual(s_custom["bitrateMbps"], 20.5)
+            self.assertEqual(mgr._docker().containers.last_kwargs["environment"]["VNM_VIDEO_BITRATE"], "20500000")
+
+            s_clamped = await mgr.create_session("ac", "1280x720", "webrtc", 99)
+            self.assertEqual(s_clamped["bitrateMbps"], 30.0)
+            self.assertEqual(mgr._docker().containers.last_kwargs["environment"]["VNM_VIDEO_BITRATE"], "30000000")
+
     async def test_idle_reaper_skips_viewed_sessions(self):
         mgr = self.make_manager(VNM_NATIVE_IDLE_TIMEOUT_SECONDS="60")
         mgr.sessions = {
