@@ -82,11 +82,16 @@ class FakeContainer:
 
 
 class FakeContainers:
+    def __init__(self):
+        self.by_id = {}
+
     def run(self, *args, **kwargs):
         self.last_kwargs = kwargs
         return FakeContainer()
 
     def get(self, container_id):
+        if container_id in self.by_id:
+            return self.by_id[container_id]
         raise RuntimeError("not found in unit tests")
 
 
@@ -188,6 +193,26 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SessionError) as ctx:
             mgr.get_session_for_proxy("s1")
         self.assertEqual(ctx.exception.status_code, 409)
+
+    async def test_game_log_reads_docker_logs_for_exited_container_without_exec(self):
+        class ExitedContainer:
+            attrs = {"State": {"Status": "exited", "ExitCode": 1}}
+
+            def reload(self):
+                return None
+
+            def exec_run(self, *args, **kwargs):
+                raise AssertionError("exec_run must never be called on an exited container")
+
+            def logs(self, tail=100):
+                return b"Traceback (most recent call last):\nRuntimeError: simulated startup crash\n"
+
+        mgr = self.make_manager()
+        mgr._docker().containers.by_id["dead-cid"] = ExitedContainer()
+        mgr.sessions["s-dead"] = {"id": "s-dead", "status": "exited", "containerId": "dead-cid"}
+        log = await mgr.game_log("s-dead")
+        self.assertIn("RuntimeError: simulated startup crash", log)
+        self.assertNotIn("Could not read game log: 409", log)
 
 
 class SdpRewriteTests(unittest.TestCase):
