@@ -1,6 +1,40 @@
 # vnm-native Implementation Plan (Draft)
 
-Status: Draft — no runtime implementation yet. Items marked **[Owner]** were confirmed in discussion; items marked **[Proposed]** are recommended defaults still open to owner adjustment. See `decisions.md`.
+Status: Local-only Phase 0 prototype in progress on branch `feature/vnm-native` (`services/vnm-native/` + `compose.native-local.yml`). Items marked **[Owner]** were confirmed in discussion; items marked **[Proposed]** are recommended defaults still open to owner adjustment. See `decisions.md` (notably D10 time-cost/return metric, D11 no 7.4 web runtime work, D12 per-session game containers).
+
+## Phase 0 (current): Local-only prototype, browser-tested by owner
+
+- **Scope:** Standalone local compose stack (`compose.native-local.yml`) with one Python FastAPI supervisor (`vnm-native`) and KasmVNC-based per-session game containers.
+- **Local-only binding:** published only on `127.0.0.1:${VNM_NATIVE_PORT:-8310}` — unreachable from LAN or WAN. A local token (`VNM_NATIVE_LOCAL_TOKEN`, HttpOnly cookie for iframe/WS handshake) gates API and proxy requests.
+- **Why sibling containers (D12) rather than one shared container:** each session gets a clean KasmVNC container with cgroup limits, read-only game volume mount, no internet network access (dedicated `internal` Docker network reachable only by supervisor), and disposable teardown (`stop` + `remove`). The supervisor is the only component holding `/var/run/docker.sock`.
+- **Secure stream proxy:** browser iframe and WebSocket connect to the supervisor at `/s/{sessionId}/...`; supervisor strips the prefix, connects to `https://<container-ip>:6901` (KasmVNC runs with `-sslOnly`) and injects `Authorization: Basic kasm_user:<random VNC_PW>` server-side. Subprotocols are forwarded so noVNC binary WebSockets negotiate cleanly.
+- **Save persistence:** named Docker volume `vnm-native-saves` mounted at `/saves`; game launched with `--savedir /saves/<userId>/<gameId>` (Ren'Py 7.4+ supports `--savedir`). Per-user and per-game subfolders prevent cross-user overwrites and persist across container stops/restarts.
+- **Game mounting without Windows/host path translation bugs:** game files are staged once into a named Docker volume (`vnm-native-game-ac`) from the local `test-data` bind mount, then mounted read-only into game containers. Named volumes work identically on Windows Docker Desktop and Linux servers and avoid host-path lookup issues when creating sibling containers over Docker socket.
+- **Guardrails:** `VNM_NATIVE_MAX_SESSIONS` (default 2), idle reaper when zero WebSocket viewers remain (`VNM_NATIVE_IDLE_TIMEOUT_SECONDS`, default 900s), container memory/CPU limits via env (`VNM_NATIVE_MEM_LIMIT` default `4g`, `VNM_NATIVE_CPUS` default `4`), orphan cleanup on supervisor startup scoped by project label.
+- **Explicitly deferred until owner approves local prototype results:** integration into `vnm-api` (`/api/v1/native/...`), VNoctis JWT auth / `useAuth.jsx` binding, React embedded player in `vnm-ui`, Docker socket proxy/rootless hardening, GPU pass-through profile on Linux server, catalog-wide auto-discovery beyond configured local games.
+
+### Phase 0 verification results (2026-12-24, Windows Docker Desktop + Chromium via Playwright)
+
+Verified end-to-end with `AnotherChance` (`test-data/AnotherChance-v1.69-pc`, native 7.4.4 Linux binary):
+
+- `vnm-native-local` publishes **only** `8080/tcp -> 127.0.0.1:8310`.
+- Static preflight of native libs: `ldd` on `AnotherChance` and bundled `.so` files in the runtime image reported **zero missing shared libraries**.
+- Game launch → KasmVNC ready → HTTP proxy `200` → WebSocket proxy handshake returns RFB banner `RFB 003.008` with Basic Auth injected server-side (browser never sees VNC password).
+- Visual screenshots verified: Content Warning screen → click **Yes, continue** → animated main menu → **New Game** → in-game dialogue (custom AC `BaseChar` textbox renders natively) → `Escape` Save Game menu.
+- Audio verified in browser: `/api/sessions/<id>/audio.pcm` PCM stream drove Web Audio (`AudioContext.state: running`, ~3.75 MB PCM received over a ~40 s play session, zero audio errors).
+- Save persistence verified: saved slot 1 (`Day 1 - Bedroom`) into `/saves/local-user/another-chance/1-1-LT1.save`, clicked **Stop session** (game container removed, saves volume retained), relaunched a **new** game container, and **Load Game** displayed the saved thumbnail/entry.
+- Only HTTP >= 400 response during browser session was the intentional initial `401` before login. Unit tests: 9/9 passing in Linux container.
+
+Operational gotchas discovered (documented so future sessions don't rediscover them):
+1. Kasm `vnc_startup.sh` interpolates `$KASM_SVC_SEND_CUT_TEXT` and `$KASM_SVC_ACCEPT_CUT_TEXT` directly as CLI flags — never set them to `"0"`.
+2. `shutil.copyfile` staging drops execute bits; use `copy2` and explicitly `chmod 0755` `.sh` scripts and `lib/linux-x86_64` contents on the named volume (game mount itself is read-only).
+3. Do not point the iframe or start audio while session status is `starting`; wait for `running` (otherwise iframe loads supervisor's JSON error response and audio attaches before Pulse is ready).
+4. Kasm `index.html` `initSetting` reads URL query parameters first — passing `?path=s/<id>/websockify&autoconnect=true&resize=scale` routes noVNC's WebSocket cleanly through our subpath proxy; strip COOP/COEP/CSP/X-Frame-Options headers when proxying.
+5. Kasm serves no files on `HEAD` (returns 404); HTTP proxy uses real method requests from browser `GET`s.
+
+---
+
+## Original full-integration draft (kept for reference once prototype is validated)
 
 ## 1. Topology and services
 

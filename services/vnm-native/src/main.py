@@ -1,0 +1,374 @@
+"""Local-only FastAPI supervisor for vnm-native.
+
+- Binds to container 0.0.0.0:8080; compose publishes ONLY 127.0.0.1:<port>.
+- Owns Docker API calls; per-session KasmVNC game containers run on an internal network.
+- Reverse-proxies KasmVNC HTTP and WebSocket traffic while injecting upstream Basic Auth
+  server-side so browsers never see container IPs or VNC passwords.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager, suppress
+import logging
+from pathlib import Path
+import secrets
+import ssl
+import time
+
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+import httpx
+from pydantic import BaseModel
+import websockets
+
+from config import settings_from_env
+from sessions import SessionError, SessionManager, basic_auth_header, kasm_http_url, kasm_ws_url
+
+logger = logging.getLogger("vnm-native")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+COOKIE_NAME = "vnm_native_auth"
+STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
+
+
+def _unverified_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = settings_from_env()
+    manager = SessionManager(settings)
+    app.state.settings = settings
+    app.state.manager = manager
+    try:
+        await manager.startup()
+    except Exception as exc:
+        logger.exception("Docker initialization failed: %s", exc)
+        # Keep HTTP server alive so /api/health and UI can report degraded state.
+        app.state.init_error = str(exc)
+
+    async def reaper_loop():
+        while True:
+            await asyncio.sleep(30)
+            with suppress(Exception):
+                reaped = await manager.reap_idle_once()
+                if reaped:
+                    logger.info("Reaped idle sessions: %s", ", ".join(reaped))
+
+    task = asyncio.create_task(reaper_loop())
+    yield
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+    if app.state.settings:
+        # Do not hang shutdown if Docker daemon is unreachable.
+        with suppress(Exception):
+            await asyncio.wait_for(manager.stop_all(), timeout=30)
+
+
+app = FastAPI(title="vnm-native (local prototype)", lifespan=lifespan)
+
+
+def _token_valid(candidate: str | None) -> bool:
+    expected = app.state.settings["token"]
+    return bool(candidate) and secrets.compare_digest(candidate, expected)
+
+
+def _request_authenticated(request: Request) -> bool:
+    auth = request.headers.get("authorization", "")
+    if auth.startswith("Bearer ") and _token_valid(auth[7:]):
+        return True
+    return _token_valid(request.cookies.get(COOKIE_NAME))
+
+
+async def require_auth(request: Request) -> None:
+    if not _request_authenticated(request):
+        raise HTTPException(status_code=401, detail="Local token required.")
+
+
+class LoginBody(BaseModel):
+    token: str
+
+
+class CreateSessionBody(BaseModel):
+    gameId: str
+    resolution: str | None = None
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index_page():
+    html_path = STATIC_DIR / "index.html"
+    return HTMLResponse(html_path.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/health")
+async def health():
+    settings = app.state.settings
+    init_error = getattr(app.state, "init_error", None)
+    return {
+        "status": "ok" if not init_error else "degraded",
+        "dockerError": init_error,
+        "maxSessions": settings["max_sessions"],
+        "idleTimeoutSeconds": settings["idle_timeout_seconds"],
+        "project": settings["project_label"],
+    }
+
+
+@app.post("/api/login")
+async def login(body: LoginBody):
+    if not _token_valid(body.token):
+        raise HTTPException(status_code=401, detail="Invalid token.")
+    response = JSONResponse({"ok": True})
+    response.set_cookie(COOKIE_NAME, body.token, httponly=True, path="/", samesite="lax")
+    return response
+
+
+@app.get("/api/games")
+async def games(_=Depends(require_auth)):
+    return {"items": await app.state.manager.list_games(), "sessions": await app.state.manager.list_sessions()}
+
+
+@app.get("/api/sessions")
+async def sessions(_=Depends(require_auth)):
+    return {"items": await app.state.manager.list_sessions()}
+
+
+@app.post("/api/sessions")
+async def create_session(body: CreateSessionBody, _=Depends(require_auth)):
+    try:
+        session = await app.state.manager.create_session(body.gameId, body.resolution)
+    except SessionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return session
+
+
+@app.post("/api/sessions/{session_id}/stop")
+@app.delete("/api/sessions/{session_id}")
+async def stop_session(session_id: str, _=Depends(require_auth)):
+    stopped = await app.state.manager.stop_session(session_id)
+    if not stopped:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {"status": "stopped"}
+
+
+@app.get("/api/sessions/{session_id}/game-log")
+async def game_log(session_id: str, _=Depends(require_auth)):
+    try:
+        log = await app.state.manager.game_log(session_id)
+    except SessionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"log": log}
+
+
+@app.get("/api/sessions/{session_id}/audio.pcm")
+async def audio_pcm(session_id: str, request: Request, _=Depends(require_auth)):
+    """Stream raw 16-bit mono 44.1kHz PCM from the container's PulseAudio monitor.
+
+    Decoded and scheduled by Web Audio API in the browser (D3 fallback: Kasm core's
+    standalone web client does not ship Kasm Workspaces' audio player).
+    """
+    manager: SessionManager = app.state.manager
+    session = manager.sessions.get(session_id)
+    if not session or session["status"] == "stopped":
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session["status"] != "running":
+        raise HTTPException(status_code=409, detail="Audio is available once the session is running.")
+
+    try:
+        raw_stream = await asyncio.to_thread(manager.open_audio_exec, session["containerId"])
+        iterator = iter(raw_stream)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not start audio stream: {exc}") from exc
+
+    def _next_chunk():
+        try:
+            return next(iterator)
+        except StopIteration:
+            return None
+
+    async def stream_bytes():
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                chunk = await asyncio.to_thread(_next_chunk)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            with suppress(Exception):
+                raw_stream.close()
+
+    return StreamingResponse(
+        stream_bytes(),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+# ── HTTP reverse proxy to per-session KasmVNC ─────────────────────
+
+_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "content-length",
+    "content-encoding", "cross-origin-embedder-policy", "cross-origin-opener-policy",
+    "cross-origin-resource-policy", "content-security-policy", "x-frame-options",
+}
+
+
+async def _proxy_http(request: Request, session_id: str, subpath: str):
+    if not _request_authenticated(request):
+        raise HTTPException(status_code=401, detail="Local token required.")
+    manager: SessionManager = app.state.manager
+    try:
+        session = manager.get_session_for_proxy(session_id)
+    except SessionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    clean_path = "/" + subpath.lstrip("/")
+    upstream_url = kasm_http_url(session["ip"], clean_path, request.url.query)
+    headers = {
+        key: value for key, value in request.headers.items()
+        if key.lower() not in ("host", "cookie", "authorization", "accept-encoding", "connection", "origin")
+    }
+    headers["Authorization"] = basic_auth_header(session["vncPassword"])
+
+    client = httpx.AsyncClient(verify=False, timeout=httpx.Timeout(15.0, read=60.0))
+    try:
+        upstream = await client.send(
+            httpx.Request(request.method, upstream_url, headers=headers, content=await request.body()),
+            stream=True,
+        )
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"Stream upstream unreachable: {exc}") from exc
+
+    response_headers = {
+        key: value for key, value in upstream.headers.items() if key.lower() not in _HOP_HEADERS
+    }
+    response_headers["Cache-Control"] = "no-store" if "text/html" in upstream.headers.get("content-type", "") else "public, max-age=3600"
+
+    async def body_stream():
+        try:
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(body_stream(), status_code=upstream.status_code, headers=response_headers)
+
+
+@app.get("/s/{session_id}", include_in_schema=False)
+async def session_root_redirect(session_id: str, request: Request):
+    if not _request_authenticated(request):
+        raise HTTPException(status_code=401, detail="Local token required.")
+    target = f"/s/{session_id}/"
+    if request.url.query:
+        target += f"?{request.url.query}"
+    return RedirectResponse(url=target, status_code=307)
+
+
+@app.api_route("/s/{session_id}/", methods=["GET", "HEAD", "POST", "PUT", "OPTIONS"], include_in_schema=False)
+async def session_index(session_id: str, request: Request):
+    return await _proxy_http(request, session_id, "/")
+
+
+@app.api_route("/s/{session_id}/{subpath:path}", methods=["GET", "HEAD", "POST", "PUT", "OPTIONS"], include_in_schema=False)
+async def session_http_proxy(session_id: str, subpath: str, request: Request):
+    return await _proxy_http(request, session_id, subpath)
+
+
+# ── WebSocket reverse proxy (RFB stream) ──────────────────────────
+
+@app.websocket("/s/{session_id}/{subpath:path}")
+async def session_ws_proxy(websocket: WebSocket, session_id: str, subpath: str):
+    token = websocket.cookies.get(COOKIE_NAME)
+    if not token:
+        token = websocket.query_params.get("token")
+    if not _token_valid(token):
+        await websocket.close(code=4401)
+        return
+
+    manager: SessionManager = app.state.manager
+    try:
+        session = manager.get_session_for_proxy(session_id)
+    except SessionError:
+        await websocket.close(code=4404)
+        return
+
+    upstream_path = subpath.lstrip("/") or "websockify"
+    upstream_url = kasm_ws_url(session["ip"], upstream_path)
+    offered = list(websocket.scope.get("subprotocols") or [])
+    ssl_ctx = _unverified_ssl_context()
+
+    try:
+        upstream = await websockets.connect(
+            upstream_url,
+            additional_headers={
+                "Authorization": basic_auth_header(session["vncPassword"]),
+                "Origin": f"https://{session['ip']}:6901",
+            },
+            subprotocols=offered or None,
+            ssl=ssl_ctx,
+            max_size=64 * 1024 * 1024,
+            ping_interval=None,
+            open_timeout=20,
+        )
+    except Exception as exc:
+        logger.warning("Upstream WebSocket connect failed for session %s: %s", session_id, exc)
+        await websocket.close(code=1011)
+        return
+
+    try:
+        await websocket.accept(subprotocol=upstream.subprotocol)
+    except Exception:
+        await upstream.close()
+        return
+
+    session["activeStreams"] += 1
+    session["lastViewerAt"] = time.time()
+
+    async def browser_to_upstream():
+        while True:
+            event = await websocket.receive()
+            if event.get("type") == "websocket.disconnect":
+                break
+            if event.get("bytes") is not None:
+                await upstream.send(event["bytes"])
+            elif event.get("text") is not None:
+                await upstream.send(event["text"])
+
+    async def upstream_to_browser():
+        async for message in upstream:
+            if isinstance(message, bytes):
+                await websocket.send_bytes(message)
+            else:
+                await websocket.send_text(message)
+
+    try:
+        done, pending = await asyncio.wait(
+            {asyncio.create_task(browser_to_upstream()), asyncio.create_task(upstream_to_browser())},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        for task in done:
+            with suppress(Exception):
+                task.exception()
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        logger.info("WebSocket proxy closed for %s: %s", session_id, exc)
+    finally:
+        session["activeStreams"] = max(0, session["activeStreams"] - 1)
+        session["lastViewerAt"] = time.time()
+        with suppress(Exception):
+            await upstream.close()
+        with suppress(Exception):
+            await websocket.close()

@@ -23,8 +23,10 @@ Two complementary runtime modes per game, not a replacement:
 
 | Mode | Runtime | Offline play | Build step | Server cost | Save location |
 |---|---|---|---|---|---|
-| **Web Build** (existing) | Ren'Py `web_build` output in browser (WASM) | Yes (cached/offline + save resync) | Required (can be long) | Static file serving after build | Browser storage synced to server |
-| **Native Stream** (`vnm-native`) | Native Linux Ren'Py binary in container | No — requires live connection to server | **None** (uses game files directly, or bundled Linux runtime) | Live container CPU/RAM while session is active | Native save directory on server volume |
+| **Web Build** (existing) | Ren'Py `web_build` output in browser (WASM) | Supported (inherited from upstream; **owner does not use or require offline play**) | Required (can be long) | Static file serving after build | Browser storage synced to server |
+| **Native Stream** (`vnm-native`) | Native Linux Ren'Py binary in container | No — requires live connection to server | **None** (uses game files directly, or bundled Linux runtime) | Live container CPU/RAM while session is active | **Per-user, per-game server-side save directory** (simpler, user-bound persistence) |
+
+Owner's actual access pattern: connect from a browser on whatever device is in use. Native streaming keeps that exact experience; offline capability is not a deciding factor.
 
 ## Primary user experience
 

@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vnm-native — Local Prototype</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    body { margin: 0; background: #0b1020; color: #e5e7eb; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 22px; background: #111827; border-bottom: 1px solid rgba(255,255,255,.08); }
+    h1 { font-size: 18px; margin: 0; }
+    h2 { font-size: 15px; margin: 0 0 10px; }
+    .badge { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: rgba(16,185,129,.15); color: #6ee7b7; border: 1px solid rgba(16,185,129,.35); }
+    .badge.warn { background: rgba(245,158,11,.15); color: #fcd34d; border-color: rgba(245,158,11,.35); }
+    .badge.muted { background: rgba(148,163,184,.15); color: #cbd5e1; border-color: rgba(148,163,184,.3); }
+    .badge.red { background: rgba(239,68,68,.15); color: #fca5a5; border-color: rgba(239,68,68,.4); }
+    main { padding: 18px 22px; max-width: 1280px; margin: 0 auto; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; margin-bottom: 22px; }
+    .card { background: rgba(17,24,39,.85); border: 1px solid rgba(255,255,255,.09); border-radius: 12px; padding: 16px; }
+    .muted { color: #9ca3af; font-size: 13px; }
+    .small { font-size: 12px; }
+    button { cursor: pointer; border: 1px solid rgba(255,255,255,.12); background: #1f2937; color: #e5e7eb; border-radius: 8px; padding: 7px 13px; font-size: 13px; font-weight: 500; }
+    button:hover:not(:disabled) { background: #374151; }
+    button.primary { background: #2563eb; border-color: #3b82f6; color: white; }
+    button.primary:hover:not(:disabled) { background: #3b82f6; }
+    button.danger { background: #7f1d1d; border-color: #991b1b; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .session-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-top: 1px solid rgba(255,255,255,.06); }
+    .session-row:first-of-type { border-top: 0; }
+    #loginCard { max-width: 420px; margin: 80px auto; }
+    input[type=password], input[type=text] { width: 100%; box-sizing: border-box; background: #0b1020; border: 1px solid rgba(255,255,255,.18); color: #fff; padding: 9px 11px; border-radius: 8px; font-size: 14px; }
+    .hidden { display: none !important; }
+    #playerBar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 22px; background: #111827; border-bottom: 1px solid rgba(255,255,255,.08); position: sticky; top: 0; z-index: 5; }
+    #streamFrame { display: block; width: 100%; height: calc(100vh - 62px); border: 0; background: #000; }
+    dialog { background: #111827; color: #e5e7eb; border: 1px solid rgba(255,255,255,.15); border-radius: 12px; max-width: 900px; width: 90vw; }
+    pre { background: #050814; padding: 12px; border-radius: 8px; max-height: 65vh; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+    .error { color: #fca5a5; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex; align-items:center; gap:12px;">
+      <h1>VNoctis · Native Linux Stream</h1>
+      <span class="badge">Local-only (127.0.0.1)</span>
+    </div>
+    <div class="muted small" id="metaText">Loading status…</div>
+  </header>
+
+  <div id="loginCard" class="card hidden">
+    <h2>Local token required</h2>
+    <p class="muted small">Default local token is <code>vnm-native-local-dev</code> (or <code>VNM_NATIVE_LOCAL_TOKEN</code> from your environment). Stored in an HttpOnly cookie on 127.0.0.1 only.</p>
+    <form id="loginForm">
+      <input type="password" id="tokenInput" placeholder="Local token" autocomplete="off" required>
+      <div class="actions"><button class="primary" type="submit">Unlock</button></div>
+    </form>
+    <p id="loginError" class="error"></p>
+  </div>
+
+  <main id="appMain" class="hidden">
+    <div id="globalError" class="error"></div>
+    <section class="grid" id="gamesGrid"></section>
+
+    <section class="card">
+      <h2>Active sessions</h2>
+      <div class="muted small">Saves are stored per user/game on Docker volume <code>vnm-native-saves</code>. Stopping a session preserves saves. With no viewer connected, idle sessions stop automatically after the timeout.</div>
+      <div id="sessionsList" style="margin-top:10px;"></div>
+    </section>
+  </main>
+
+  <div id="playerView" class="hidden">
+    <div id="playerBar">
+      <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+        <button id="backBtn">← Launcher</button>
+        <strong id="playerTitle"></strong>
+        <span id="playerStatus" class="badge muted">…</span>
+      </div>
+      <div class="actions" style="margin-top:0;">
+        <button id="soundBtn">Enable sound</button>
+        <button id="fullscreenBtn">Fullscreen</button>
+        <button id="reconnectBtn">Reload stream</button>
+        <button id="logBtn">Game log</button>
+        <button id="stopBtn" class="danger">Stop session</button>
+      </div>
+    </div>
+    <iframe id="streamFrame" allow="autoplay; fullscreen; gamepad; clipboard-read; clipboard-write; unload=*"></iframe>
+  </div>
+
+  <dialog id="logDialog">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <h2 style="margin:0;">Game output (/tmp/vnm-game.log)</h2>
+      <div class="actions" style="margin-top:0;"><button id="refreshLogBtn">Refresh</button><button id="closeLogBtn">Close</button></div>
+    </div>
+    <pre id="logContent">Loading…</pre>
+  </dialog>
+
+  <script>
+    let currentPlayerId = null;
+    let currentLogId = null;
+    let knownSessions = [];
+    let audioCtx = null;
+    let audioAbort = null;
+    let audioSessionId = null;
+
+    function stopAudio() {
+      if (audioAbort) { try { audioAbort.abort(); } catch {} audioAbort = null; }
+      if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
+      audioSessionId = null;
+      const btn = document.getElementById('soundBtn');
+      btn.textContent = 'Enable sound';
+    }
+
+    async function startAudio(id) {
+      stopAudio();
+      audioSessionId = id;
+      audioAbort = new AbortController();
+      try {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+        await audioCtx.resume();
+        const btn = document.getElementById('soundBtn');
+        btn.textContent = audioCtx.state === 'running' ? 'Mute sound' : 'Click to enable sound';
+        audioCtx.onstatechange = () => {
+          if (audioSessionId === id && audioCtx) btn.textContent = audioCtx.state === 'running' ? 'Mute sound' : 'Click to enable sound';
+        };
+        let nextTime = 0;
+        let remainder = new Uint8Array(0);
+        let chunks = 0, bytes = 0;
+        window.__vnmAudioStats = { chunks: 0, bytes: 0, state: audioCtx.state };
+        const response = await fetch(`/api/sessions/${id}/audio.pcm`, { signal: audioAbort.signal, cache: 'no-store' });
+        if (!response.ok || !response.body) throw new Error('Audio stream unavailable');
+        const reader = response.body.getReader();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done || audioSessionId !== id || !audioCtx) break;
+          if (!value || !value.byteLength) continue;
+          const merged = new Uint8Array(remainder.length + value.byteLength);
+          merged.set(remainder, 0);
+          merged.set(value, remainder.length);
+          const evenLen = merged.byteLength - (merged.byteLength % 2);
+          remainder = merged.slice(evenLen);
+          if (!evenLen) continue;
+          const pcm = new Int16Array(merged.buffer, merged.byteOffset, evenLen / 2);
+          const floatData = new Float32Array(pcm.length);
+          for (let i = 0; i < pcm.length; i++) floatData[i] = pcm[i] / 32768;
+          const buffer = audioCtx.createBuffer(1, floatData.length, 44100);
+          buffer.getChannelData(0).set(floatData);
+          if (nextTime < audioCtx.currentTime + 0.03 || nextTime - audioCtx.currentTime > 1.0) {
+            nextTime = audioCtx.currentTime + 0.06;
+          }
+          const src = audioCtx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(audioCtx.destination);
+          src.start(nextTime);
+          nextTime += buffer.duration;
+          chunks += 1; bytes += evenLen;
+          window.__vnmAudioStats = { chunks, bytes, state: audioCtx.state };
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          window.__vnmAudioError = String(err);
+          document.getElementById('soundBtn').textContent = 'Enable sound';
+        }
+      }
+    }
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+      });
+      if (response.status === 401) {
+        showLogin();
+        throw new Error('Local token required.');
+      }
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Request failed (${response.status})`);
+      return data;
+    }
+
+    function showLogin() {
+      document.getElementById('loginCard').classList.remove('hidden');
+      document.getElementById('appMain').classList.add('hidden');
+    }
+
+    function showApp() {
+      document.getElementById('loginCard').classList.add('hidden');
+      if (!currentPlayerId) document.getElementById('appMain').classList.remove('hidden');
+    }
+
+    function badgeClass(status) {
+      if (status === 'running' || status === 'ready') return 'badge';
+      if (status === 'starting' || status === 'copying' || status === 'pending') return 'badge warn';
+      if (status === 'error' || status === 'exited') return 'badge red';
+      return 'badge muted';
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function refresh() {
+      try {
+        const health = await fetch('/api/health').then(r => r.json());
+        document.getElementById('metaText').textContent =
+          `Max concurrent sessions: ${health.maxSessions} · Idle timeout: ${Math.round(health.idleTimeoutSeconds / 60)} min · ${health.status}`;
+
+        const data = await api('/api/games');
+        showApp();
+        document.getElementById('globalError').textContent = '';
+        knownSessions = data.sessions;
+
+        const activeCount = data.sessions.filter(s => s.status !== 'stopped' && s.status !== 'exited').length;
+        document.getElementById('gamesGrid').innerHTML = data.items.map(g => `
+          <div class="card">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <h2 style="margin:0;">${escapeHtml(g.title)}</h2>
+              <span class="${badgeClass(g.seed.status)}">${g.ready ? 'Ready' : escapeHtml(g.seed.status)}</span>
+            </div>
+            <p class="muted small">Launch: <code>${escapeHtml(g.launchScript)}</code> · Native Linux runtime in container</p>
+            <p class="muted small">${escapeHtml(g.seed.detail)}</p>
+            <div class="actions">
+              <button class="primary" data-launch="${escapeHtml(g.id)}" ${!g.ready || activeCount >= health.maxSessions ? 'disabled' : ''}>Launch game</button>
+            </div>
+          </div>`).join('');
+
+        const list = document.getElementById('sessionsList');
+        if (!data.sessions.length) {
+          list.innerHTML = '<p class="muted small">No active sessions. Click <strong>Launch game</strong> above.</p>';
+        } else {
+          list.innerHTML = data.sessions.map(s => `
+            <div class="session-row">
+              <div>
+                <strong>${escapeHtml(s.title)}</strong>
+                <span class="${badgeClass(s.status)}" style="margin-left:6px;">${escapeHtml(s.status)}</span>
+                ${s.gameExitCode !== null ? `<span class="badge red" style="margin-left:6px;">Game exited (${s.gameExitCode})</span>` : ''}
+                <div class="muted small">Viewers: ${s.activeStreams} · ${escapeHtml(s.resolution)}${s.error ? ` · <span class="error">${escapeHtml(s.error)}</span>` : ''}</div>
+              </div>
+              <div class="actions" style="margin-top:0;">
+                <button class="primary" data-open="${escapeHtml(s.id)}" ${s.status !== 'running' ? 'disabled' : ''}>Open player</button>
+                <button data-log="${escapeHtml(s.id)}">Game log</button>
+                <button class="danger" data-stop="${escapeHtml(s.id)}">Stop</button>
+              </div>
+            </div>`).join('');
+        }
+
+        if (currentPlayerId) {
+          const current = data.sessions.find(s => s.id === currentPlayerId);
+          const el = document.getElementById('playerStatus');
+          if (current) {
+            if (current.status === 'running') syncPlayerStream(current.id);
+            el.textContent = current.gameExitCode !== null ? `Game exited (${current.gameExitCode}) — desktop still live` : current.status;
+            el.className = badgeClass(current.status);
+          } else {
+            el.textContent = 'Session stopped';
+            el.className = 'badge red';
+          }
+        }
+      } catch (err) {
+        if (err.message !== 'Local token required.') document.getElementById('globalError').textContent = err.message;
+      }
+    }
+
+    function streamUrl(sessionId) {
+      const params = new URLSearchParams({
+        path: `s/${sessionId}/websockify`,
+        autoconnect: 'true',
+        resize: 'scale',
+        reconnect: 'true',
+        reconnect_delay: '2000',
+        view_only: 'false',
+      });
+      return `/s/${sessionId}/index.html?${params.toString()}`;
+    }
+
+    function syncPlayerStream(id) {
+      const frame = document.getElementById('streamFrame');
+      if (frame.dataset.session !== id) {
+        frame.dataset.session = id;
+        frame.src = streamUrl(id);
+      }
+      if (audioSessionId !== id) startAudio(id);
+    }
+
+    function openPlayer(id) {
+      const s = knownSessions.find(x => x.id === id);
+      currentPlayerId = id;
+      document.getElementById('appMain').classList.add('hidden');
+      document.getElementById('playerView').classList.remove('hidden');
+      document.getElementById('playerTitle').textContent = s ? s.title : id;
+      if (s && s.status === 'running') syncPlayerStream(id);
+      else document.getElementById('playerStatus').textContent = 'Starting game & stream…';
+    }
+
+    async function stopSession(id) {
+      try {
+        await api(`/api/sessions/${id}/stop`, { method: 'POST', body: '{}' });
+        if (currentPlayerId === id) closePlayer();
+        await refresh();
+      } catch (err) {
+        alert(err.message);
+      }
+    }
+
+    function closePlayer() {
+      stopAudio();
+      currentPlayerId = null;
+      const frame = document.getElementById('streamFrame');
+      frame.src = 'about:blank';
+      frame.dataset.session = '';
+      document.getElementById('playerView').classList.add('hidden');
+      showApp();
+      refresh();
+    }
+
+    async function openLog(id) {
+      currentLogId = id;
+      document.getElementById('logDialog').showModal();
+      await loadLog();
+    }
+
+    async function loadLog() {
+      if (!currentLogId) return;
+      try {
+        const data = await api(`/api/sessions/${currentLogId}/game-log`);
+        document.getElementById('logContent').textContent = data.log || '(log is empty — game may still be starting)';
+      } catch (err) {
+        document.getElementById('logContent').textContent = err.message;
+      }
+    }
+
+    document.getElementById('loginForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      const token = document.getElementById('tokenInput').value;
+      try {
+        const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+        if (!r.ok) throw new Error('Invalid token');
+        document.getElementById('loginError').textContent = '';
+        document.getElementById('tokenInput').value = '';
+        await refresh();
+      } catch (err) {
+        document.getElementById('loginError').textContent = err.message;
+      }
+    });
+
+    document.body.addEventListener('click', async e => {
+      const target = e.target.closest('button');
+      if (!target) return;
+      const ds = target.dataset;
+      if (ds.launch) {
+        target.disabled = true;
+        try {
+          const session = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ gameId: ds.launch }) });
+          await refresh();
+          // Open immediately; Kasm client auto-reconnects while starting.
+          openPlayer(session.id);
+        } catch (err) {
+          document.getElementById('globalError').textContent = err.message;
+        } finally {
+          refresh();
+        }
+      } else if (ds.open) openPlayer(ds.open);
+      else if (ds.stop) stopSession(ds.stop);
+      else if (ds.log) openLog(ds.log);
+    });
+
+    document.getElementById('backBtn').addEventListener('click', closePlayer);
+    document.getElementById('reconnectBtn').addEventListener('click', () => {
+      const frame = document.getElementById('streamFrame');
+      if (currentPlayerId) {
+        frame.dataset.session = '';
+        syncPlayerStream(currentPlayerId);
+      }
+    });
+    document.getElementById('soundBtn').addEventListener('click', () => {
+      if (!currentPlayerId) return;
+      if (audioSessionId === currentPlayerId && audioCtx && audioCtx.state === 'running') stopAudio();
+      else startAudio(currentPlayerId);
+    });
+    document.getElementById('fullscreenBtn').addEventListener('click', () => {
+      const frame = document.getElementById('streamFrame');
+      if (frame.requestFullscreen) frame.requestFullscreen();
+    });
+    document.getElementById('stopBtn').addEventListener('click', () => { if (currentPlayerId) stopSession(currentPlayerId); });
+    document.getElementById('logBtn').addEventListener('click', () => { if (currentPlayerId) openLog(currentPlayerId); });
+    document.getElementById('closeLogBtn').addEventListener('click', () => { document.getElementById('logDialog').close(); currentLogId = null; });
+    document.getElementById('refreshLogBtn').addEventListener('click', loadLog);
+
+    refresh();
+    setInterval(refresh, 2500);
+  </script>
+</body>
+</html>

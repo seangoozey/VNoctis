@@ -1,0 +1,56 @@
+# Standalone LOCAL-ONLY compose stack for the vnm-native prototype.
+# Does not touch vnm-api, vnm-builder, or vnm-ui. Published on 127.0.0.1 ONLY.
+#
+# Usage (from repo root):
+#   docker build -t vnm-native-runtime:local ./services/vnm-native/runtime
+#   docker compose -f compose.native-local.yml up -d --build
+#   Open http://127.0.0.1:8310/  (token: vnm-native-local-dev unless overridden)
+
+name: vnm-native-local
+
+services:
+  vnm-native:
+    build: ./services/vnm-native
+    image: vnm-native-supervisor:local
+    container_name: vnm-native-local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${VNM_NATIVE_PORT:-8310}:8080"
+    environment:
+      VNM_NATIVE_LOCAL_TOKEN: ${VNM_NATIVE_LOCAL_TOKEN:-vnm-native-local-dev}
+      VNM_NATIVE_RUNTIME_IMAGE: vnm-native-runtime:local
+      VNM_NATIVE_NETWORK: vnm-native-local-net
+      VNM_NATIVE_PROJECT: vnm-native-local
+      VNM_NATIVE_SAVES_VOLUME: vnm-native-saves
+      VNM_NATIVE_MAX_SESSIONS: ${VNM_NATIVE_MAX_SESSIONS:-2}
+      VNM_NATIVE_IDLE_TIMEOUT_SECONDS: ${VNM_NATIVE_IDLE_TIMEOUT_SECONDS:-900}
+      VNM_NATIVE_MEM_LIMIT: ${VNM_NATIVE_MEM_LIMIT:-4g}
+      VNM_NATIVE_CPUS: ${VNM_NATIVE_CPUS:-4}
+      VNM_NATIVE_RESOLUTION: ${VNM_NATIVE_RESOLUTION:-1280x720}
+    volumes:
+      # Only the supervisor ever talks to Docker; game containers never mount the socket.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Read-only source staging for the bundled AC game folder.
+      - ./test-data/AnotherChance-v1.69-pc:/library/another-chance:ro
+      # Named volumes shared with game containers (no Windows host path translation needed).
+      - game-cache-ac:/game-cache/another-chance
+      - native-saves:/saves
+    networks:
+      - ingress
+      - native-net
+
+networks:
+  # Supervisor is reachable from the host published port on this normal bridge.
+  ingress:
+    name: vnm-native-ingress
+  # Game containers live ONLY on this internal network (no internet egress).
+  # Supervisor is dual-homed so it can reach game containers here.
+  native-net:
+    name: vnm-native-local-net
+    internal: true
+
+volumes:
+  game-cache-ac:
+    name: vnm-native-game-ac
+  native-saves:
+    name: vnm-native-saves

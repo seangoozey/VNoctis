@@ -1,0 +1,430 @@
+"""Session lifecycle for the local-only vnm-native supervisor.
+
+One KasmVNC container per active session. The supervisor owns Docker API calls;
+browsers never receive container IPs or VNC passwords.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import os
+from pathlib import Path
+import secrets
+import shutil
+import time
+import uuid
+
+import httpx
+
+logger = logging.getLogger("vnm-native.sessions")
+
+
+class SessionError(Exception):
+    """Base error mapped to HTTP 400/404/409 by routes."""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def basic_auth_header(vnc_password: str, username: str = "kasm_user") -> str:
+    raw = f"{username}:{vnc_password}".encode("utf-8")
+    return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+def kasm_http_url(ip: str, subpath: str, query_string: str = "") -> str:
+    clean = "/" + subpath.lstrip("/")
+    base = f"https://{ip}:6901{clean}"
+    return f"{base}?{query_string}" if query_string else base
+
+
+def kasm_ws_url(ip: str, subpath: str) -> str:
+    clean = subpath.lstrip("/") or "websockify"
+    return f"wss://{ip}:6901/{clean}"
+
+
+class SessionManager:
+    def __init__(self, settings: dict, docker_client=None):
+        self.settings = settings
+        self._docker_client = docker_client
+        self.sessions: dict[str, dict] = {}
+        self.seed_status: dict[str, dict] = {}
+        self._lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+
+    # ── Docker sync helpers (always called via asyncio.to_thread) ──
+
+    def _docker(self):
+        if self._docker_client is None:
+            import docker
+            self._docker_client = docker.from_env()
+        return self._docker_client
+
+    def _sync_startup(self) -> None:
+        client = self._docker()
+        try:
+            client.networks.get(self.settings["network_name"])
+        except Exception:
+            client.networks.create(
+                self.settings["network_name"],
+                driver="bridge",
+                internal=True,
+                labels={"vnm.native.project": self.settings["project_label"]},
+            )
+        for volume_name in self._all_volumes():
+            try:
+                client.volumes.get(volume_name)
+            except Exception:
+                client.volumes.create(name=volume_name)
+        # Remove orphaned game containers left by a previous supervisor process.
+        orphans = client.containers.list(
+            all=True,
+            filters={"label": f"vnm.native.project={self.settings['project_label']}"},
+        )
+        for orphan in orphans:
+            try:
+                orphan.remove(force=True)
+                logger.info("Removed orphaned game container %s", orphan.id[:12])
+            except Exception as exc:
+                logger.warning("Failed removing orphan container %s: %s", orphan.id[:12], exc)
+
+    def _all_volumes(self) -> list[str]:
+        return [self.settings["saves_volume"]] + [g["volume"] for g in self.settings["catalog"]]
+
+    def _sync_stop_container(self, container_id: str) -> None:
+        client = self._docker()
+        try:
+            container = client.containers.get(container_id)
+        except Exception:
+            return
+        try:
+            container.stop(timeout=10)
+        except Exception:
+            pass
+        try:
+            container.remove(force=True)
+        except Exception:
+            pass
+
+    def _container_state(self, container_id: str) -> dict | None:
+        try:
+            container = self._docker().containers.get(container_id)
+            container.reload()
+            return container.attrs
+        except Exception:
+            return None
+
+    def _read_exit_code(self, container_id: str) -> str:
+        try:
+            result = self._docker().containers.get(container_id).exec_run(
+                ["sh", "-c", "cat /tmp/vnm-game-exit-code 2>/dev/null || true"]
+            )
+            output = result.output.decode("utf-8", errors="replace") if result.output else ""
+            return output.strip()
+        except Exception:
+            return ""
+
+    def _read_game_log(self, container_id: str) -> str:
+        parts: list[str] = []
+        try:
+            container = self._docker().containers.get(container_id)
+            result = container.exec_run(
+                ["sh", "-c", "test -f /tmp/vnm-game.log && tail -n 200 /tmp/vnm-game.log || true"]
+            )
+            game_text = result.output.decode("utf-8", errors="replace")[-20000:] if result.output else ""
+            if game_text.strip():
+                parts.append(game_text)
+            container.reload()
+            if container.attrs.get("State", {}).get("Status") != "running" or not game_text.strip():
+                tail = container.logs(tail=150).decode("utf-8", errors="replace")
+                parts.append("--- Kasm/container log tail ---\n" + tail[-12000:])
+            return "\n".join(parts)[-32000:]
+        except Exception as exc:
+            return f"Could not read game log: {exc}"
+
+    # ── Lifecycle ─────────────────────────────────────────────────
+
+    async def startup(self) -> None:
+        await asyncio.to_thread(self._sync_startup)
+        for entry in self.settings["catalog"]:
+            self.seed_status[entry["id"]] = {"status": "pending", "detail": "Queued for staging"}
+        for entry in self.settings["catalog"]:
+            asyncio.create_task(self._seed_game(entry))
+
+    @staticmethod
+    def _ensure_executable_bits(cache_dir: Path) -> None:
+        for root, _dirs, files in os.walk(cache_dir):
+            for name in files:
+                full = Path(root) / name
+                if name.endswith(".sh") or root.endswith("linux-x86_64"):
+                    try:
+                        full.chmod(0o755)
+                    except OSError:
+                        pass
+
+    def _sync_seed(self, entry: dict) -> None:
+        cache_dir = Path("/game-cache") / entry["id"]
+        source_dir = Path(entry["sourceDir"])
+        marker = cache_dir / ".vnm-seed-v2-complete"
+        script_path = cache_dir / entry["launchScript"]
+        if marker.is_file() and script_path.is_file():
+            self._ensure_executable_bits(cache_dir)
+            return
+        if not source_dir.is_dir() or not (source_dir / entry["launchScript"]).is_file():
+            raise RuntimeError(f"Source game directory is missing {entry['launchScript']}")
+        if not cache_dir.is_dir():
+            raise RuntimeError(f"Supervisor cache mount missing for volume {entry['volume']}")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source_dir, cache_dir, dirs_exist_ok=True, copy_function=shutil.copy2)
+        self._ensure_executable_bits(cache_dir)
+        marker.write_text("ok\n", encoding="utf-8")
+
+    async def _seed_game(self, entry: dict) -> None:
+        self.seed_status[entry["id"]] = {"status": "copying", "detail": "Copying game files into named Docker volume…"}
+        try:
+            await asyncio.to_thread(self._sync_seed, entry)
+            self.seed_status[entry["id"]] = {"status": "ready", "detail": "Staged"}
+        except Exception as exc:
+            logger.exception("Seeding game %s failed", entry["id"])
+            self.seed_status[entry["id"]] = {"status": "error", "detail": str(exc)}
+
+    async def list_games(self) -> list[dict]:
+        result = []
+        for entry in self.settings["catalog"]:
+            seed = self.seed_status.get(entry["id"], {"status": "pending", "detail": "Pending"})
+            result.append({
+                "id": entry["id"],
+                "title": entry["title"],
+                "launchScript": entry["launchScript"],
+                "seed": seed,
+                "ready": seed["status"] == "ready",
+            })
+        return result
+
+    def _public_session(self, session: dict) -> dict:
+        return {
+            "id": session["id"],
+            "gameId": session["gameId"],
+            "title": session["title"],
+            "userId": session["userId"],
+            "status": session["status"],
+            "error": session.get("error"),
+            "gameExitCode": session.get("gameExitCode"),
+            "createdAt": session["createdAt"],
+            "activeStreams": session["activeStreams"],
+            "resolution": session["resolution"],
+        }
+
+    async def list_sessions(self) -> list[dict]:
+        active = [s for s in self.sessions.values() if s["status"] != "stopped"]
+        return [self._public_session(s) for s in sorted(active, key=lambda s: s["createdAt"])]
+
+    async def get_session(self, session_id: str) -> dict | None:
+        session = self.sessions.get(session_id)
+        return self._public_session(session) if session and session["status"] != "stopped" else None
+
+    async def create_session(self, game_id: str, resolution: str | None = None) -> dict:
+        entry = next((g for g in self.settings["catalog"] if g["id"] == game_id), None)
+        if entry is None:
+            raise SessionError("Unknown game.", status_code=404)
+        seed = self.seed_status.get(game_id, {})
+        if seed.get("status") != "ready":
+            detail = seed.get("detail") or "Game files are not staged yet."
+            raise SessionError(f"Game is not ready: {detail}", status_code=409)
+        resolution = resolution or self.settings.get("default_resolution", "1280x720")
+        if not re_resolution(resolution):
+            resolution = "1280x720"
+
+        async with self._lock:
+            active_count = sum(1 for s in self.sessions.values() if s["status"] not in ("stopped", "exited"))
+            if active_count >= self.settings["max_sessions"]:
+                raise SessionError(
+                    f"Maximum active sessions ({self.settings['max_sessions']}) reached. Stop a session first.",
+                    status_code=409,
+                )
+
+            session_id = uuid.uuid4().hex[:16]
+            vnc_pw = secrets.token_urlsafe(24)
+            user_id = "local-user"
+            save_dir_container = f"/saves/{user_id}/{entry['id']}"
+            save_dir_host_volume = Path("/saves") / user_id / entry["id"]
+            os.makedirs(save_dir_host_volume, exist_ok=True)
+            try:
+                os.chown(save_dir_host_volume, 1000, 1000)
+            except OSError:
+                pass
+
+            def _create_and_run():
+                client = self._docker()
+                return client.containers.run(
+                    self.settings["runtime_image"],
+                    detach=True,
+                    name=f"vnm-native-{session_id}",
+                    environment={
+                        "VNC_PW": vnc_pw,
+                        "GAME_LAUNCH_SCRIPT": entry["launchScript"],
+                        "GAME_SAVE_DIR": save_dir_container,
+                        "VNC_RESOLUTION": resolution,
+                    },
+                    volumes={
+                        entry["volume"]: {"bind": "/game", "mode": "ro"},
+                        self.settings["saves_volume"]: {"bind": "/saves", "mode": "rw"},
+                    },
+                    network=self.settings["network_name"],
+                    labels={
+                        "vnm.native.managed": "true",
+                        "vnm.native.project": self.settings["project_label"],
+                        "vnm.native.session": session_id,
+                    },
+                    shm_size="1g",
+                    mem_limit=self.settings["mem_limit"],
+                    nano_cpus=int(self.settings["cpus"] * 1_000_000_000),
+                    security_opt=["no-new-privileges:true"],
+                    restart_policy={"Name": "no"},
+                )
+
+            try:
+                container = await asyncio.to_thread(_create_and_run)
+            except Exception as exc:
+                raise SessionError(f"Could not start game container: {exc}", status_code=500) from exc
+
+            session = {
+                "id": session_id,
+                "gameId": game_id,
+                "title": entry["title"],
+                "userId": user_id,
+                "status": "starting",
+                "error": None,
+                "gameExitCode": None,
+                "createdAt": time.time(),
+                "lastViewerAt": time.time(),
+                "activeStreams": 0,
+                "containerId": container.id,
+                "vncPassword": vnc_pw,
+                "ip": None,
+                "resolution": resolution,
+            }
+            self.sessions[session_id] = session
+            asyncio.create_task(self._monitor_session(session_id))
+            return self._public_session(session)
+
+    async def _monitor_session(self, session_id: str) -> None:
+        """Poll container state until KasmVNC answers; then track game exit and container death."""
+        session = self.sessions.get(session_id)
+        if not session:
+            return
+        ready = False
+        deadline = time.time() + 90
+        while time.time() < deadline and session["status"] != "stopped":
+            await asyncio.sleep(2)
+            attrs = await asyncio.to_thread(self._container_state, session["containerId"])
+            if attrs is None or attrs.get("State", {}).get("Status") not in ("running",):
+                session["status"] = "exited"
+                session["error"] = "Game container exited before the stream became ready. Open Game log for details."
+                break
+            networks = attrs.get("NetworkSettings", {}).get("Networks", {})
+            net = networks.get(self.settings["network_name"]) or next(iter(networks.values()), {})
+            ip = net.get("IPAddress")
+            if not ip:
+                continue
+            session["ip"] = ip
+            try:
+                async with httpx.AsyncClient(verify=False, timeout=3.0) as client:
+                    resp = await client.get(
+                        kasm_http_url(ip, "/"),
+                        headers={"Authorization": basic_auth_header(session["vncPassword"])},
+                    )
+                if resp.status_code == 200:
+                    session["status"] = "running"
+                    ready = True
+                    break
+            except httpx.HTTPError:
+                continue
+        if not ready and session["status"] != "stopped" and session["status"] != "exited":
+            session["status"] = "error"
+            session["error"] = "Timed out waiting for KasmVNC to become ready."
+            return
+
+        # Post-start monitor: report game exit and unexpected container death.
+        while session["status"] == "running" and not self._stop_event.is_set():
+            await asyncio.sleep(5)
+            if session["status"] != "running":
+                break
+            if session.get("gameExitCode") is None:
+                code = await asyncio.to_thread(self._read_exit_code, session["containerId"])
+                if code.isdigit():
+                    session["gameExitCode"] = int(code)
+            attrs = await asyncio.to_thread(self._container_state, session["containerId"])
+            if attrs is None or attrs.get("State", {}).get("Status") != "running":
+                if session["status"] == "running":
+                    session["status"] = "exited"
+                    if session.get("gameExitCode") is None:
+                        session["error"] = "Game container stopped unexpectedly."
+
+    async def stop_session(self, session_id: str) -> bool:
+        session = self.sessions.get(session_id)
+        if not session:
+            return False
+        session["status"] = "stopping"
+        await asyncio.to_thread(self._sync_stop_container, session["containerId"])
+        session["status"] = "stopped"
+        self.sessions.pop(session_id, None)
+        return True
+
+    async def stop_all(self) -> None:
+        self._stop_event.set()
+        for session_id in list(self.sessions):
+            await self.stop_session(session_id)
+
+    def open_audio_exec(self, container_id: str):
+        """Start an ffmpeg raw PCM stream via docker exec; caller closes generator."""
+        client = self._docker()
+        container = client.containers.get(container_id)
+        cmd = [
+            "timeout", "3600", "ffmpeg", "-v", "error",
+            "-f", "pulse", "-fragment_size", "2000", "-i", "default",
+            "-f", "s16le", "-ac", "1", "-ar", "44100", "pipe:1",
+        ]
+        exec_info = client.api.exec_create(
+            container.id,
+            cmd,
+            environment={"HOME": "/var/run/pulse", "PULSE_RUNTIME_PATH": "/var/run/pulse"},
+            tty=False,
+        )
+        return client.api.exec_start(exec_info["Id"], stream=True, detach=False, tty=False, socket=False)
+
+    async def game_log(self, session_id: str) -> str:
+        session = self.sessions.get(session_id)
+        if not session or session["status"] == "stopped":
+            raise SessionError("Session not found.", status_code=404)
+        return await asyncio.to_thread(self._read_game_log, session["containerId"])
+
+    async def reap_idle_once(self, now: float | None = None) -> list[str]:
+        current = now if now is not None else time.time()
+        reaped = []
+        for session in list(self.sessions.values()):
+            if session["status"] not in ("running", "starting"):
+                continue
+            if session["activeStreams"] > 0:
+                continue
+            if current - session["lastViewerAt"] >= self.settings["idle_timeout_seconds"]:
+                if await self.stop_session(session["id"]):
+                    reaped.append(session["id"])
+        return reaped
+
+    def get_session_for_proxy(self, session_id: str) -> dict:
+        session = self.sessions.get(session_id)
+        if not session or session["status"] == "stopped":
+            raise SessionError("Session is not running.", status_code=404)
+        if session["status"] not in ("running", "starting"):
+            raise SessionError(f"Session is not running (status: {session['status']}).", status_code=409)
+        if not session.get("ip"):
+            raise SessionError("Session stream is still starting.", status_code=409)
+        return session
+
+
+def re_resolution(value: str) -> bool:
+    parts = value.split("x")
+    return len(parts) == 2 and all(p.isdigit() and 480 <= int(p) <= 3840 for p in parts)

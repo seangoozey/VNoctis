@@ -1,0 +1,135 @@
+import asyncio
+import unittest
+from unittest.mock import patch
+
+from config import settings_from_env, validate_catalog
+from sessions import (
+    SessionError,
+    SessionManager,
+    basic_auth_header,
+    kasm_http_url,
+    kasm_ws_url,
+)
+
+
+def base_settings(**overrides):
+    env = {
+        "VNM_NATIVE_LOCAL_TOKEN": "test-token-123",
+        "VNM_NATIVE_MAX_SESSIONS": "2",
+        "VNM_NATIVE_IDLE_TIMEOUT_SECONDS": "60",
+    }
+    env.update(overrides)
+    settings = settings_from_env(env)
+    settings["catalog"] = [
+        {
+            "id": "ac",
+            "title": "Another Chance",
+            "launchScript": "AnotherChance.sh",
+            "volume": "vnm-native-game-ac",
+            "sourceDir": "/library/ac",
+        }
+    ]
+    return settings
+
+
+class ConfigTests(unittest.TestCase):
+    def test_catalog_rejects_traversal_and_bad_entries(self):
+        bad = [
+            {"id": "ok", "launchScript": "../evil.sh", "volume": "vol", "sourceDir": "/library/ok"},
+            {"id": "../bad", "launchScript": "game.sh", "volume": "vol", "sourceDir": "/library/ok"},
+            {"id": "ok2", "launchScript": "game.sh", "volume": "bad vol!", "sourceDir": "/library/ok"},
+            {"id": "ok3", "launchScript": "game.sh", "volume": "vol3", "sourceDir": "/etc"},
+        ]
+        self.assertEqual(validate_catalog(bad), [])
+
+    def test_token_minimum_length_and_session_clamps(self):
+        s = settings_from_env({"VNM_NATIVE_LOCAL_TOKEN": "short", "VNM_NATIVE_MAX_SESSIONS": "0"})
+        self.assertEqual(s["token"], "vnm-native-local-dev")
+        self.assertEqual(s["max_sessions"], 1)
+
+
+class HelperTests(unittest.TestCase):
+    def test_urls_and_basic_auth(self):
+        self.assertEqual(kasm_http_url("10.0.0.2", "/index.html", "a=1"), "https://10.0.0.2:6901/index.html?a=1")
+        self.assertEqual(kasm_http_url("10.0.0.2", "index.html"), "https://10.0.0.2:6901/index.html")
+        self.assertEqual(kasm_ws_url("10.0.0.2", "websockify"), "wss://10.0.0.2:6901/websockify")
+        self.assertEqual(basic_auth_header("pw"), "Basic a2FzbV91c2VyOnB3")
+
+
+class FakeContainer:
+    id = "fake-container-id-1234567890"
+
+    def stop(self, timeout=10):
+        return None
+
+    def remove(self, force=True):
+        return None
+
+
+class FakeContainers:
+    def run(self, *args, **kwargs):
+        self.last_kwargs = kwargs
+        return FakeContainer()
+
+    def get(self, container_id):
+        raise RuntimeError("not found in unit tests")
+
+
+class FakeDocker:
+    def __init__(self):
+        self.containers = FakeContainers()
+
+
+class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def make_manager(self, **overrides):
+        mgr = SessionManager(base_settings(**overrides), docker_client=FakeDocker())
+
+        async def fake_seed(entry):
+            mgr.seed_status[entry["id"]] = {"status": "ready", "detail": "Staged"}
+
+        mgr.seed_status["ac"] = {"status": "ready", "detail": "Staged"}
+        return mgr
+
+    async def test_session_limit_enforced(self):
+        mgr = self.make_manager(VNM_NATIVE_MAX_SESSIONS="1")
+        # Patch Path ops under /saves so unit tests don't touch host root paths.
+        async def noop_monitor(self, sid):
+            return None
+
+        with patch("sessions.Path") as mock_path, patch("os.makedirs"), patch("os.chown"), patch.object(
+            SessionManager, "_monitor_session", new=noop_monitor
+        ):
+            mock_path.return_value.__truediv__.return_value = mock_path.return_value
+            s1 = await mgr.create_session("ac")
+            self.assertEqual(s1["status"], "starting")
+            with self.assertRaises(SessionError) as ctx:
+                await mgr.create_session("ac")
+            self.assertEqual(ctx.exception.status_code, 409)
+
+    async def test_idle_reaper_skips_viewed_sessions(self):
+        mgr = self.make_manager(VNM_NATIVE_IDLE_TIMEOUT_SECONDS="60")
+        mgr.sessions = {
+            "viewed": {
+                "id": "viewed", "status": "running", "activeStreams": 1, "lastViewerAt": 0, "containerId": "c-viewed",
+                "createdAt": 0, "title": "A", "gameId": "ac", "userId": "u", "resolution": "1280x720",
+            },
+            "idle": {
+                "id": "idle", "status": "running", "activeStreams": 0, "lastViewerAt": 0, "containerId": "c-idle",
+                "createdAt": 0, "title": "B", "gameId": "ac", "userId": "u", "resolution": "1280x720",
+            },
+        }
+        reaped = await mgr.reap_idle_once(now=100)
+        self.assertEqual(reaped, ["idle"])
+        self.assertIn("viewed", mgr.sessions)
+        self.assertNotIn("idle", mgr.sessions)
+
+    async def test_proxy_refuses_non_running_session(self):
+        mgr = self.make_manager()
+        mgr.sessions["s1"] = {"id": "s1", "status": "exited", "ip": "10.0.0.9"}
+        with self.assertRaises(SessionError) as ctx:
+            mgr.get_session_for_proxy("s1")
+        self.assertEqual(ctx.exception.status_code, 409)
+
+
+if __name__ == "__main__":
+    unittest.main()

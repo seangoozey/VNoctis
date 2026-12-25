@@ -10,8 +10,11 @@ Related documents:
 
 ## Current status
 
-- **Phase:** Concept / pre-implementation. No `vnm-native` runtime code exists in VNoctis yet.
-- **Parallel approved work:** Static pre-build web pre-flight (**Layer 1**) and target-SDK `lint` (**Layer 2**) are being built separately on branch `feature/web-preflight` (branched from `origin/main`). Those feed Build Options and can inform runtime-mode recommendations, but do not depend on `vnm-native` landing.
+- **Phase:** Local-only Phase 0 prototype on branch `feature/vnm-native` (`services/vnm-native/` + `compose.native-local.yml`).
+  - Runs on **127.0.0.1 only** (never LAN/public) to launch `AnotherChance` (or another configured Linux game) in its own KasmVNC container and stream it to a browser tab.
+  - Intentionally **not** wired into `vnm-api` or `vnm-ui` yet — owner evaluates real streaming quality (video, audio, input, saves) before deciding whether to integrate further.
+- **Primary metric:** **time-cost vs. return value** (owner decision, see D10). No niche-game heroics, no reviving 7.4 web video.
+- **Parallel merged work:** Layer 1 static web preflight and Layer 2 target-SDK `lint` are merged into `main` (PR #3). They feed Build Options and flag native-stream candidates (`nativeStream.suitableForNativeStream`).
 - **Repo workflow rules (`AGENTS.md`):** Canonical remote is `origin` (`https://github.com/seangoozey/VNoctis.git`). Never commit feature work directly to `main`, never push to or PR against the historical `starrlord` upstream, and never merge without explicit owner approval. Merges are non-squash (`--no-ff`). Do not bump application versions on feature branches.
 
 ## Established background from investigation

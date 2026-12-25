@@ -4,16 +4,20 @@ Format: each decision records status (`Decided` by owner, `Proposed` by agent pe
 
 ## Decided (owner-confirmed)
 
-### D1. Native Linux streaming is a complement to `web_build`, not a replacement — Decided
-`web_build` remains primary where it works because of offline/cached play and save resync. `vnm-native` serves games that can never feasibly run via `web_build` and accepts the requirement of always being connected to the server.
+### D1. Native Linux streaming is a complement to `web_build`, not a replacement — Decided (rationale revised 2026-12-24)
+`web_build` remains a first-class mode where it works (zero per-player server CPU/RAM after build). `vnm-native` serves games that cannot feasibly run via `web_build` and accepts always being connected to the server.
+
+**Owner clarification (supersedes offline/sync rationale):** offline play is **not** a requirement for the owner — it was inherited from upstream and has never been used by them. The owner's actual usage is server-hosted games streamed/served to browser tabs on local devices. Native streaming therefore preserves the owner's access pattern (browser from any device), and **user-bound server-side saves** are expected to be simpler and more reliable than browser offline save merging.
 
 ### D2. Streaming stack: KasmVNC; Selkies and Sunshine/Moonlight not used — Decided
 - Owner prefers KasmVNC. Owner has used Selkies previously and judged it not right for this job.
 - Sunshine/Moonlight were not needed after Kasm was chosen.
 - Plain unmodified VNC without Kasm audio support is insufficient unless audio is solved separately (see D3).
 
-### D3. Audio is desirable, exact sync is not mission-critical — Decided
-Owner: "audio sync is not mission critical here." Slight audio start delay on voice lines is acceptable. Start with KasmVNC audio over WebSocket; if Kasm audio is unreliable in Phase 0 PoC, a separate PulseAudio HTTP/WebSocket Opus stream into browser `<audio>`/WebAudio is an acceptable simpler fallback.
+### D3. Audio is desirable, exact sync is not mission-critical — Decided (resolved via fallback in Phase 0)
+Owner: "audio sync is not mission critical here." Slight audio start delay on voice lines is acceptable.
+
+**Phase 0 outcome (2026-12-24):** implemented the planned fallback — raw PCM (`s16le`, mono, 44.1 kHz) captured from the container's PulseAudio monitor with `ffmpeg -f pulse -fragment_size 2000`, streamed over HTTP through the supervisor, and scheduled in the browser with **Web Audio API** (native `<audio>` tag cannot play raw PCM; Web Audio gives us jitter-buffer scheduling without external JS libraries). Verified streaming ~88 KB/s continuously in Chromium (`AudioContext.state === "running"`) with sound from AC playing into Pulse. Kasm core's standalone `index.html` client does not ship Kasm Workspaces' audio player anyway, and its internal mpegts pipeline produced 0 bytes with default fragment settings.
 
 ### D4. GPU optional, owner wants it enabled on their headless server first — Decided
 - Optional at deploy time; do not bake GPU into the image as mandatory.
@@ -36,6 +40,19 @@ Layer 1 and Layer 2 are sensible and slot into the engine build interface. Build
 ### D9. Another Chance web-specific game-script chasing is out of scope — Decided
 Making Another Chance specifically playable via Emscripten `web_build` is outside project scope. Native 7.4.4 runs it fine; chasing its custom Python script/runtime bugs under web is unbounded. General accommodations for older engines (SDK policy, packaging adapters) remain in scope.
 
+### D10. Primary decision metric is time-cost vs. return value — Decided
+Owner does not need every game made playable — there are always other games. `vnm-native` is worth building because it is useful to the owner and potentially to others using this public project, **only if** the implementation effort stays proportionate to that return. Scope is capped accordingly: low-concurrency container slots, per-session containers, no elastic cluster orchestration, and a local-only prototype before any `vnm-api`/`vnm-ui` integration.
+
+### D11. Do not invest in advancing Ren'Py 7.4 web (or upstream web_build) for this project — Decided
+- Owner agreed upstream `web_build` improvements might help the community, but deliver little substantial return to this project.
+- Verified in local SDK 7.4.11 source: `web.rpy` strips videos because 7.4 web runtime has no movie playback path (`video.py` has no `DownloadNeeded`/remote-video support); making 7.4 web play video would require rebuilding the ancient Python 2.7 / pygame_sdl2 / emscripten WASM toolchain. Explicitly not pursued.
+- Prefer targeted overlays (`compatibility.py`) or Ren'Py 8.5 per-game SDK override for cheap web wins; otherwise use native streaming for Linux-capable holdouts.
+
+### D12. Per-session sibling game containers managed by a dedicated supervisor (supersedes P1 for local prototype and MVP direction) — Decided (local prototype)
+- Local prototype and initial MVP direction use **one KasmVNC container per game session**, launched via Docker API by a small `vnm-native` supervisor service. Game containers get their own filesystem namespaces and cgroup limits, mount the game read-only, and receive `--savedir` pointing into a per-user/per-game folder on a shared saves volume.
+- Docker socket is mounted **only** into the supervisor — never into `vnm-api`, and never exposed to the browser. Supervisor port binds to `127.0.0.1` in local mode; browser traffic to KasmVNC is reverse-proxied by the supervisor with upstream Basic Auth injected server-side, so browsers never see container credentials or container IPs.
+- Security hardening note for later production integration (addresses owner concern 3.b.2): Docker socket access is root-equivalent on the host. Before exposing beyond trusted local admin use, restrict Docker API calls via a socket proxy or rootless Docker and re-validate with owner.
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected
@@ -47,6 +64,12 @@ See D2.
 ### R3. Running native game processes inside `vnm-api` or `vnm-builder` — Rejected
 See D6.
 
+### R4. Rebuilding/patching Ren'Py 7.4 WASM toolchain to support video — Rejected
+See D11.
+
+### R5. Offline native play / native-offline-to-web save merging — Rejected (owner never used offline play)
+Native saves are per-user server-side directories. Web and native saves are not expected to merge offline.
+
 ## Proposed defaults (pending owner confirmation during implementation)
 
 - **P1. Process-group kill + read-only container rootfs instead of Docker restart per switch:** supervisor inside `vnm-native` kills the whole process group (`killpg`) on stop/switch and uses per-session tmpfs `HOME`/`TMPDIR`, so switching games does not require Docker socket access to restart the container. Validate no zombie processes in Phase 0.
@@ -54,10 +77,10 @@ See D6.
 - **P3. Native saves in a dedicated bind/volume (`/saves` or `data/native-saves/...`):** keep mapping to VNoctis save metadata so existing backup/export tooling can cover them.
 - **P4. Optional Compose profile for `vnm-native`:** allow deployments that only want `web_build` to skip running `vnm-native`. Owner's deployment will enable it.
 
-## Open questions
+## Open questions (for post-Phase 0 integration, after owner evaluates prototype)
 
-1. **VNoctis auth transport for iframe/WebSocket:** confirm in `services/vnm-ui/src/hooks/useAuth.jsx` and API middleware how JWT is stored/sent today and pick P2 accordingly.
-2. **KasmVNC packaging source:** official KasmVNC release `.deb` packages vs distro packages; verify headless server install without heavy desktop bloat and check KasmVNC audio package requirements (`kasmvncserver_audio` or built-in).
-3. **Save directory semantics:** per-user vs shared native save directory per game (who owns a native save when multiple VNoctis accounts play the same game?). Default proposal: per-user subfolder (`/saves/<userId>/<gameId>`) so users do not overwrite each other's saves — confirm with owner.
-4. **Viewer vs admin permission to launch native sessions:** builds are admin-only; should viewers be allowed to start native-stream sessions (like playing web builds), or admin-only initially?
-5. **Idle disconnect timeout:** default 30 minutes without an attached stream client before supervisor stops the game process? Confirm value during implementation.
+1. **VNoctis auth transport for iframe/WebSocket:** when integrated into `vnm-ui`/`vnm-api`, confirm `useAuth.jsx` JWT storage (localStorage Bearer token) and exchange short-lived stream ticket for an HttpOnly cookie scoped to `/native-stream/` (P2) or use `auth_request` with subrequest header.
+2. ~~KasmVNC packaging source~~ — **resolved for prototype:** official Docker Hub image `kasmweb/core-ubuntu-jammy:1.16.0` works cleanly on Windows Docker Desktop; reuse for Linux server (test on Ubuntu host).
+3. ~~Save directory semantics~~ — **resolved default:** per-user subfolder `/saves/<userId>/<gameId>` via `--savedir`, pre-created and `chown`ed to UID 1000 (`kasm-user`). Confirmed AC writes saves there and reloads them in a fresh container after stop/relaunch.
+4. **Viewer vs admin permission to launch native sessions:** when integrated, builds are admin-only; should viewers be allowed to start native-stream sessions (like playing web builds), or admin-only initially?
+5. **Idle disconnect timeout:** prototype default is 900 s (15 min) with **zero active WebSocket viewers** (`VNM_NATIVE_IDLE_TIMEOUT_SECONDS`). Confirm desired value before server deployment.
