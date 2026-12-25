@@ -11,18 +11,21 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import asynccontextmanager, suppress
+import json
 import logging
+import os
 from pathlib import Path
 import secrets
 import ssl
 import time
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 import httpx
 from pydantic import BaseModel
 import websockets
 
+from bench import BenchStore, compute_cpu_percent, parse_capture_stats_from_logs, runs_to_csv
 from config import settings_from_env
 from sessions import SessionError, SessionManager, basic_auth_header, kasm_http_url, kasm_ws_url
 
@@ -46,6 +49,9 @@ async def lifespan(app: FastAPI):
     manager = SessionManager(settings)
     app.state.settings = settings
     app.state.manager = manager
+    app.state.bench_store = None
+    with suppress(Exception):
+        _get_bench_store()
     try:
         await manager.startup()
     except Exception as exc:
@@ -101,6 +107,7 @@ class CreateSessionBody(BaseModel):
     resolution: str | None = None
     mode: str | None = None
     bitrateMbps: float | None = None
+    gameFps: int | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -114,6 +121,16 @@ async def audio_worklet_js():
     path = STATIC_DIR / "audio-worklet.js"
     return HTMLResponse(
         path.read_text(encoding="utf-8"),
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/bench.js", include_in_schema=False)
+async def bench_js():
+    path = STATIC_DIR / "bench.js"
+    return Response(
+        content=path.read_text(encoding="utf-8"),
         media_type="application/javascript",
         headers={"Cache-Control": "no-store"},
     )
@@ -164,10 +181,167 @@ async def sessions(_=Depends(require_auth)):
 @app.post("/api/sessions")
 async def create_session(body: CreateSessionBody, _=Depends(require_auth)):
     try:
-        session = await app.state.manager.create_session(body.gameId, body.resolution, body.mode, body.bitrateMbps)
+        session = await app.state.manager.create_session(
+            body.gameId, body.resolution, body.mode, body.bitrateMbps, game_fps=body.gameFps
+        )
     except SessionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return session
+
+
+# ── Objective bench suite API (server-side JSON persistence on /bench-data volume) ──
+
+
+def _get_bench_store() -> BenchStore:
+    store = getattr(app.state, "bench_store", None)
+    if store is None:
+        settings = getattr(app.state, "settings", None) or {}
+        root = os.environ.get("VNM_NATIVE_BENCH_DIR", "/bench-data")
+        store = BenchStore(root, max_runs=int(settings.get("bench_max_runs", 300)))
+        app.state.bench_store = store
+    return store
+
+
+async def _collect_case_host_meta(session_id: str | None) -> tuple[dict, int | None]:
+    manager = getattr(app.state, "manager", None)
+    sessions = getattr(manager, "sessions", None)
+    other_sessions = None
+    container_id = None
+    if isinstance(sessions, dict):
+        other_sessions = sum(
+            1 for sid, s in sessions.items()
+            if sid != session_id and isinstance(s, dict) and s.get("status") not in ("stopped", "exited")
+        )
+        if session_id and isinstance(sessions.get(session_id), dict):
+            container_id = sessions[session_id].get("containerId")
+    if not container_id or not hasattr(manager, "_docker"):
+        return {}, other_sessions
+
+    def _sync():
+        client = manager._docker()
+        c = client.containers.get(container_id)
+        st = c.stats(stream=False)
+        cpu = compute_cpu_percent(st)
+        raw = c.logs(tail=200)
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+        out = parse_capture_stats_from_logs(text)
+        if cpu is not None:
+            out["containerCpuPctAvg"] = cpu
+        return out
+
+    try:
+        health = await asyncio.wait_for(asyncio.to_thread(_sync), timeout=5.0)
+        return health, other_sessions
+    except Exception as exc:
+        logger.debug("Bench host stats collection skipped: %s", exc)
+        return {}, other_sessions
+
+
+@app.get("/api/bench/runs")
+async def bench_list_runs(limit: int = 200, gameId: str | None = None, pinned: bool | None = None, _=Depends(require_auth)):
+    store = _get_bench_store()
+    return {"items": store.list_summaries(limit=limit, game_id=gameId, pinned=pinned), "maxRuns": store.max_runs}
+
+
+@app.post("/api/bench/runs")
+async def bench_create_run(body: dict | None = Body(None), _=Depends(require_auth)):
+    return _get_bench_store().create_run(body or {})
+
+
+@app.post("/api/bench/runs/import")
+async def bench_import_runs(body=Body(...), _=Depends(require_auth)):
+    result = _get_bench_store().import_payload(body)
+    if result.get("error"):
+        raise HTTPException(status_code=400, detail=result["error"])
+    return result
+
+
+@app.get("/api/bench/export/all")
+async def bench_export_all(_=Depends(require_auth)):
+    bundle = _get_bench_store().export_bundle()
+    fname = f"vnm-bench-export-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    return Response(
+        content=json.dumps(bundle, ensure_ascii=False),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.get("/api/bench/export.csv")
+async def bench_export_csv_all(ids: str | None = None, _=Depends(require_auth)):
+    store = _get_bench_store()
+    runs = list(store.export_bundle()["runs"])
+    if ids:
+        wanted = {x.strip() for x in ids.split(",") if x.strip()}
+        runs = [r for r in runs if r.get("id") in wanted]
+    return Response(
+        content=runs_to_csv(runs),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="vnm-bench-samples.csv"'},
+    )
+
+
+@app.get("/api/bench/runs/{run_id}")
+async def bench_get_run(run_id: str, _=Depends(require_auth)):
+    run = _get_bench_store().get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return run
+
+
+@app.put("/api/bench/runs/{run_id}")
+async def bench_update_run(run_id: str, body: dict = Body(...), _=Depends(require_auth)):
+    run = _get_bench_store().update_run(run_id, body)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return run
+
+
+@app.delete("/api/bench/runs/{run_id}")
+async def bench_delete_run(run_id: str, _=Depends(require_auth)):
+    if not _get_bench_store().delete_run(run_id):
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return {"status": "deleted"}
+
+
+@app.put("/api/bench/runs/{run_id}/cases/{case_id}")
+async def bench_save_case(run_id: str, case_id: str, body: dict = Body(...), _=Depends(require_auth)):
+    store = _get_bench_store()
+    if store.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    if not isinstance(body.get("caseId") if "caseId" in body else case_id, str):
+        raise HTTPException(status_code=400, detail="Invalid caseId.")
+    session_info = body.get("sessionInfo") if isinstance(body.get("sessionInfo"), dict) else {}
+    sid = session_info.get("sessionId")
+    health_extra, other_sessions = await _collect_case_host_meta(sid)
+    saved = store.save_case(run_id, case_id, body, health_extra=health_extra, other_sessions=other_sessions)
+    if saved is None:
+        raise HTTPException(status_code=400, detail="Invalid case payload.")
+    return {"case": saved, "caseCount": len(store.get_run(run_id)["cases"])}
+
+
+@app.get("/api/bench/runs/{run_id}/export")
+async def bench_export_run(run_id: str, _=Depends(require_auth)):
+    run = _get_bench_store().get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return Response(
+        content=json.dumps(run, ensure_ascii=False, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="vnm-bench-{run_id[:8]}.json"'},
+    )
+
+
+@app.get("/api/bench/runs/{run_id}/export.csv")
+async def bench_export_run_csv(run_id: str, _=Depends(require_auth)):
+    run = _get_bench_store().get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return Response(
+        content=runs_to_csv([run]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="vnm-bench-{run_id[:8]}.csv"'},
+    )
 
 
 @app.post("/api/sessions/{session_id}/stop")
@@ -226,6 +400,7 @@ async def webrtc_signal_proxy(websocket: WebSocket, session_id: str):
     if not adv_ip:
         host_hdr = (websocket.headers.get("host") or "").split(":")[0].strip()
         adv_ip = host_hdr if host_hdr and host_hdr != "localhost" else "127.0.0.1"
+    session["advertiseIp"] = adv_ip
 
     async def browser_to_upstream():
         while True:

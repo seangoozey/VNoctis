@@ -374,3 +374,89 @@ class LibrarySessionTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionFpsAndPortPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_game_fps_per_session_override_and_clamp(self):
+        mgr = SessionManager(base_settings(VNM_NATIVE_MAX_SESSIONS="5"), docker_client=FakeDocker())
+        mgr.seed_status["ac"] = {"status": "ready", "detail": "ok"}
+
+        async def noop_monitor(self, sid):
+            return None
+
+        with patch("sessions.Path") as mock_path, patch("os.makedirs"), patch("os.chown"), patch.object(
+            SessionManager, "_monitor_session", new=noop_monitor
+        ):
+            mock_path.return_value.__truediv__.return_value = mock_path.return_value
+            s60 = await mgr.create_session("ac", "1280x720", "webrtc", 12, game_fps=60)
+            self.assertEqual(s60["gameFps"], 60)
+            self.assertEqual(mgr._docker().containers.last_kwargs["environment"]["GAME_VIDEO_FPS"], "60")
+            s_clamp = await mgr.create_session("ac", "1280x720", "webrtc", 12, game_fps=999)
+            self.assertEqual(s_clamp["gameFps"], 60)
+            s_default = await mgr.create_session("ac")
+            self.assertEqual(s_default["gameFps"], 30)
+
+    def test_parse_udp_port_range_validation(self):
+        from config import parse_udp_port_range
+        self.assertEqual(parse_udp_port_range("40000-40015"), (40000, 40015))
+        self.assertEqual(parse_udp_port_range(" 41000 - 41000 "), (41000, 41000))
+        for bad in ("", None, "abc", "80-20000", "5000-4999", "1024-10000", "40000"):
+            self.assertIsNone(parse_udp_port_range(bad), bad)
+
+    async def test_udp_port_pool_allocation_and_bind_retry(self):
+        docker = FakeDocker()
+        real_run = docker.containers.run
+        calls = []
+
+        def flaky_run(*args, **kwargs):
+            ports = kwargs.get("ports", {})
+            mapped = ports.get("10000/udp", (None, None))[1]
+            calls.append(mapped)
+            if mapped == 40000 and len(calls) == 1:
+                raise RuntimeError("Bind for 0.0.0.0:40000 failed: port is already allocated")
+            return real_run(*args, **kwargs)
+
+        docker.containers.run = flaky_run
+        mgr = SessionManager(base_settings(VNM_NATIVE_MAX_SESSIONS="5", VNM_NATIVE_UDP_PORT_RANGE="40000-40003"), docker_client=docker)
+        mgr.seed_status["ac"] = {"status": "ready", "detail": "ok"}
+
+        async def noop_monitor(self, sid):
+            return None
+
+        with patch("sessions.Path") as mock_path, patch("os.makedirs"), patch("os.chown"), patch.object(
+            SessionManager, "_monitor_session", new=noop_monitor
+        ):
+            mock_path.return_value.__truediv__.return_value = mock_path.return_value
+            s1 = await mgr.create_session("ac")
+            # 40000 collided once -> retried on 40001.
+            self.assertEqual(s1["hostUdpPort"], 40001)
+            self.assertEqual(calls[:2], [40000, 40001])
+            s2 = await mgr.create_session("ac")
+            # 40001 already used by active session s1 -> allocates 40002 (or 40000 if retry used; 40000 in pool, s2 can take 40000).
+            self.assertIn(s2["hostUdpPort"], (40000, 40002))
+            self.assertNotEqual(s2["hostUdpPort"], 40001)
+
+    async def test_bench_fault_env_absent_by_default_and_passed_when_set(self):
+        import os
+        mgr = SessionManager(base_settings(), docker_client=FakeDocker())
+        mgr.seed_status["ac"] = {"status": "ready", "detail": "ok"}
+
+        async def noop_monitor(self, sid):
+            return None
+
+        with patch("sessions.Path") as mock_path, patch("os.makedirs"), patch("os.chown"), patch.object(
+            SessionManager, "_monitor_session", new=noop_monitor
+        ):
+            mock_path.return_value.__truediv__.return_value = mock_path.return_value
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("VNM_BENCH_TEST_LAG_MS", None)
+                os.environ.pop("VNM_BENCH_TEST_DROP_PCT", None)
+                await mgr.create_session("ac")
+                env = mgr._docker().containers.last_kwargs["environment"]
+                self.assertNotIn("VNM_BENCH_TEST_LAG_MS", env)
+                self.assertNotIn("VNM_BENCH_TEST_DROP_PCT", env)
+            with patch.dict(os.environ, {"VNM_BENCH_TEST_LAG_MS": "150", "VNM_BENCH_TEST_DROP_PCT": "40"}):
+                await mgr.create_session("ac")
+                env = mgr._docker().containers.last_kwargs["environment"]
+                self.assertEqual(env["VNM_BENCH_TEST_LAG_MS"], "150")
+                self.assertEqual(env["VNM_BENCH_TEST_DROP_PCT"], "40")

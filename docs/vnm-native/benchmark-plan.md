@@ -1,6 +1,7 @@
-# vnm-native Objective Bench Suite — Plan & Interface Design (Proposal)
+# vnm-native Objective Bench Suite — Plan & Interface Design
 
-Status: **Design only (not implemented).** Planned to live on `feature/vnm-native` (R&D branch, no merge to `main` unless owner approves).
+Status: **Milestone B1 implemented on `feature/vnm-native`** (R&D branch, no merge to `main` unless owner approves). Milestone B2 (`loopRtt` game-loop RTT probe, decision D32) is **not** implemented yet.
+B1 shipped scope: `ping`/`pong` WS control RTT (`wsPing`), deterministic X-window stream tail (`xTail`, with `metricKind` distinguishing `xToVideoCallback` vs `xToCanvasDraw`), stream-health stats (`streamHealth` FPS/bitrate/jitter/decode/freezes/drops + Docker container CPU% and `capture+convert` log stats), multi-case grouping (one game launch per `{resolution, gameFps, bitrateMbps}` group, looping render modes inside it), per-case server persistence on `/bench-data`, timeout-aware summaries (`p95AllCapMs`, `timeoutCount`), run detail with subjective feel tag, History/Compare UI with guarded deltas, JSON + per-sample CSV export, JSON import with content-hash dedupe, localStorage retry queue on failed saves, per-session `gameFps` API override, and optional `VNM_NATIVE_UDP_PORT_RANGE` pool. Test-only `VNM_BENCH_TEST_LAG_MS` / `VNM_BENCH_TEST_DROP_PCT` fault injection validates probe math.
 Scope: **modest** benchmark suite for measuring objective latency/health of the native-stream prototype across **Local loopback**, **Intranet LAN**, and **Remote WAN (via proxy/forward)**, with persisted, exportable results.
 
 ---

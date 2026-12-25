@@ -32,6 +32,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import signal
@@ -684,6 +685,14 @@ class NativeSession:
         self.vgl_compress = os.environ.get("VNM_VGL_COMPRESS", "proxy").strip() or "proxy"
         self.gl_renderer: str | None = None
         self.gl_detail = ""
+        try:
+            self.bench_test_lag_ms = max(0.0, float(os.environ.get("VNM_BENCH_TEST_LAG_MS", "0") or 0))
+        except ValueError:
+            self.bench_test_lag_ms = 0.0
+        try:
+            self.bench_test_drop_pct = max(0.0, min(100.0, float(os.environ.get("VNM_BENCH_TEST_DROP_PCT", "0") or 0)))
+        except ValueError:
+            self.bench_test_drop_pct = 0.0
         self.save_dir = os.environ.get("GAME_SAVE_DIR", "/saves/default/game")
         self.game_dir = os.environ.get("GAME_DIR", "/game") or "/game"
         self.launch_script = os.path.basename(os.environ.get("GAME_LAUNCH_SCRIPT", ""))
@@ -1072,6 +1081,19 @@ class NativeSession:
                     async with send_lock:
                         if not ws.closed:
                             await ws.send_str(json.dumps({"type": "answer", "sdp": pc.localDescription.sdp}))
+                elif mtype == "ping":
+                    # Bench suite lightweight WS round-trip probe: no X paint, immediate echo.
+                    drop_pct = self.bench_test_drop_pct
+                    if drop_pct > 0 and random.random() * 100.0 < drop_pct:
+                        continue
+                    lag_ms = self.bench_test_lag_ms
+                    if lag_ms > 0:
+                        await asyncio.sleep(lag_ms / 1000.0)
+                    async with send_lock:
+                        if not ws.closed:
+                            await ws.send_str(json.dumps({
+                                "type": "pong", "runToken": data.get("runToken"), "seq": data.get("seq"),
+                            }))
                 elif mtype == "tuning":
                     ack = self.apply_tuning(data)
                     async with send_lock:

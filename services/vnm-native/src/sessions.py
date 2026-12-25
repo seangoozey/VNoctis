@@ -20,7 +20,7 @@ import httpx
 
 from docker.types import DeviceRequest
 
-from config import discover_library_games
+from config import discover_library_games, parse_udp_port_range
 logger = logging.getLogger("vnm-native.sessions")
 
 
@@ -308,6 +308,9 @@ class SessionManager:
             "resolution": session["resolution"],
             "mode": session.get("mode", "vnc"),
             "bitrateMbps": session.get("bitrateMbps"),
+            "gameFps": session.get("gameFps"),
+            "hostUdpPort": session.get("hostUdpPort"),
+            "advertiseIp": session.get("advertiseIp"),
             "containerLogTail": session.get("containerLogTail"),
         }
 
@@ -397,6 +400,7 @@ class SessionManager:
         resolution: str | None = None,
         mode: str | None = None,
         bitrate_mbps: float | None = None,
+        game_fps: int | float | None = None,
     ) -> dict:
         entry = next((g for g in self.catalog if g["id"] == game_id), None)
         if entry is None:
@@ -416,6 +420,11 @@ class SessionManager:
         except (TypeError, ValueError):
             bitrate_val = 12.0
         bitrate_bps = int(max(4.0, min(30.0, bitrate_val)) * 1_000_000)
+        try:
+            fps_raw = int(game_fps) if game_fps is not None else int(self.settings.get("game_fps", 30))
+        except (TypeError, ValueError):
+            fps_raw = int(self.settings.get("game_fps", 30))
+        game_fps_used = max(15, min(60, fps_raw))
 
         async with self._lock:
             active_count = sum(1 for s in self.sessions.values() if s["status"] not in ("stopped", "exited"))
@@ -441,7 +450,8 @@ class SessionManager:
             except OSError:
                 pass
 
-            self._stage_fps_overlay(int(self.settings.get("game_fps", 30)))
+            self._stage_fps_overlay(game_fps_used)
+            allocated_host_port: int | None = None
 
             if entry.get("sourceMode") == "library":
                 lib_source = self.settings.get("library_host_path") or self.settings.get("library_volume") or ""
@@ -463,6 +473,7 @@ class SessionManager:
                 }
 
             def _create_and_run():
+                nonlocal allocated_host_port
                 client = self._docker()
                 if mode == "vnc":
                     container_env = {
@@ -478,7 +489,7 @@ class SessionManager:
                         "GAME_SAVE_DIR": save_dir_container,
                         "GAME_RESOLUTION": resolution,
                         "RENPY_SEARCHPATH": "/opt/vnm-config",
-                        "GAME_VIDEO_FPS": str(self.settings.get("game_fps", 30)),
+                        "GAME_VIDEO_FPS": str(game_fps_used),
                         "GAME_AUDIO": "1" if self.settings.get("audio_enabled", True) else "0",
                         "VNM_VIDEO_CAPTURE": self.settings.get("video_capture", "direct"),
                         "VNM_GL_MODE": self.settings.get("gl_mode", "cpu"),
@@ -489,6 +500,11 @@ class SessionManager:
                         "SIGNAL_TOKEN": signal_token,
                         "ICE_UDP_PORT": "10000",
                     }
+                    # Test-only fault injection for bench self-validation (never set in normal deploys).
+                    for bench_fault_key in ("VNM_BENCH_TEST_LAG_MS", "VNM_BENCH_TEST_DROP_PCT"):
+                        fault_val = os.environ.get(bench_fault_key)
+                        if fault_val:
+                            container_env[bench_fault_key] = fault_val
                     if self.settings.get("gpu_enabled") and not self.settings.get("wsl_gpu_libs"):
                         # Native Linux NVIDIA Container Toolkit: default 'compute,utility'
                         # omits OpenGL/EGL graphics libs unless 'graphics' is requested.
@@ -518,16 +534,46 @@ class SessionManager:
                     restart_policy={"Name": "no"},
                 )
                 if mode == "webrtc":
-                    # Publish aiortc's ICE UDP port on configured bind interface (loopback by default).
+                    # Publish aiortc's ICE UDP port on configured bind interface.
+                    # Optional fixed UDP port pool (VNM_NATIVE_UDP_PORT_RANGE) enables router port-forwarding.
                     ice_bind_ip = self.settings.get("ice_bind_ip", "127.0.0.1")
-                    import socket
-                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                        s.bind((ice_bind_ip, 0))
-                        free_port = s.getsockname()[1]
-                    run_kwargs["ports"] = {"10000/udp": (ice_bind_ip, free_port)}
+                    port_range = parse_udp_port_range(self.settings.get("udp_port_range", ""))
                     if self.settings.get("wsl_gpu_libs"):
                         # Windows Docker Desktop (WSL2) driver libs for NVENC preload.
                         run_kwargs["volumes"]["/usr/lib/wsl"] = {"bind": "/usr/lib/wsl", "mode": "ro"}
+                    used_ports = {
+                        s.get("hostUdpPort") for s in self.sessions.values()
+                        if s.get("status") not in ("stopped", "exited") and s.get("hostUdpPort")
+                    }
+                    max_attempts = 32
+                    if port_range:
+                        lo, hi = port_range
+                        candidates = [p for p in range(lo, hi + 1) if p not in used_ports][:max_attempts]
+                        if not candidates:
+                            candidates = list(range(lo, hi + 1))[:max_attempts]
+                    else:
+                        candidates = [None] * 4
+                    last_exc = None
+                    for cand in candidates:
+                        if cand is None:
+                            import socket
+                            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                                s.bind((ice_bind_ip, 0))
+                                cand_port = s.getsockname()[1]
+                        else:
+                            cand_port = cand
+                        run_kwargs["ports"] = {"10000/udp": (ice_bind_ip, cand_port)}
+                        try:
+                            container = client.containers.run(**run_kwargs)
+                            allocated_host_port = cand_port
+                            return container
+                        except Exception as exc:
+                            last_exc = exc
+                            msg = str(exc).lower()
+                            if "port is already allocated" in msg or "address already in use" in msg or "bind for" in msg:
+                                continue
+                            raise
+                    raise last_exc or RuntimeError("No UDP host port available for WebRTC container")
                 return client.containers.run(**run_kwargs)
 
             try:
@@ -552,6 +598,8 @@ class SessionManager:
                 "resolution": resolution,
                 "mode": mode,
                 "bitrateMbps": round(bitrate_bps / 1_000_000, 2),
+                "gameFps": game_fps_used,
+                "hostUdpPort": allocated_host_port,
                 "signalToken": signal_token,
             }
             self.sessions[session_id] = session

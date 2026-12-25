@@ -31,6 +31,7 @@ services:
       - ${VNM_GAMES_HOST_PATH:-${VNM_ROOT}/games}:/library:ro
       - native-saves:/saves
       - config-cache:/vnm-config
+      - bench-data:/bench-data
     environment:
       VNM_NATIVE_LOCAL_TOKEN: ${VNM_NATIVE_LOCAL_TOKEN:-vnm-native-local-dev}
       VNM_NATIVE_BIND: ${VNM_NATIVE_BIND:-0.0.0.0}
@@ -61,6 +62,8 @@ services:
       VNM_NATIVE_IDLE_TIMEOUT_SECONDS: ${VNM_NATIVE_IDLE_TIMEOUT_SECONDS:-900}
       VNM_NATIVE_MEM_LIMIT: ${VNM_NATIVE_MEM_LIMIT:-4g}
       VNM_NATIVE_CPUS: ${VNM_NATIVE_CPUS:-4}
+      VNM_NATIVE_BENCH_MAX_RUNS: ${VNM_NATIVE_BENCH_MAX_RUNS:-300}
+      VNM_NATIVE_UDP_PORT_RANGE: ${VNM_NATIVE_UDP_PORT_RANGE:-}
     networks:
       - native-net
 
@@ -75,3 +78,5 @@ volumes:
     name: vnm-native-server-saves
   config-cache:
     name: vnm-native-server-config
+  bench-data:
+    name: vnm-native-server-bench

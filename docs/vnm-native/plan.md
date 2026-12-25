@@ -1,6 +1,6 @@
 # vnm-native Implementation Plan (Draft)
 
-Status: Local-only Phase 0 prototype in progress on branch `feature/vnm-native` (`services/vnm-native/` + `compose.native-local.yml`). Items marked **[Owner]** were confirmed in discussion; items marked **[Proposed]** are recommended defaults still open to owner adjustment. See `decisions.md` (notably D10 time-cost/return metric, D11 no 7.4 web runtime work, D12 per-session game containers).
+Status: Phase 0 prototype + server GPU (VirtualGL/NVENC) + Milestone B1 objective bench suite implemented on branch `feature/vnm-native` (`services/vnm-native/`, `compose.native-local.yml`, `compose.native-server.yml`). B2 (`loopRtt` game-loop RTT probe) and deeper `vnm-api`/`vnm-ui` integration remain unimplemented. Items marked **[Owner]** were confirmed in discussion; items marked **[Proposed]** are recommended defaults still open to owner adjustment. See `decisions.md` (notably D10 time-cost/return metric, D11 no 7.4 web runtime work, D12 per-session game containers, D32 B1 bench scope).
 
 ## Phase 0 (current): Local-only prototype, browser-tested by owner
 

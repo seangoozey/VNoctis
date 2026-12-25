@@ -380,3 +380,43 @@ So a 31.4 ms X-probe median at 60 fps corresponds to roughly **~70–90 ms input
 - **Default render mode is now `video`** (owner prefers it with working audio after D29). Canvas direct draw remains selectable in Tuning → `Render mode` (reconnects WebRTC on switch). Check Tuning header stamp `(UI 2026-12-25-r4 · videodefault)` to confirm you're on this UI.
 - **Latency micro-optimization paused by owner:** current real hover feel (~80–120 ms class input-to-eye on server) is comfortable enough; chasing 20–40 ms further would require replacing WebRTC media/jitter-buffer transport with custom RTP + WebCodecs or replacing X11 root capture — poor time-to-return for this project. Synthetic Ren'Py benchmark game also judged not worth building (re-measures already-characterized segments with benchmark-game bias).
 - **Capture FPS note for server:** `VNM_NATIVE_GAME_FPS` default stays `30` (clean, stable at 1080p). `60` works well at **720p** on P40 (~61 fps delivered); at 1080p X11 root capture (~16.1 ms wall avg) limits effective delivered fps to ~48.
+
+## Objective Bench Suite — Milestone B1 (2026-12-25, `feature/vnm-native`, D32)
+
+Open the supervisor page and click **Bench suite** (toolbar next to `Rescan games`). Full design is in `docs/vnm-native/benchmark-plan.md`. B1 measures the transport and stream tail objectively without modifying Ren'Py or `aiortc`. (`loopRtt` game-loop RTT is planned for Milestone B2 and is **not** in this build.)
+
+### What it runs
+- **`wsPing`** — WebSocket `ping`/`pong` round trip (`entry.py` replies without touching X). Browser `performance.now()` only. Default 20 samples + 2 warmups, 1,000 ms timeout cap, ~150 ms spacing.
+- **`xTail`** — deterministic X-window black/white probe (the same mechanism as Tuning → `Run stream-latency benchmark`). Default 24 samples, 2,500 ms timeout cap. Saved with an explicit `metricKind`: `xToVideoCallback` (video mode, `requestVideoFrameCallback`) or `xToCanvasDraw` (canvas mode). Compare never mixes `metricKind` values and shows `delta n/a (timeouts/incomplete)` whenever either side had timeouts or missing samples — so a run that silently dropped slow frames cannot look "faster".
+- **`streamHealth` & host load** — decoded FPS, bitrate, jitter buffer delay, decode time, freezes, dropped frames over the probe window, plus container CPU % (`containerCpuPctAvg`) and container `capture+convert` averages from logs (logged every 150 frames, so short cases can show `—`).
+- All raw per-sample arrays are saved verbatim alongside server-computed summaries (`okCount`, `totalCount`, `timeoutCount`, `medianOkMs`, `p90OkMs`, `p95OkMs`, `minMs`, `maxMs`, `p95AllCapMs` where every timeout counts as the timeout cap).
+
+### Presets, matrix grouping, and scenes
+- **Quick** (default): `video` mode, 30 fps, 12 Mbps, 720p + 1080p (2 cases, 2 game launches; uncheck 1080p for a single case). **Extended matrix** exposes canvas mode, 30/60 fps, and 4/12/20 Mbps combinations.
+- Cases are grouped by `{resolution, gameFps, bitrateMbps}`: one game launch per group, and render modes inside the group are tested by reconnecting the bench stream against that same game session.
+- **Pause per session group to choose game scene** is checked by default: during the pause panel, input is forwarded to the game so you can navigate to a specific scene, then click Continue (mouse is parked in a corner and given 2.5 s settle time before probing). Uncheck it to run hands-off on the menu.
+- Bench preview `<video>` is locally muted (so it is silent for you) but keeps the audio receive track active so server audio encoding load is representative.
+- Keep the tab visible during a run: if the tab is hidden mid-case, the partial case is saved as `interrupted` and the runner waits for you to bring it back to the foreground. Each case is saved to disk immediately on completion; completed cases survive a cancel or reload. If a save PUT fails after a retry, results queue in `localStorage` and a sync bar offers **Retry sync**.
+
+### Persistence, retention, History, Compare, export/import
+- Results live in the Docker named volume mounted at `/bench-data` (`vnm-native-server-bench` on server compose, `vnm-native-bench-local` on local compose): `runs/<id>.json` plus `index.json`, atomic writes. Runs still marked `running` after an unclean supervisor restart are reconciled to `interrupted` at startup.
+- Retention default is **300 unpinned runs** (`VNM_NATIVE_BENCH_MAX_RUNS`). Pin runs in History to exempt them from pruning.
+- **History → Compare selected** (check 2–4 runs) compares matching `caseKey` + metric rows with medians, `(ok/total)`, `p95cap`, and color-coded ms deltas when clean and comparable. Run detail supports `feel` (`good`/`ok`/`bad`) + note and raw sample inspection.
+- Exports: full JSON bundle (`/api/bench/export/all`), single run JSON/CSV (`/api/bench/runs/{id}/export[.csv]`), and per-sample CSV (`/api/bench/export.csv?ids=...`, 1 row per sample). JSON import dedupes identical content by hash and gives conflicting-id/different-content runs a fresh `id` with `importedFromId`.
+
+### Per-session game FPS and WAN UDP port pool
+- `POST /api/sessions` accepts optional `gameFps` (clamped 15–60, default `VNM_NATIVE_GAME_FPS`) so a 30 fps and 60 fps run can execute on the same deployment without editing `.env` and recreating containers. The session response also reports `gameFps`, `hostUdpPort`, and `advertiseIp`.
+- By default ICE UDP uses an ephemeral host port bound on `VNM_NATIVE_ICE_BIND_IP` (loopback local, LAN/0.0.0.0 on server), which is fine for local/intranet. For future remote-WAN runs through your router/proxy where you forward a fixed UDP range:
+  1. In server `.env` set e.g. `VNM_NATIVE_UDP_PORT_RANGE=40000-40015` and `VNM_NATIVE_ADVERTISE_IP=<public-or-ddns-ip>`.
+  2. Forward router UDP `40000-40015` to the server's LAN IP.
+  3. Re-run `bash scripts/vnm-native-server.sh up`. Sessions allocate distinct ports from that pool (skipping ports of active sessions, retrying on bind collisions) and SDP host candidates are rewritten to `<advertiseIp>:<hostUdpPort>`.
+  This WAN path is **not yet live-tested from a remote network**.
+
+### Test-only fault injection (never set in normal deploys)
+Setting `VNM_BENCH_TEST_LAG_MS` and/or `VNM_BENCH_TEST_DROP_PCT` on the supervisor container passes them into new game containers, where `ping` replies are delayed/dropped artificially. Used only to validate that the suite's medians and timeout stats respond correctly; leave unset normally.
+
+### B1 verification evidence (Windows Docker Desktop + Chrome via Playwright, 2026-12-25)
+- Unit tests: **38/38 pass** (`python -m unittest discover -s /tests -t /tests` in Linux supervisor image), covering stats math, survivorship-bias fields, store replace/skip/reconcile/pin-prune, import dedupe/self-import/conflict, CSV, API auth & CRUD/export/import, `gameFps` override/clamp, UDP pool allocation/retry, and fault-env gating.
+- Live battery smoke (720p, 30 fps, 12 Mbps, 1 game launch for video+canvas): video `wsPing` median 1.9 ms (10/10), `xTail` 35.5 ms (12/12, `xToVideoCallback`); canvas `wsPing` 1.9 ms (10/10), `xTail` 49.9 ms (12/12, `xToCanvasDraw`). Second video battery produced a clean matching `caseKey` and rendered the Compare table. Subjective feel PUT persisted. CSV/JSON export 200; self-export re-import returned `{"imported":0,"skippedDuplicates":7}`.
+- Fault injection: +150 ms lag → `wsPing` median **153.1 ms** (20/20 ok); +150 ms & 40% drop → median **153.0 ms**, **13/20 ok / 7 timeouts**, `p95AllCapMs` **1000 ms** vs median 153 ms. Clean defaults restored afterwards and **0** game containers left running.
+- **Not tested here:** server Tesla P40 deployment and remote-WAN browser runs — run B1 on the server via `scripts/vnm-native-server.sh up` to collect those baselines.

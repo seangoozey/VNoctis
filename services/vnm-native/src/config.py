@@ -197,6 +197,8 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "game_fps": max(15, min(60, int(source.get("VNM_NATIVE_GAME_FPS", "30")) if str(source.get("VNM_NATIVE_GAME_FPS", "30")).isdigit() else 30)),
         "audio_enabled": source.get("VNM_NATIVE_AUDIO", "1").lower() not in ("0", "false", "no"),
         "video_capture": (lambda v: v if v in ("direct", "ffmpeg") else "direct")(source.get("VNM_VIDEO_CAPTURE", "direct").strip().lower()),
+        "bench_max_runs": max(10, min(5000, int(source.get("VNM_NATIVE_BENCH_MAX_RUNS", "300")) if str(source.get("VNM_NATIVE_BENCH_MAX_RUNS", "300")).isdigit() else 300)),
+        "udp_port_range": (lambda r: f"{r[0]}-{r[1]}" if r else "")(parse_udp_port_range(source.get("VNM_NATIVE_UDP_PORT_RANGE"))),
         "gl_mode": (lambda v: v if v in ("cpu", "vgl") else "cpu")(source.get("VNM_NATIVE_GL_MODE", "cpu").strip().lower()),
         "vgl_display": source.get("VNM_NATIVE_VGL_DISPLAY", "egl0").strip() or "egl0",
         "vgl_compress": source.get("VNM_VGL_COMPRESS", "proxy").strip() or "proxy",
@@ -215,3 +217,21 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "explicit_catalog": explicit_catalog,
         "catalog": validate_catalog(catalog, library_dir or "/library"),
     }
+
+
+def parse_udp_port_range(value: str | None) -> tuple[int, int] | None:
+    """Parse optional fixed host UDP port range 'lo-hi' (1024..65535, span <= 1024)."""
+    text = (value or "").strip()
+    if not text or "-" not in text:
+        return None
+    parts = text.split("-", 1)
+    try:
+        lo = int(parts[0].strip())
+        hi = int(parts[1].strip())
+    except ValueError:
+        return None
+    if not (1024 <= lo <= hi <= 65535):
+        return None
+    if hi - lo + 1 > 1024:
+        return None
+    return (lo, hi)

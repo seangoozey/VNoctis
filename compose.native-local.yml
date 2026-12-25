@@ -44,6 +44,8 @@ services:
       VNM_NATIVE_GPU: ${VNM_NATIVE_GPU:-1}
       VNM_NATIVE_WSL_GPU_LIBS: ${VNM_NATIVE_WSL_GPU_LIBS:-1}
       VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES: ${VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES:-compute,utility,graphics}
+      VNM_NATIVE_BENCH_MAX_RUNS: ${VNM_NATIVE_BENCH_MAX_RUNS:-300}
+      VNM_NATIVE_UDP_PORT_RANGE: ${VNM_NATIVE_UDP_PORT_RANGE:-}
     volumes:
       # Only the supervisor ever talks to Docker; game containers never mount the socket.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -53,6 +55,7 @@ services:
       - game-cache-ac:/game-cache/another-chance
       - native-saves:/saves
       - config-cache:/vnm-config
+      - bench-data:/bench-data
     networks:
       - ingress
       - native-net
@@ -75,3 +78,5 @@ volumes:
     name: vnm-native-saves
   config-cache:
     name: vnm-native-config
+  bench-data:
+    name: vnm-native-bench-local

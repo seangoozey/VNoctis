@@ -84,6 +84,7 @@
       <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
         <span class="muted small" id="libraryInfo"></span>
         <button id="rescanBtn">Rescan games</button>
+        <button id="benchSuiteBtn">Bench suite</button>
       </div>
     </section>
     <section class="grid" id="gamesGrid"></section>
@@ -1239,5 +1240,6 @@
     refresh();
     setInterval(refresh, 2500);
   </script>
+  <script src="/bench.js"></script>
 </body>
 </html>
