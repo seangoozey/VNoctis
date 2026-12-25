@@ -42,6 +42,18 @@ Owner verdict on VNC spike: interface responsive, proof-of-concept functional, b
 - Mouse/wheel/keyboard forwarded as JSON over the signaling WebSocket and injected via X11 XTest (`libX11`/`libXtst` ctypes, letterbox-normalized coordinates).
 - Verified with Playwright on AC: `1280x720` ~30 fps H.264, ~4.9 Mbps on detailed menu art, ~120 kbps Opus audio during menu music, XTest click passed Content Warning and started New Game, `Space` advanced dialogue, reconnect attaches to the same game process and existing `--savedir` saves, 11/11 unit tests pass. Subjectively comparing A/V sync and feel is now with the owner.
 
+## Phase 0c (planned, not started): Latency/sharpness optimization & live tuning bench
+
+Deferred pending owner go-ahead. Full decision record in `decisions.md` D15 (plus D14 for measured root causes).
+
+Summary of next prototype pass once owner approves:
+1. **Zero-buffer NVENC:** `tune=ull`, `zerolatency=1`, `delay=0`, `rc-lookahead=0`, `bf=0` — measured 10/10 input frames emitted immediately vs. 8/10 with `tune=ll` (~67 ms saved). Verify visually for artifacts.
+2. **Styled cursor at local speed (no system cursor, keep custom cursor art):** deliver game cursor bitmap + hotspot (XFixes cursor image or `renpy.config.mouse` export) to browser canvas overlay positioned by local mouse; hide in-video cursor without leaving a double cursor. Must not use generic arrow overlay.
+3. **Adaptive bitrate & network input:** honor RTCP REMB `target_bitrate` via live NVENC `bit_rate` update, small VBV window, avoid IDR bursts (`intra-refresh` or long GOP + PLI keyframes), `spatial-aq` for text. Input over WebRTC DataChannels (`unordered, maxRetransmits=0` for `mousemove`, ordered reliable for clicks/keys) directly inside `RTCPeerConnection` — removes Python supervisor WS relay hop and TCP head-of-line blocking.
+4. **Resolution / text legibility:** 1920×1080 (or client-matched) render target with 1:1 mapping; measure llvmpipe CPU before raising `VNM_NATIVE_GAME_FPS` above 30. Target ~50 ms glass-to-glass (≤100 ms max bar for mini-game click timing).
+5. **Live tuning HUD in player:** sliders/selects for render FPS, capture FPS, bitrate, NVENC quality/AQ knobs, `track.playoutDelayHint` — live without rebuilds; resolution change explicitly marked restart-required. Live stats overlay (fps, Mbps, jitter buffer avg/target, decode ms, drops, RTT) shown next to controls.
+6. **Fullscreen & external link hygiene:** fullscreen wrapper `<div>` (not `<video>` — Chrome pauses video on click in native video fullscreen); intercept external `http(s)` links so they open in host browser or are safely stubbed rather than hanging/crashing container games.
+
 ---
 
 ## Original full-integration draft (kept for reference once prototype is validated)

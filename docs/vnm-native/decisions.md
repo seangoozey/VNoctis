@@ -70,6 +70,34 @@ Owner does not need every game made playable — there are always other games. `
 - Fixes verified: NVENC `h264_nvenc` High profile 12 Mbps (via `get_encoder.__globals__` patch + WSL2 `/usr/lib/wsl/lib` `ctypes` preload, auto-fallback to libx264 ultrafast CRF 20); single active peer per container + hard kill/close-pipe teardown; direct yuv420p single-thread ffmpeg capture; `LP_NUM_THREADS=4`; `RENPY_SEARCHPATH` overlay pacing `Interface.draw_screen` at 30 fps from a tiny supervisor volume (game files untouched); Opus `application="audio"` 160 kbps VBR + native 48 kHz sink.
 - WSL2 GPU OpenGL rendering rejected for local prototype (D3D12 `dri2` screen init fails outside WSLg; would require VirtualGL/WSLg reimplementation). GPU video encode + 30 fps software render for 2D VNs brings container CPU from ~341% to ~190% with zero leaked captures.
 
+### D15. Evaluation gate, latency target, and Tier 1 scope (owner notes — do not build until owner says go) — Decided (notes only)
+Project is still in the **"is it worth it" evaluation phase**. These notes capture requirements and constraints for the next prototype pass, **not** authorization to implement yet.
+
+**Owner UX findings from real browser testing (2026-12-24):**
+- **Chrome fullscreen on `<video>` is broken for play:** Chrome treats native `<video>` fullscreen as video playback — native overlay controls appear, and **clicking the screen pauses the video**. Fix direction (later): fullscreen a wrapper `<div>` stage (`stageDiv.requestFullscreen()`) containing `<video>` + cursor/settings overlays, never `<video>` itself; suppress native controls and any click-to-pause default.
+- **External links in native games (Patreon button in AC main menu):** clicking an external URL button currently does nothing in the container (expected — no desktop browser inside container). Some games may hang, spawn `xdg-open` dialogs (already seen in game stderr), or die when opening external links. Later angle: intercept browser-opening calls (or stub `webbrowser.open`/`xdg-open` safely) and forward `https://`/`http://` URLs to the user's host browser via a supervisor message — never blindly spawn desktop handlers in container. Must be scoped to explicit user clicks to avoid abuse.
+
+**Tier 1 cursor constraint (owner correction to Tier 1.2 — important):**
+- In-game cursors are **styled/custom artwork** in these games and **must be shown**; the OS/system cursor must **not** be shown. A generic arrow HTML overlay is **wrong** (would destroy custom cursor art and risk double cursors).
+- Right direction for zero-latency styled cursor (design note): deliver cursor **shape/image + hotspot** to the browser and render an HTML canvas/SVG cursor at local mouse coordinates (~0 ms), while hiding the in-game/system cursor in the video:
+  - Source options: X11 `XFixesGetCursorImage` (returns RGBA cursor image + position + hotspot when cursor shape changes) or Ren'Py `renpy.config.mouse` definitions (cursor name → image path + hotspot) exported via a tiny helper; send shape bitmap only on cursor change over WS, position follows local browser mouse immediately, with server-position reconciliation when needed. In-video cursor suppression must be verified per game so no double cursor appears. Evaluate after verifying feel is worth keeping.
+
+**Latency target & product context:**
+- **Target: ~50 ms** glass-to-glass (owner: 50 ms is perceivable but close enough not to care). At **100 ms**, mini-games that require clicking moving objects (which do occur inside these Ren'Py games) become annoying. That is the bar for "worth it", measured both on loopback and over network.
+- Owner approved **rest of Tier 1** conceptually: zero-buffer NVENC settings, adaptive bitrate honoring congestion feedback + bounded VBV/bursts, and input via WebRTC DataChannels (unreliable/unordered for mouse position, reliable for clicks/keys).
+
+**Tier 2 resolution / sharpness context:**
+- Owner's display is **4K**; local side-by-side was slightly unfair on artwork (local may be high-res PNG/SVG), **but the point of comparison was font rendering quality** — streamed fonts were blurry/soft. Resolution/client-matching matters mainly for **text legibility**, not raw file size (~600 MB game assets aren't inherently low-res).
+- Target native/matched render resolution (e.g. 1920×1080 or client-matched) with 1:1 pixels to avoid bilinear upscale blur on fonts; measure CPU impact of llvmpipe at higher resolution before committing.
+
+**Required testing capability — live tweakable settings (owner priority):**
+- Owner needs **live speed-vs-quality tuning controls** in the player during testing (no image rebuilds or game restarts between tweaks). Planned debug drawer/HUD (live-adjustable):
+  - Game render target FPS (30/45/60 — pacer reads shared setting live) and capture FPS.
+  - Video bitrate / max bitrate (update NVENC `bit_rate` live without context rebuild) and quality knobs (NVENC `tune` / AQ strength / CRF fallback).
+  - Chrome `RTCRtpReceiver.track.playoutDelayHint` (e.g. `0` for minimum jitter-buffer delay vs. auto) — direct live knob for latency-vs-jitter trade-off.
+  - Resolution selector (restart-required session setting — clearly labeled separately from live knobs).
+  - **Live metrics readout** alongside controls so tweaks are measurable: video fps, actual Mbps, `jitterBufferTargetDelay` & avg `jitterBufferDelay`, decode ms/frame, dropped frames, ICE RTT, audio jitter/buffer. Cursor feel judged by owner side-by-side.
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected
