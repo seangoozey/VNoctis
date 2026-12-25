@@ -196,7 +196,7 @@
     <main>
       <div id="bnPageNew">
         <div class="bn-card">
-          <strong>New benchmark run</strong>
+          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.1</span>
           <div style="margin-top:10px; display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:10px 20px;">
             <div>
               <label style="display:flex; flex-direction:column; align-items:flex-start; gap:4px;">Environment preset
@@ -379,8 +379,13 @@
     if (preset === 'quick') {
       fpsList = [30]; brList = [12]; modes = ['video'];
     } else {
-      fpsList = [...document.querySelectorAll('.bnFpsSel:checked')].map(el => +el.value);
-      brList = [...document.querySelectorAll('.bnBrSel:checked')].map(el => +el.value);
+      fpsList = [];
+      if (document.getElementById('bnFps30').checked) fpsList.push(30);
+      if (document.getElementById('bnFps60').checked) fpsList.push(60);
+      brList = [];
+      if (document.getElementById('bnBr4').checked) brList.push(4);
+      if (document.getElementById('bnBr12').checked) brList.push(12);
+      if (document.getElementById('bnBr20').checked) brList.push(20);
       modes = [];
       if (document.getElementById('bnModeVideo').checked) modes.push('video');
       if (document.getElementById('bnModeCanvas').checked) modes.push('canvas');
@@ -897,6 +902,7 @@
   }
 
   async function startBattery(opts) {
+    opts = opts || {};
     if (runner.active) { alert('A battery is already running.'); return null; }
     await flushSyncQueue();
 
@@ -913,6 +919,7 @@
     } catch { runner.iceServers = []; }
 
     const hz = await measureDisplayRefreshHz();
+    if (!opts.gameId && !document.getElementById('bnGameSelect').options.length) await loadGamesIntoSelect();
     const groups = opts.groups || readMatrixSelection();
     const totalCaseSlots = groups.reduce((n, g) => n + g.modes.length, 0);
 
