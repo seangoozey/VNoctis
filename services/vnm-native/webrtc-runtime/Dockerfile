@@ -10,11 +10,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb xauth x11-utils x11-xserver-utils xdotool wmctrl openbox libxtst6 libx11-6 \
     pulseaudio ffmpeg \
     libgl1 libglx-mesa0 libgl1-mesa-dri libglu1-mesa mesa-utils \
+    libegl1 libegl-mesa0 libglvnd0 libxv1 \
     libasound2 libpulse0 \
     libsdl2-2.0-0 libsdl2-image-2.0-0 libsdl2-mixer-2.0-0 libopenal1 \
     libfreetype6 fontconfig fonts-dejavu-core fonts-liberation \
-    procps tini \
+    procps tini curl ca-certificates \
   && rm -rf /var/lib/apt/lists/*
+
+# VirtualGL for headless GPU OpenGL (EGL back end renders on the NVIDIA GPU and
+# composites uncompressed 'proxy' frames into Xvfb). Pinned version + SHA256.
+ARG VIRTUALGL_VERSION=3.1.5
+ARG VIRTUALGL_DEB_SHA256=df3f7788ce41b182a47c0d298e5cd6d2d63579522cb41825970b7726e825485e
+RUN curl -fsSL "https://github.com/VirtualGL/virtualgl/releases/download/${VIRTUALGL_VERSION}/virtualgl_${VIRTUALGL_VERSION}_amd64.deb" -o /tmp/virtualgl.deb \
+  && echo "${VIRTUALGL_DEB_SHA256}  /tmp/virtualgl.deb" | sha256sum -c - \
+  && { dpkg -i /tmp/virtualgl.deb || { apt-get update && apt-get -f install -y --no-install-recommends; }; } \
+  && rm -f /tmp/virtualgl.deb \
+  && rm -rf /var/lib/apt/lists/* \
+  && test -x /opt/VirtualGL/bin/vglrun
 
 RUN pip install --no-cache-dir aiortc==1.18.0 numpy==2.2.1 aiohttp==3.11.11
 

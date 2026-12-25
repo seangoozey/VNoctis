@@ -1,12 +1,13 @@
 """In-container native game launcher + WebRTC (H.264 video / Opus audio) server.
 
-Runs Xvfb (Mesa/llvmpipe OpenGL), Openbox, PulseAudio (48 kHz null sink), and the
-game's native Linux binary. Exposes a health endpoint and an authenticated WS
-signaling endpoint (non-trickle SDP offer/answer, XTest input on the ordered WS
-channel, and safe live render-FPS tuning via an interval file).
+Runs Xvfb (Mesa/llvmpipe OpenGL, or VirtualGL EGL GPU rendering composited into
+Xvfb when VNM_GL_MODE=vgl), Openbox, PulseAudio (48 kHz null sink), and the game's
+native Linux binary. Exposes a health endpoint and an authenticated WS signaling
+endpoint (non-trickle SDP offer/answer, XTest input on the ordered WS channel, and
+safe live render-FPS tuning via an interval file).
 
-Video: ffmpeg x11grab pipe at fixed capture FPS (blocking read paces recv() and
-backpressures naturally) -> hardware NVENC (h264_nvenc, zero lookahead buffer,
+Video: direct X11 XGetSubImage capture by default (VNM_VIDEO_CAPTURE=direct, with
+ffmpeg x11grab fallback/option) -> hardware NVENC (h264_nvenc, zero lookahead buffer,
 forced-idr so PLI/context-start keyframes are true IDRs with in-band SPS/PPS).
 Bitrate is FIXED for the lifetime of an encoder context: never rebuilt on REMB
 estimates (resetting NVENC without IDR was the root cause of 8-12 s decoder freezes).
@@ -32,6 +33,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 
@@ -664,7 +666,14 @@ class NativeSession:
     def __init__(self):
         self.width, self.height = parse_resolution(os.environ.get("GAME_RESOLUTION", "1280x720"))
         self.game_fps = int(os.environ.get("GAME_VIDEO_FPS", "30"))
-        self.capture_mode = os.environ.get("VNM_VIDEO_CAPTURE", "ffmpeg")
+        self.capture_mode = os.environ.get("VNM_VIDEO_CAPTURE", "direct")
+        self.gl_mode = os.environ.get("VNM_GL_MODE", "cpu").strip().lower()
+        if self.gl_mode not in ("cpu", "vgl"):
+            self.gl_mode = "cpu"
+        self.vgl_display = os.environ.get("VNM_VGL_DISPLAY", "egl0").strip() or "egl0"
+        self.vgl_compress = os.environ.get("VNM_VGL_COMPRESS", "proxy").strip() or "proxy"
+        self.gl_renderer: str | None = None
+        self.gl_detail = ""
         self.save_dir = os.environ.get("GAME_SAVE_DIR", "/saves/default/game")
         self.game_dir = os.environ.get("GAME_DIR", "/game") or "/game"
         self.launch_script = os.path.basename(os.environ.get("GAME_LAUNCH_SCRIPT", ""))
@@ -700,6 +709,75 @@ class NativeSession:
             "HOME": os.environ.get("HOME", "/home/gameuser"),
             "PULSE_RUNTIME_PATH": f"/tmp/pulse-{os.getuid()}",
         }
+
+    def _vgl_env(self, base_env: dict) -> dict:
+        venv = {
+            **base_env,
+            "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+            "VGL_LOGO": "0",
+            "VGL_COMPRESS": self.vgl_compress,
+        }
+        nvidia_egl = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+        if os.path.exists(nvidia_egl):
+            venv["__EGL_VENDOR_LIBRARY_FILENAMES"] = nvidia_egl
+        return venv
+
+    async def _glx_renderer_for_env(self, gl_env: dict, timeout: float = 15.0) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            "glxinfo", "-B", env=gl_env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return -1, "", "glxinfo timed out"
+        text = out.decode("utf-8", errors="replace")
+        m = re.search(r"OpenGL renderer string:\s*(.+)", text)
+        renderer = m.group(1).strip() if m else ""
+        tail = " | ".join(line.strip() for line in text.splitlines() if line.strip())[-500:]
+        return (proc.returncode or 0), renderer, tail
+
+    async def _probe_gpu_gl(self) -> bool:
+        vglrun = "/opt/VirtualGL/bin/vglrun"
+        if not os.path.isfile(vglrun):
+            vglrun = shutil.which("vglrun") or ""
+        if not vglrun:
+            self.gl_detail = "vglrun not installed in image; using CPU OpenGL"
+            logger.warning("GL mode vgl requested but %s", self.gl_detail)
+            return False
+        venv = self._vgl_env(self._env())
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                vglrun, "-d", self.vgl_display, "-c", self.vgl_compress, "glxinfo", "-B",
+                env=venv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                self.gl_detail = f"vglrun glxinfo timed out after 20s (-d {self.vgl_display}); using CPU OpenGL"
+                logger.warning("GPU OpenGL probe timed out (-d %s)", self.vgl_display)
+                return False
+            text = out.decode("utf-8", errors="replace")
+            m = re.search(r"OpenGL renderer string:\s*(.+)", text)
+            renderer = m.group(1).strip() if m else ""
+            sw = ("llvmpipe", "softpipe", "swrast", "software rasterizer")
+            if proc.returncode == 0 and renderer and not any(s in renderer.lower() for s in sw):
+                self.gl_renderer = renderer
+                self.gl_detail = f"VirtualGL -d {self.vgl_display} -c {self.vgl_compress}"
+                logger.info("GPU OpenGL active via VirtualGL: renderer=%s display=%s", renderer, self.vgl_display)
+                return True
+            tail = " | ".join(line.strip() for line in text.splitlines() if line.strip())[-700:]
+            self.gl_detail = f"CPU OpenGL fallback (vglrun -d {self.vgl_display} probe rc={proc.returncode}, renderer={renderer or 'none'})"
+            logger.warning("GPU OpenGL probe not usable, falling back to CPU OpenGL: %s || %s", self.gl_detail, tail)
+            return False
+        except Exception as exc:
+            self.gl_detail = f"GPU GL probe exception, using CPU OpenGL: {exc}"
+            logger.warning("GPU OpenGL probe failed (%s), falling back to CPU OpenGL", exc)
+            return False
 
     async def start_stack(self):
         Path(self.save_dir).mkdir(parents=True, exist_ok=True)
@@ -754,7 +832,20 @@ class NativeSession:
         )
         self.children.append(wm)
 
-        # 4. Native game process.
+        # 4. OpenGL renderer selection (GPU via VirtualGL EGL backend, else CPU llvmpipe).
+        use_vgl = False
+        if self.gl_mode == "vgl":
+            use_vgl = await self._probe_gpu_gl()
+        if not use_vgl:
+            try:
+                _rc, cpu_renderer, _tail = await self._glx_renderer_for_env(env, timeout=10)
+                self.gl_renderer = cpu_renderer or "unknown (CPU)"
+            except Exception:
+                self.gl_renderer = "unknown (CPU)"
+            if self.gl_mode == "cpu":
+                self.gl_detail = "CPU OpenGL (gl_mode=cpu)"
+
+        # 5. Native game process.
         script_path = Path(self.game_dir) / self.launch_script
         log_file = open("/tmp/vnm-game.log", "wb")
         game_env = {
@@ -778,8 +869,15 @@ class NativeSession:
             log_file.close()
             Path("/tmp/vnm-game-exit-code").write_text("3")
         else:
+            game_cmd = [str(script_path), "--savedir", self.save_dir]
+            if use_vgl:
+                vglrun = "/opt/VirtualGL/bin/vglrun"
+                if not os.path.isfile(vglrun):
+                    vglrun = shutil.which("vglrun") or vglrun
+                game_env = self._vgl_env(game_env)
+                game_cmd = [vglrun, "-d", self.vgl_display, "-c", self.vgl_compress, *game_cmd]
             self.game_proc = await asyncio.create_subprocess_exec(
-                str(script_path), "--savedir", self.save_dir,
+                *game_cmd,
                 cwd=self.game_dir, env=game_env, stdout=log_file, stderr=asyncio.subprocess.STDOUT,
             )
             asyncio.create_task(self._watch_game(self.game_proc))
@@ -947,6 +1045,8 @@ class NativeSession:
                         "height": self.height,
                         "fps": self.game_fps,
                         "captureMode": self.capture_mode,
+                        "glRenderer": self.gl_renderer,
+                        "glDetail": self.gl_detail,
                         "bitrateMbps": round(VIDEO_BITRATE / 1_000_000, 2),
                     }))
             async for msg in ws:
@@ -1095,6 +1195,8 @@ async def healthz(request: web.Request) -> web.Response:
     return web.json_response({
         "ok": session_state.ready,
         "resolution": f"{session_state.width}x{session_state.height}",
+        "glRenderer": session_state.gl_renderer,
+        "glDetail": session_state.gl_detail,
         "gameExitCode": Path("/tmp/vnm-game-exit-code").read_text().strip() if Path("/tmp/vnm-game-exit-code").exists() else None,
     })
 

@@ -99,6 +99,10 @@ Key implementation details (all hard-won from local testing):
 | `VNM_NATIVE_GPU` | `1` in local compose (`0` in code) | Pass GPU to WebRTC containers (`DeviceRequest` `--gpus all` equivalent); NVENC auto-detected at runtime |
 | `VNM_NATIVE_WSL_GPU_LIBS` | `1` in local compose (`0` in code) | Bind `/usr/lib/wsl` read-only for Windows Docker Desktop (WSL2) NVENC libs. Set `0` on native Linux servers |
 | `VNM_NATIVE_GAME_FPS` | `30` | Target game render pacing via overlay (also sets capture `GAME_VIDEO_FPS`) |
+| `VNM_VIDEO_CAPTURE` | `direct` | Video capture backend: `direct` (in-process X11 `XGetSubImage`) or `ffmpeg` (`x11grab` pipe) |
+| `VNM_NATIVE_GL_MODE` | `cpu` local / `vgl` server | `cpu` runs game OpenGL on Mesa `llvmpipe`; `vgl` probes VirtualGL EGL GPU OpenGL and falls back to `llvmpipe` automatically if not hardware-accelerated |
+| `VNM_NATIVE_VGL_DISPLAY` | `egl0` | VirtualGL 3D target passed to `vglrun -d` (`egl0` EGL device index, or `/dev/dri/cardN`; list valid IDs with `/opt/VirtualGL/bin/eglinfo -e` inside container) |
+| `VNM_VGL_COMPRESS` | `proxy` | VirtualGL image transport to Xvfb: `proxy` = uncompressed X11 transport on local display (no JPEG artifacts/CPU compression cost) |
 
 Adding another local game for testing: mount its folder into the supervisor at `/library/<name>:ro`, add a volume mount for `/game-cache/<id>`, and pass `VNM_NATIVE_GAMES_JSON` (JSON array of `{id, title, launchScript, volume, sourceDir}`). Entries are strictly validated (no path traversal, `.sh` basename only, named volumes only).
 
@@ -285,9 +289,9 @@ Open `http://<server-LAN-IP>:8310/` from a browser on your LAN (or SSH tunnel / 
 - Built-in meter measured on server intranet: 720p X-draw→screen median **152.4 ms** (p90 154.7, WS RTT 1.1 ms, jb 0.1 ms) and 1080p median **166.4 ms** (p90 194, WS RTT 1.6 ms) — ~151–165 ms is pure X-to-browser pipeline tail (network/jitter negligible).
 - **Audio A/V-sync hypothesis tested and ruled out (local A/B, 24 samples each):** disabling audio track (`VNM_NATIVE_AUDIO=0`) did NOT lower X→screen glass-to-glass (`audio ON` runs: medians 152.7 / 201.8 ms; `audio OFF` runs: medians 184.7 / 202.2 ms). Remaining ~150 ms tail lives in x11grab capture/pipe frame alignment + encode/transport/present, and shows ~30–50 ms run-to-run shifts consistent with discrete frame-backlog depth differences (1 frame = 33 ms). Default audio stays ON.
 
-## Direct X11 capture (`XGetSubImage`) vs ffmpeg x11grab pipe (2026-12-25 — default is `ffmpeg`; `direct` opt-in)
+## Direct X11 capture (`XGetSubImage`) vs ffmpeg x11grab pipe (2026-12-25 — default is `direct`; `ffmpeg` opt-in)
 
-`entry.py` supports two video capture backends selectable via `VNM_VIDEO_CAPTURE`. **Default is `ffmpeg` (proven hover feel).** `direct` remains opt-in via `VNM_VIDEO_CAPTURE=direct` (with automatic fallback to `ffmpeg` if `direct` fails at track init). See D23: on owner's P40 server `direct` lowered synthetic probe g2g (152→136 ms at 720p, 166→152 ms at 1080p) **but regressed real menu hover feel on server** from within-tolerance to distinct lag like 1080p. Decision: keep `ffmpeg` default and treat real hover feel, not the synthetic X-draw probe, as the acceptance metric for capture changes.
+`entry.py` supports two video capture backends selectable via `VNM_VIDEO_CAPTURE`. **Default is `direct` (restored in D24 after owner re-test on server);** `VNM_VIDEO_CAPTURE=ffmpeg` selects the `x11grab` pipe (with automatic fallback to `ffmpeg` if `direct` fails at track init). History: D23 had reverted to `ffmpeg` after an earlier `direct` run regressed hover feel on the server, but on re-test `ffmpeg` also felt chonky (720p probe median 184.3 ms) while `direct` measured better (720p median 136 ms, 1080p 152.2 ms), so the owner chose to stick with `direct`. Lesson retained: judge capture changes by real game hover/click feel on the P40 server, not probe numbers alone.
 - `direct` (`DirectX11VideoTrack`): in-process core X11 `XGetSubImage` into one preallocated buffer (`ctypes` libX11), called **on demand** inside `recv()` after fixed-rate pacing sleep (skips missed slots rather than burst-catching up). Converts BGRA → yuv420p via PyAV `reformat` (libswscale — same BT.601 matrix as ffmpeg `x11grab`, verified exact luma values red Y=81, white Y=235, black Y=16). Dedicated single-worker `ThreadPoolExecutor` runs X calls on one thread off the asyncio loop; `stop()` waits for in-flight capture and cleanly frees buffer/image/closes display.
 - Why not XShm: MIT-SHM `XShmAttach` returned `BadAccess` on this Xvfb/container when client called `shmat` before `XShmAttach`, and subsequent `XShmGetImage` failed `BadValue`; core `XGetSubImage` over local UNIX socket was already **5.75 ms median at 720p** and **14.93 ms at 1080p** (capture+convert in isolated benchmark) — well inside a 33 ms frame budget with zero SysV shm complexity. Direct server-side rolling stats in container logs confirm ~5.7–7.6 ms capture+convert avg per 150-frame window.
 
@@ -305,3 +309,30 @@ Open `http://<server-LAN-IP>:8310/` from a browser on your LAN (or SSH tunnel / 
 - Server capture is only ~6 ms and NVENC is 1-in-1-out (zero lookahead verified), so the variable 33 ms plateaus and ~105 ms offset live in **Chrome's WebRTC `<video>` post-jitter-buffer render queue** (frames leave jitter buffer immediately — `jbDelay` ~0.1 ms — then sit in Chrome's renderer queue when its depth ratchets up to 3–4 frames). Reconnecting peer (Reload stream) resets that queue.
 - Cleanup/reconnect verified: reload stream stops and recreates `DirectX11VideoTrack` cleanly with no tracebacks, audio Opus continues, benchmark works after reconnect, probe window unmapped after test, 0 leftover game containers on stop.
 - Unit tests: **21/21 passing**.
+
+## Headless GPU OpenGL rendering on Tesla P40 via VirtualGL (2026-12-25, D24)
+
+**Problem:** with `VNM_NATIVE_GPU=1` and NVENC working, NVENC only handled *encoding*. Game OpenGL rendering still ran on CPU `llvmpipe` inside Xvfb, pinning the session container at its 4-core cgroup cap (~400% CPU in `docker stats`) while `nvidia-smi` showed only the Python NVENC process.
+
+**Solution:** `services/vnm-native/webrtc-runtime/Dockerfile` installs official **VirtualGL 3.1.5** (`virtualgl_3.1.5_amd64.deb`, pinned SHA256 `df3f7788ce41b182a47c0d298e5cd6d2d63579522cb41825970b7726e825485e`). When `VNM_GL_MODE=vgl`:
+1. After Xvfb `:1` starts, `entry.py` runs a pre-flight GL probe with a 20 s timeout: `vglrun -d <VNM_VGL_DISPLAY> -c <VNM_VGL_COMPRESS> glxinfo -B` with `__GLX_VENDOR_LIBRARY_NAME=nvidia` and (if present) `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json`.
+2. The probe result is accepted **only if** `OpenGL renderer string` is present AND does **not** contain `llvmpipe`, `softpipe`, `swrast`, or `software rasterizer`. (Tested locally on WSL: VirtualGL exited `0` while reporting `llvmpipe` — checking exit code alone would falsely claim GPU rendering.)
+3. On success, the game launches via `vglrun -d <vgl_display> -c <compress> <game.sh> --savedir ...` with `DISPLAY=:1` unchanged and `VGL_COMPRESS=proxy` (uncompressed X11 transport into Xvfb — no JPEG loss or compression CPU). The GPU renders into off-screen EGL surfaces on the P40; VirtualGL composites frames into the normal Xvfb window, so **direct X11 capture, XFixes cursor, XTest input, Openbox placement, and saves all work unchanged**. `LD_PRELOAD` set by `vglrun` survives the game's `.sh` wrapper `exec` into the Ren'Py binary (compatible with `no-new-privileges:true`; VirtualGL ships zero setuid binaries).
+4. On any probe failure, timeout, or software renderer, it logs the full probe output and launches the game normally on Xvfb (`llvmpipe`). **GPU GL misconfiguration can never prevent a game from launching.**
+
+**Visibility & verification on the server:**
+- HUD Tuning stats now shows a `GL:` line, e.g. `GL: Tesla P40/PCIe/SSE2` when GPU GL is active, or `GL: llvmpipe (...) [CPU OpenGL fallback (...)]` when fallback engaged. Also exposed as `glRenderer`/`glDetail` in `hello` WS JSON and the container's `/healthz`.
+- While a game is running, `nvidia-smi` on the server should now list a graphics process for the game (in addition to Python NVENC), and `nvidia-smi --query-gpu=utilization.graphics,utilization.encoder --format=csv` shows separate graphics vs NVENC engine utilization. Also check session container CPU in `docker stats` — it should drop well below the `llvmpipe` ~400% cap.
+- Host prerequisites (driver `570.172.08`):
+  - `nvidia-container-toolkit` working (`docker run --rm --entrypoint nvidia-smi --gpus all vnm-native-webrtc:local`).
+  - Full graphics userspace installed on the host for `570.172.08` (not compute-only): verify `ls /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so* /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so*` and `/usr/share/glvnd/egl_vendor.d/10_nvidia.json`. If the container's `probe` fails with EGL errors, run `sudo docker run --rm --entrypoint /opt/VirtualGL/bin/eglinfo --gpus all -e vnm-native-webrtc:local -e` to list EGL devices and adjust `VNM_NATIVE_VGL_DISPLAY` (default `egl0`).
+  - Default container driver capabilities on native Linux are `compute,utility,graphics` (override `VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES`).
+- **Verification status:** Docker build with pinned checksum, `vglrun` execution, probe success/rejection logic, `cpu` default path, and `vgl` fallback end-to-end (game launches, WebRTC connects, HUD `GL:` line, clean stop) were verified locally on Windows Docker Desktop. Actual P40 EGL device rendering **must be verified on the server** (Windows WSL2 has no NVIDIA headless EGL `egl0` device).
+
+**Server commands:**
+```bash
+git fetch origin && git checkout feature/vnm-native && git pull origin feature/vnm-native
+bash scripts/vnm-native-server.sh down   # optional: clear old game containers using previous image
+bash scripts/vnm-native-server.sh up
+```
+Env overrides in `.env` / shell: `VNM_VIDEO_CAPTURE` (default `direct`), `VNM_NATIVE_GL_MODE` (default `vgl` on server compose, `cpu` locally), `VNM_NATIVE_VGL_DISPLAY` (default `egl0`).

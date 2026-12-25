@@ -63,7 +63,7 @@ Work stays on `feature/vnm-native` (no merge to `main` until owner asks). Order:
 2. **Tesla P40 server bring-up** (Linux server, driver `570.172.08`):
    - Prereqs on host: `nvidia-container-toolkit` working for Docker, full graphics userspace for 570.172.08 present (`libGLX_nvidia`, `libEGL_nvidia`), P40 visible via `nvidia-smi`.
    - Set `VNM_NATIVE_GPU=1`, `VNM_NATIVE_WSL_GPU_LIBS=0`, `VNM_NATIVE_BIND=0.0.0.0` on server. Verify `h264_nvenc` is selected (server `hello` in HUD shows encoder).
-   - Replace CPU `llvmpipe` OpenGL rendering with P40 GPU OpenGL: test **VirtualGL (`vglrun` with EGL)** compositing into Xvfb `:1` first (keeps x11grab capture path unchanged), fallback headless NVIDIA Xorg. Measure with built-in responsiveness benchmark + hover A/B before and after at 1080p.
+   - Replace CPU `llvmpipe` OpenGL rendering with P40 GPU OpenGL: **implemented (D24)** — VirtualGL 3.1.5 (`vglrun -d egl0 -c proxy`, EGL back end) compositing into Xvfb `:1`, keeping direct X11 capture/input/cursor unchanged, with `glxinfo -B` software-renderer probe and automatic `llvmpipe` fallback (`gl_mode=vgl` default on server compose, `cpu` locally). `VNM_VIDEO_CAPTURE=direct` default restored (D24). Measure on P40 with built-in responsiveness benchmark + real hover A/B before and after at 720p/1080p; confirm HUD `GL:` line shows Tesla/NVIDIA renderer and `nvidia-smi` lists the game process. Fallback plan if headless EGL fails on P40: headless NVIDIA Xorg `:0` + `vglrun -d :0` (not yet implemented).
 3. Keep 30 fps capture/render default (D19 A/B showed 60 fps not worth it on llvmpipe); re-test on GPU OpenGL only after baseline on P40 is measured.
 
 ---

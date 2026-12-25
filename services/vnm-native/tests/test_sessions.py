@@ -64,8 +64,14 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(s3["audio_enabled"])
         self.assertEqual(s3["lp_threads"], 8)
         self.assertTrue(settings_from_env({})["audio_enabled"])
-        self.assertEqual(settings_from_env({})["video_capture"], "ffmpeg")
-        self.assertEqual(settings_from_env({"VNM_VIDEO_CAPTURE": "direct"})["video_capture"], "direct")
+        self.assertEqual(settings_from_env({})["video_capture"], "direct")
+        self.assertEqual(settings_from_env({"VNM_VIDEO_CAPTURE": "ffmpeg"})["video_capture"], "ffmpeg")
+        self.assertEqual(settings_from_env({"VNM_VIDEO_CAPTURE": "bogus"})["video_capture"], "direct")
+        self.assertEqual(settings_from_env({})["gl_mode"], "cpu")
+        self.assertEqual(settings_from_env({"VNM_NATIVE_GL_MODE": "VGL"})["gl_mode"], "vgl")
+        self.assertEqual(settings_from_env({"VNM_NATIVE_GL_MODE": "bogus"})["gl_mode"], "cpu")
+        self.assertEqual(settings_from_env({})["vgl_display"], "egl0")
+        self.assertEqual(settings_from_env({"VNM_NATIVE_VGL_DISPLAY": "egl1"})["vgl_display"], "egl1")
         self.assertEqual(settings_from_env({"VNM_NATIVE_GAME_FPS": "999"})["game_fps"], 60)
 
 
@@ -171,6 +177,9 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 mock_path.return_value.__truediv__.return_value = mock_path.return_value
                 await mgr.create_session("ac", "1280x720", "webrtc")
                 env = mgr._docker().containers.last_kwargs["environment"]
+                self.assertEqual(env.get("VNM_VIDEO_CAPTURE"), "direct")
+                self.assertEqual(env.get("VNM_GL_MODE"), "cpu")
+                self.assertEqual(env.get("VNM_VGL_DISPLAY"), "egl0")
                 if expect_caps:
                     self.assertEqual(env.get("NVIDIA_DRIVER_CAPABILITIES"), "compute,utility,graphics")
                 else:
