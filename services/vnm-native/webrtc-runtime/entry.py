@@ -492,6 +492,7 @@ class NativeSession:
         self.width, self.height = parse_resolution(os.environ.get("GAME_RESOLUTION", "1280x720"))
         self.game_fps = int(os.environ.get("GAME_VIDEO_FPS", "30"))
         self.save_dir = os.environ.get("GAME_SAVE_DIR", "/saves/default/game")
+        self.game_dir = os.environ.get("GAME_DIR", "/game") or "/game"
         self.launch_script = os.path.basename(os.environ.get("GAME_LAUNCH_SCRIPT", ""))
         self.signal_token = os.environ.get("SIGNAL_TOKEN", "")
         self.game_proc: asyncio.subprocess.Process | None = None
@@ -580,7 +581,7 @@ class NativeSession:
         self.children.append(wm)
 
         # 4. Native game process.
-        script_path = Path("/game") / self.launch_script
+        script_path = Path(self.game_dir) / self.launch_script
         log_file = open("/tmp/vnm-game.log", "wb")
         game_env = {
             **env,
@@ -589,8 +590,15 @@ class NativeSession:
             "PYTHONUNBUFFERED": "1",
             "SDL_VIDEO_CENTERED": "1",
             "LP_NUM_THREADS": os.environ.get("VNM_LP_THREADS", "4"),
-            "RENPY_SEARCHPATH": os.environ.get("RENPY_SEARCHPATH", "/opt/vnm-config"),
         }
+        # Only set RENPY_SEARCHPATH when an overlay dir with .rpy files is present —
+        # pointing Ren'Py at a missing dir crashes os.listdir() in renpy/main.py.
+        search_path = os.environ.get("RENPY_SEARCHPATH", "/opt/vnm-config")
+        try:
+            if search_path and os.path.isdir(search_path) and any(n.endswith(".rpy") for n in os.listdir(search_path)):
+                game_env["RENPY_SEARCHPATH"] = search_path
+        except OSError:
+            pass
         if not script_path.is_file():
             log_file.write(f"Launch script missing: {script_path}\n".encode())
             log_file.close()
@@ -598,7 +606,7 @@ class NativeSession:
         else:
             self.game_proc = await asyncio.create_subprocess_exec(
                 str(script_path), "--savedir", self.save_dir,
-                cwd="/game", env=game_env, stdout=log_file, stderr=asyncio.subprocess.STDOUT,
+                cwd=self.game_dir, env=game_env, stdout=log_file, stderr=asyncio.subprocess.STDOUT,
             )
             asyncio.create_task(self._watch_game(self.game_proc))
             asyncio.create_task(self._place_window())

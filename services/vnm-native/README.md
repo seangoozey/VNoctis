@@ -223,3 +223,58 @@ Config knobs (all optional):
   1. **VirtualGL (`vglrun`) with EGL device display** (`VGL_DISPLAY=egl`, `vglrun -d egl …` or `vglrun` against a headless nvidia X server) rendering 3D on GPU into Pbuffers/EGL surfaces and compositing into Xvfb `:1` (where `x11grab` + NVENC capture). Requires VirtualGL package inside runtime image and NVIDIA EGL/GLX libs from host (`libEGL_nvidia.so.0`, `libGLX_nvidia.so.0`, `libnvidia-glcore.so.570.172.08`).
   2. **Xorg with NVIDIA driver headless** (`:1` running `Xorg` instead of `Xvfb` with `Option "AllowEmptyInitialConfiguration" "True"` and dummy/connected display config) — check whether Tesla + 570.172.08 datacenter driver exposes GLX screens on a displayless card; VirtualGL/EGL is generally more reliable on displayless Teslas.
   - **Host driver package check:** confirm host has the **full graphics userspace** installed for `570.172.08`, not just compute/headless-only packages — check `ls /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0 /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0` and `nvidia-container-toolkit --version`. Also verify container `nvidia-smi` sees P40 and `ffmpeg -encoders | grep nvenc` lists `h264_nvenc`.
+
+## Game library auto-discovery & server stack (2026-12-25, `feature/vnm-native`)
+
+Solves running `vnm-native` on the server where `./test-data/...` does not exist in git and games live in your real games folder (`${VNM_ROOT}/games` used by main `compose.yml`).
+
+### Files
+- **`compose.native-server.yml`** — standalone intranet stack (`name: vnm-native-server`), separate from `vnm-api` / `vnm-builder` / `vnm-ui` and from `compose.native-local.yml`.
+  - Container `vnm-native` published on `${VNM_NATIVE_BIND:-0.0.0.0}:${VNM_NATIVE_PORT:-8310}:8080` (LAN-reachable by default for early intranet R&D; set `VNM_NATIVE_BIND=127.0.0.1` to restrict).
+  - Mounts `${VNM_GAMES_HOST_PATH:-${VNM_ROOT}/games}` read-only at `/library` on supervisor, plus docker.sock, named save volume `vnm-native-server-saves`, and overlay volume `vnm-native-server-config`.
+  - Dedicated bridge network `vnm-native-server-net` (non-internal so UDP ICE port publishes work) and project label `vnm-native-server`. Orphan cleanup on startup only removes containers labeled `vnm.native.project=vnm-native-server` — never main VNoctis containers or the local PC prototype.
+  - GPU defaults for Linux server: `VNM_NATIVE_GPU=1`, `VNM_NATIVE_WSL_GPU_LIBS=0`, `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`.
+- **`scripts/vnm-native-server.sh`** — convenience wrapper (`up` default, `build`, `status`, `logs`, `down`).
+  - Reads specific keys (`VNM_ROOT`, `VNM_GAMES_HOST_PATH`, `VNM_NATIVE_PORT`, `VNM_NATIVE_LOCAL_TOKEN`) from `.env` without shell-sourcing the whole file.
+  - Resolves games host folder to an **absolute path** and exports `VNM_GAMES_HOST_PATH` so child game containers (spawned by supervisor through Docker API) mount the exact host path.
+  - `down` stops/removes **all running game containers with label `vnm.native.project=vnm-native-server`** first, then runs `docker compose ... down`. Saves volume is preserved.
+
+### How to run on your server
+From the repo checkout on branch `feature/vnm-native` (which already has `.env` containing `VNM_ROOT` for main VNoctis):
+```bash
+git fetch origin
+git checkout feature/vnm-native
+git pull origin feature/vnm-native
+
+# Optional: override token (default is vnm-native-local-dev) and/or games path in .env or environment
+# export VNM_NATIVE_LOCAL_TOKEN=some-long-local-token
+# export VNM_GAMES_HOST_PATH=/absolute/path/to/games   # defaults to ${VNM_ROOT}/games
+
+./scripts/vnm-native-server.sh up
+./scripts/vnm-native-server.sh status
+# Later teardown (removes all native game containers + supervisor):
+./scripts/vnm-native-server.sh down
+```
+Open `http://<server-LAN-IP>:8310/` from a browser on your LAN (or SSH tunnel / your local HTTPS reverse proxy — note WebRTC UDP media uses direct host UDP ports published on `VNM_NATIVE_ICE_BIND_IP` `0.0.0.0`, so ICE candidates must be reachable from client browser; on flat LAN direct HTTP URL to server LAN IP works out of the box).
+
+### Auto-discovery rules & direct read-only mounts
+- Scans immediate subfolders of `/library` for a `*.sh` launcher **AND** a Ren'Py Linux runtime marker (`renpy/` directory or `lib/linux-x86_64`, `lib/linux-i686`, `lib/linux`).
+- **Windows-only PC builds** (folders with `.exe` but no Linux `.sh` or runtime dir) are excluded automatically — a Linux container cannot run a Windows-only build. Top status line shows `N folders · M with Linux runtime`.
+- **Prefers** the `.sh` whose stem matches a binary in `lib/linux-x86_64/` (e.g. `AnotherChance.sh` ↔ `lib/linux-x86_64/AnotherChance`), then folder-name match, then shortest name.
+- **No staging copy:** library-mode games set `seed.status = ready` after verifying the script exists (`detail: "Direct read-only library mount (no copy)"`). Game containers mount the library root read-only at `/library:ro` (same path as supervisor) and run with `GAME_DIR=/library/<folder>` and `cwd=GAME_DIR`. Saves write only to `/saves/local-user/<game-id>` on the saves volume. No multi-GB `copytree` and no per-game named volume.
+- **Rescan without restart:** click **Rescan games** in UI or `POST /api/games/rescan` (auth required). `/api/games` also returns `library` diagnostic info (`dir`, `exists`, `visibleFolders`, `linuxGamesFound`, `hostPath`) shown in the UI top bar — check this first if `Library dir ... NOT visible to supervisor` appears.
+- Explicit `VNM_NATIVE_GAMES_JSON` entries with per-game `volume` still work (merged with discovered ones when JSON is set explicitly) and keep the original copy-to-volume behavior.
+
+### Runtime robustness fix (`entry.py`)
+- Added `GAME_DIR` env (default `/game`) used for `script_path` and `cwd`.
+- `RENPY_SEARCHPATH` is now set **only if the directory exists AND contains `.rpy` files**. Previously pointing Ren'Py at a missing `/opt/vnm-config` crashed immediately with `OSError: [Errno 2] No such file or directory` in `renpy/main.py` `os.listdir`. Tested AC running from a completely read-only `/game` mount with **no** `/opt/vnm-config` mount — ran cleanly to Content Warning.
+
+### Tesla P40 server expectations (before headless GPU OpenGL step)
+- **NVENC encode:** expected to engage on P40 (`VNM_NATIVE_GPU=1` passes `DeviceRequest(count=-1, capabilities=[["gpu"]])`, equivalent to `docker run --gpus all`; runtime `entry.py` probes `h264_nvenc`). HUD stats line shows `h264_nvenc` vs `libx264` (from server `hello` message). To verify toolkit GPU visibility on server: `docker run --rm --gpus all vnm-native-webrtc:local nvidia-smi` (note image's default entrypoint runs the server; override with `--entrypoint nvidia-smi` and drop command: `docker run --rm --entrypoint nvidia-smi --gpus all vnm-native-webrtc:local`).
+- **Game OpenGL rendering is STILL CPU `llvmpipe` for now:** `entry.py` starts `Xvfb` + Mesa software GL. On server CPU (likely more/faster cores than WSL2 budget) software GL may already feel decent, and NVENC encode is offloaded to P40, but replacing `llvmpipe` with real P40 OpenGL (VirtualGL/EGL or headless NVIDIA Xorg) is the next R&D step for 1080p responsiveness.
+- For NVIDIA Container Toolkit to pass OpenGL/EGL driver libs into containers on Linux, host must have full graphics userspace for `570.172.08` (`libGLX_nvidia.so.0`, `libEGL_nvidia.so.0`) and `nvidia-container-toolkit` installed/configured.
+
+### Verification of this feature (local Docker Desktop, isolated port 8311, `test-data`)
+- 20/20 unit tests pass in Linux supervisor image (includes library discovery filtering, validation safety, library-mode child container volume/env assertions, `NVIDIA_DRIVER_CAPABILITIES` rules, LAN config).
+- Ran `./scripts/vnm-native-server.sh up` against `test-data`: `/library` mounted read-only on supervisor; AC (`anotherchance-v1-69-pc`) discovered and marked ready with **no copy**; UI Launch button spawned game container mounting host library at `/library:ro` (`RW=false` verified via `docker inspect`, **no `/game` staging volume**); WebRTC connected and browser displayed game Content Warning cleanly.
+- `./scripts/vnm-native-server.sh down` removed the running game container, supervisor container, and bridge network while leaving the separate `vnm-native-local` stack untouched.

@@ -1,8 +1,10 @@
 import asyncio
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from config import settings_from_env, validate_catalog
+from config import discover_library_games, settings_from_env, validate_catalog
 from sessions import (
     SessionError,
     SessionManager,
@@ -244,6 +246,90 @@ class LanConfigTests(unittest.TestCase):
         self.assertEqual(s2["ice_bind_ip"], "192.168.1.200")
         self.assertEqual(s2["advertise_ip"], "192.168.1.200")
         self.assertEqual(s2["ice_servers"], [])
+
+
+class LibraryDiscoveryTests(unittest.TestCase):
+    def test_discovers_linux_folders_and_picks_matching_binary_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ac = root / "AnotherChance-v1.69-pc"
+            (ac / "lib" / "linux-x86_64").mkdir(parents=True)
+            (ac / "lib" / "linux-x86_64" / "AnotherChance").write_text("")
+            (ac / "AnotherChance.sh").write_text("#!/bin/sh")
+            (ac / "other-helper.sh").write_text("#!/bin/sh")
+
+            zed = root / "Zed Folder!"
+            (zed / "renpy").mkdir(parents=True)
+            (zed / "LaunchMe.sh").write_text("#!/bin/sh")
+
+            not_renpy = root / "shell-tests"
+            not_renpy.mkdir()
+            (not_renpy / "run-tests.sh").write_text("#!/bin/sh")
+
+            (root / "WindowsOnlyGame").mkdir()
+            (root / "WindowsOnlyGame" / "game.exe").write_text("")
+            hidden = root / ".cache-dir"
+            hidden.mkdir()
+            (hidden / "thing.sh").write_text("#!/bin/sh")
+
+            found = discover_library_games(root)
+            ids = {g["id"] for g in found}
+            self.assertEqual(len(found), 2)
+            self.assertIn("anotherchance-v1-69-pc", {g["id"] for g in found})
+            ac_entry = next(g for g in found if g["launchScript"] == "AnotherChance.sh")
+            self.assertEqual(ac_entry["sourceMode"], "library")
+            self.assertEqual(ac_entry["gameDir"], str(ac))
+            self.assertTrue(ac_entry["hasLinuxLib"])
+            self.assertTrue(ids)
+            self.assertIn("zed-folder", ids)
+            self.assertNotIn("shell-tests", ids)
+            # Every discovered entry passes catalog validation against this root.
+            cleaned = validate_catalog(found, str(root))
+            self.assertEqual(len(cleaned), 2)
+            # Non-library entries still reject unsafe volume / sourceDir specs.
+            self.assertEqual(validate_catalog([{"id": "x", "launchScript": "x.sh", "volume": "bad vol!", "sourceDir": "/etc"}], str(root)), [])
+
+    def test_bad_discovered_source_dir_rejected(self):
+        entry = {"id": "ok", "title": "X", "launchScript": "x.sh", "sourceMode": "library", "sourceDir": "/etc"}
+        self.assertEqual(validate_catalog([entry], "/library"), [])
+
+
+class LibrarySessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_library_session_mounts_library_readonly_without_staging_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp)
+            gdir = lib / "CoolGame"
+            (gdir / "renpy").mkdir(parents=True)
+            (gdir / "CoolGame.sh").write_text("#!/bin/sh")
+
+            settings = base_settings(
+                VNM_NATIVE_LIBRARY_DIR=str(lib),
+                VNM_NATIVE_LIBRARY_HOST_PATH=str(lib),
+            )
+            mgr = SessionManager(settings, docker_client=FakeDocker())
+
+            async def noop_monitor(self, sid):
+                return None
+
+            with patch("os.makedirs"), patch("os.chown"), patch.object(
+                SessionManager, "_stage_fps_overlay"
+            ), patch.object(SessionManager, "_monitor_session", new=noop_monitor):
+                res = await mgr.rescan_library()
+                self.assertEqual(len(res["items"]), 1)
+                game = res["items"][0]
+                self.assertTrue(game["ready"])
+                self.assertEqual(res["library"]["visibleFolders"], 1)
+
+                s = await mgr.create_session(game["id"], "1280x720", "webrtc")
+                self.assertEqual(s["status"], "starting")
+                kw = mgr._docker().containers.last_kwargs
+                vols = kw["volumes"]
+                # Library mounted read-only at /library, NOT /game staging volume.
+                self.assertIn(str(lib), vols)
+                self.assertEqual(vols[str(lib)], {"bind": "/library", "mode": "ro"})
+                self.assertFalse(any(v.get("bind") == "/game" for v in vols.values()))
+                self.assertEqual(kw["environment"]["GAME_DIR"], str(gdir))
+                self.assertEqual(kw["environment"]["GAME_LAUNCH_SCRIPT"], "CoolGame.sh")
 
 
 if __name__ == "__main__":

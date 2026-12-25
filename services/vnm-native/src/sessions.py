@@ -19,6 +19,8 @@ import uuid
 import httpx
 
 from docker.types import DeviceRequest
+
+from config import discover_library_games
 logger = logging.getLogger("vnm-native.sessions")
 
 
@@ -52,6 +54,7 @@ class SessionManager:
         self._docker_client = docker_client
         self.sessions: dict[str, dict] = {}
         self.seed_status: dict[str, dict] = {}
+        self.catalog: list[dict] = list(settings["catalog"])
         self._lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
 
@@ -92,7 +95,11 @@ class SessionManager:
                 logger.warning("Failed removing orphan container %s: %s", orphan.id[:12], exc)
 
     def _all_volumes(self) -> list[str]:
-        return [self.settings["saves_volume"]] + [g["volume"] for g in self.settings["catalog"]]
+        vols = [self.settings["saves_volume"]]
+        for g in self.catalog:
+            if g.get("sourceMode") != "library" and g.get("volume"):
+                vols.append(g["volume"])
+        return list(dict.fromkeys(vols))
 
     def _sync_stop_container(self, container_id: str) -> None:
         client = self._docker()
@@ -149,10 +156,54 @@ class SessionManager:
 
     async def startup(self) -> None:
         await asyncio.to_thread(self._sync_startup)
-        for entry in self.settings["catalog"]:
+        if self.settings.get("library_dir"):
+            await asyncio.to_thread(self._build_catalog)
+        for entry in self.catalog:
             self.seed_status[entry["id"]] = {"status": "pending", "detail": "Queued for staging"}
-        for entry in self.settings["catalog"]:
+        for entry in self.catalog:
             asyncio.create_task(self._seed_game(entry))
+
+    def _build_catalog(self) -> None:
+        entries: list[dict] = []
+        if self.settings.get("library_dir"):
+            entries.extend(discover_library_games(Path(self.settings["library_dir"])))
+        manual = self.settings["catalog"]
+        if not self.settings.get("library_dir") or self.settings.get("explicit_catalog"):
+            for m in manual:
+                if not any(e["id"] == m["id"] for e in entries):
+                    entries.append(m)
+        self.catalog = entries
+
+    async def rescan_library(self) -> dict:
+        await asyncio.to_thread(self._build_catalog)
+        valid_ids = {e["id"] for e in self.catalog}
+        for gid in list(self.seed_status.keys()):
+            if gid not in valid_ids:
+                self.seed_status.pop(gid, None)
+        for entry in self.catalog:
+            if entry.get("sourceMode") == "library":
+                await self._seed_game(entry)
+            elif entry["id"] not in self.seed_status or self.seed_status[entry["id"]].get("status") != "ready":
+                self.seed_status[entry["id"]] = {"status": "pending", "detail": "Queued for staging"}
+                asyncio.create_task(self._seed_game(entry))
+        return {"items": await self.list_games(), "library": self.library_info()}
+
+    def library_info(self) -> dict:
+        lib_dir = self.settings.get("library_dir") or ""
+        info = {
+            "configured": bool(lib_dir),
+            "dir": lib_dir or None,
+            "exists": bool(lib_dir and Path(lib_dir).is_dir()),
+            "hostPath": self.settings.get("library_host_path") or self.settings.get("library_volume") or None,
+            "visibleFolders": 0,
+            "linuxGamesFound": sum(1 for e in self.catalog if e.get("sourceMode") == "library"),
+        }
+        if info["exists"]:
+            try:
+                info["visibleFolders"] = sum(1 for p in Path(lib_dir).iterdir() if p.is_dir() and not p.name.startswith("."))
+            except OSError:
+                pass
+        return info
 
     @staticmethod
     def _ensure_executable_bits(cache_dir: Path) -> None:
@@ -166,6 +217,11 @@ class SessionManager:
                         pass
 
     def _sync_seed(self, entry: dict) -> None:
+        if entry.get("sourceMode") == "library":
+            script = Path(entry["sourceDir"]) / entry["launchScript"]
+            if not script.is_file():
+                raise RuntimeError(f"Library game script missing: {script}")
+            return
         cache_dir = Path("/game-cache") / entry["id"]
         source_dir = Path(entry["sourceDir"])
         marker = cache_dir / ".vnm-seed-v2-complete"
@@ -183,17 +239,19 @@ class SessionManager:
         marker.write_text("ok\n", encoding="utf-8")
 
     async def _seed_game(self, entry: dict) -> None:
-        self.seed_status[entry["id"]] = {"status": "copying", "detail": "Copying game files into named Docker volume…"}
+        detail_ready = "Direct read-only library mount (no copy)" if entry.get("sourceMode") == "library" else "Staged"
+        detail_working = "Checking library mount…" if entry.get("sourceMode") == "library" else "Copying game files into named Docker volume…"
+        self.seed_status[entry["id"]] = {"status": "copying", "detail": detail_working}
         try:
             await asyncio.to_thread(self._sync_seed, entry)
-            self.seed_status[entry["id"]] = {"status": "ready", "detail": "Staged"}
+            self.seed_status[entry["id"]] = {"status": "ready", "detail": detail_ready}
         except Exception as exc:
             logger.exception("Seeding game %s failed", entry["id"])
             self.seed_status[entry["id"]] = {"status": "error", "detail": str(exc)}
 
     async def list_games(self) -> list[dict]:
         result = []
-        for entry in self.settings["catalog"]:
+        for entry in self.catalog:
             seed = self.seed_status.get(entry["id"], {"status": "pending", "detail": "Pending"})
             result.append({
                 "id": entry["id"],
@@ -201,6 +259,7 @@ class SessionManager:
                 "launchScript": entry["launchScript"],
                 "seed": seed,
                 "ready": seed["status"] == "ready",
+                "hasLinuxLib": entry.get("hasLinuxLib"),
             })
         return result
 
@@ -307,7 +366,7 @@ class SessionManager:
         mode: str | None = None,
         bitrate_mbps: float | None = None,
     ) -> dict:
-        entry = next((g for g in self.settings["catalog"] if g["id"] == game_id), None)
+        entry = next((g for g in self.catalog if g["id"] == game_id), None)
         if entry is None:
             raise SessionError("Unknown game.", status_code=404)
         mode = mode or self.settings.get("default_mode", "webrtc")
@@ -352,6 +411,25 @@ class SessionManager:
 
             self._stage_fps_overlay(int(self.settings.get("game_fps", 30)))
 
+            if entry.get("sourceMode") == "library":
+                lib_source = self.settings.get("library_host_path") or self.settings.get("library_volume") or ""
+                if not lib_source:
+                    raise SessionError(
+                        "Library game selected but library host path/volume is not configured on supervisor.",
+                        status_code=500,
+                    )
+                game_volumes = {
+                    lib_source: {"bind": "/library", "mode": "ro"},
+                    self.settings["saves_volume"]: {"bind": "/saves", "mode": "rw"},
+                    self.settings["config_volume"]: {"bind": "/opt/vnm-config", "mode": "rw"},
+                }
+            else:
+                game_volumes = {
+                    entry["volume"]: {"bind": "/game", "mode": "ro"},
+                    self.settings["saves_volume"]: {"bind": "/saves", "mode": "rw"},
+                    self.settings["config_volume"]: {"bind": "/opt/vnm-config", "mode": "rw"},
+                }
+
             def _create_and_run():
                 client = self._docker()
                 if mode == "vnc":
@@ -364,6 +442,7 @@ class SessionManager:
                 else:
                     container_env = {
                         "GAME_LAUNCH_SCRIPT": entry["launchScript"],
+                        "GAME_DIR": entry.get("gameDir", "/game"),
                         "GAME_SAVE_DIR": save_dir_container,
                         "GAME_RESOLUTION": resolution,
                         "RENPY_SEARCHPATH": "/opt/vnm-config",
@@ -383,11 +462,7 @@ class SessionManager:
                     detach=True,
                     name=f"vnm-native-{session_id}",
                     environment=container_env,
-                    volumes={
-                        entry["volume"]: {"bind": "/game", "mode": "ro"},
-                        self.settings["saves_volume"]: {"bind": "/saves", "mode": "rw"},
-                        self.settings["config_volume"]: {"bind": "/opt/vnm-config", "mode": "rw"},
-                    },
+                    volumes=game_volumes,
                     device_requests=(
                         [DeviceRequest(count=-1, capabilities=[["gpu"]])]
                         if mode == "webrtc" and self.settings.get("gpu_enabled") else []

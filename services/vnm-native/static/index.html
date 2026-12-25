@@ -81,7 +81,10 @@
           <option value="vnc">VNC (KasmVNC baseline — for A/B comparison)</option>
         </select>
       </div>
-      <div class="muted small">Same native Linux container, save directory, and loopback auth for both transports.</div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <span class="muted small" id="libraryInfo"></span>
+        <button id="rescanBtn">Rescan games</button>
+      </div>
     </section>
     <section class="grid" id="gamesGrid"></section>
 
@@ -592,8 +595,17 @@
         document.getElementById('globalError').textContent = '';
         knownSessions = data.sessions;
 
+        if (data.library) {
+          const li = data.library;
+          document.getElementById('libraryInfo').textContent = li.configured
+            ? (li.exists ? `Library: ${li.dir} · ${li.visibleFolders} folders · ${li.linuxGamesFound} with Linux runtime (Windows-only folders excluded)` : `Library dir ${li.dir} NOT visible to supervisor!`)
+            : 'Using staged volume catalog';
+        }
+
         const activeCount = data.sessions.filter(s => s.status !== 'stopped' && s.status !== 'exited').length;
-        document.getElementById('gamesGrid').innerHTML = data.items.map(g => `
+        document.getElementById('gamesGrid').innerHTML = data.items.length === 0
+          ? `<div class="card" style="grid-column:1/-1;"><h2>No Linux games discovered yet</h2><p class="muted small">The games library directory is mounted or being scanned. Make sure the server games folder (with subfolders containing a <code>.sh</code> Linux launch script) is mounted into the supervisor at <code>/library</code>, then click <strong>Rescan games</strong>. No files are copied — games mount read-only straight from your library.</p></div>`
+          : data.items.map(g => `
           <div class="card">
             <div style="display:flex; justify-content:space-between; align-items:center;">
               <h2 style="margin:0;">${escapeHtml(g.title)}</h2>
@@ -685,6 +697,7 @@
 
     function openPlayer(id) {
       const s = knownSessions.find(x => x.id === id);
+      if (s && s.resolution) document.getElementById('tgResolution').value = s.resolution;
       if (s && s.bitrateMbps) {
         liveCfg.bitrateMbps = s.bitrateMbps;
         document.getElementById('tgBitrate').value = s.bitrateMbps;
@@ -1026,6 +1039,13 @@
     }
 
     document.getElementById('runBenchBtn').addEventListener('click', () => { runResponsivenessBench(24); });
+    document.getElementById('rescanBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('rescanBtn');
+      btn.disabled = true; btn.textContent = 'Scanning…';
+      try { await api('/api/games/rescan', { method: 'POST', body: '{}' }); await refresh(); }
+      catch (err) { document.getElementById('globalError').textContent = err.message; }
+      finally { btn.disabled = false; btn.textContent = 'Rescan games'; }
+    });
 
     refresh();
     setInterval(refresh, 2500);

@@ -28,10 +28,15 @@ def int_env(name: str, default: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, value))
 
 
-def validate_catalog(entries: list[dict]) -> list[dict]:
+def _is_safe_volume(volume: str) -> bool:
+    return bool(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{1,127}", volume))
+
+
+def validate_catalog(entries: list[dict], library_dir: str = "/library") -> list[dict]:
     """Validate and normalize game catalog entries; reject unsafe mount specs."""
     cleaned: list[dict] = []
     seen: set[str] = set()
+    lib_root = library_dir.rstrip("/") or "/library"
     for item in entries:
         game_id = str(item.get("id", ""))
         if not _SAFE_GAME_ID.match(game_id) or game_id in seen:
@@ -39,10 +44,25 @@ def validate_catalog(entries: list[dict]) -> list[dict]:
         launch_script = Path(str(item.get("launchScript", ""))).name
         if not launch_script.endswith(".sh") or launch_script != item.get("launchScript"):
             continue
-        volume = str(item.get("volume", ""))
-        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{1,127}", volume):
-            continue
         source_dir = str(item.get("sourceDir", ""))
+        if item.get("sourceMode") == "library":
+            # Direct read-only mount from shared library root (no per-game staging volume).
+            if source_dir != lib_root and not source_dir.startswith(lib_root + "/"):
+                continue
+            cleaned.append({
+                "id": game_id,
+                "title": str(item.get("title") or game_id)[:120],
+                "launchScript": launch_script,
+                "volume": "",
+                "sourceDir": source_dir,
+                "gameDir": source_dir,
+                "sourceMode": "library",
+            })
+            seen.add(game_id)
+            continue
+        volume = str(item.get("volume", ""))
+        if not _is_safe_volume(volume):
+            continue
         if not source_dir.startswith("/library"):
             continue
         seen.add(game_id)
@@ -56,6 +76,75 @@ def validate_catalog(entries: list[dict]) -> list[dict]:
     return cleaned
 
 
+def _slugify_game_id(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    slug = slug[:56].strip("-")
+    return slug if slug and _SAFE_GAME_ID.match(slug) else "game"
+
+
+def _choose_launch_script(game_path: Path) -> str | None:
+    scripts = sorted(p for p in game_path.glob("*.sh") if p.is_file() and not p.name.startswith("."))
+    if not scripts:
+        return None
+    bin_dir = game_path / "lib" / "linux-x86_64"
+    if bin_dir.is_dir():
+        matching = [p for p in scripts if (bin_dir / p.stem).exists()]
+        if matching:
+            return sorted(matching, key=lambda p: len(p.name))[0].name
+    norm_folder = re.sub(r"[^a-z0-9]+", "", game_path.name.lower())
+    folder_match = [p for p in scripts if re.sub(r"[^a-z0-9]+", "", p.stem.lower()) == norm_folder]
+    if folder_match:
+        return folder_match[0].name
+    return scripts[0].name
+
+
+def discover_library_games(library_dir: Path) -> list[dict]:
+    """Scan top-level subfolders of library_dir for Linux game launch scripts (*.sh).
+
+    Returns direct-mount catalog entries rooted at library_dir; no file copying.
+    """
+    results: list[dict] = []
+    if not library_dir.is_dir():
+        return results
+    candidates = sorted(
+        (p for p in library_dir.iterdir() if p.is_dir() and not p.name.startswith(".")),
+        key=lambda p: p.name.lower(),
+    )
+    used_ids: set[str] = set()
+    for game_path in candidates:
+        # Only folders that actually ship a Ren'Py Linux runtime (excludes Windows-only
+        # PC builds and arbitrary helper/test script folders).
+        has_linux_runtime = (
+            (game_path / "renpy").is_dir()
+            or any((game_path / "lib" / arch).is_dir() for arch in ("linux-x86_64", "linux-i686", "linux"))
+        )
+        if not has_linux_runtime:
+            continue
+        script = _choose_launch_script(game_path)
+        if not script:
+            continue
+        base_id = _slugify_game_id(game_path.name)
+        gid = base_id
+        n = 2
+        while gid in used_ids:
+            suffix = f"-{n}"
+            gid = base_id[: 56 - len(suffix)] + suffix
+            n += 1
+        used_ids.add(gid)
+        sdir = str(game_path)
+        results.append({
+            "id": gid,
+            "title": game_path.name[:120],
+            "launchScript": script,
+            "volume": "",
+            "sourceDir": sdir,
+            "gameDir": sdir,
+            "sourceMode": "library",
+            "hasLinuxLib": has_linux_runtime,
+        })
+    return results
+
+
 def settings_from_env(env: dict[str, str] | None = None) -> dict:
     source = env if env is not None else dict(os.environ)
     token = source.get("VNM_NATIVE_LOCAL_TOKEN", "vnm-native-local-dev")
@@ -63,6 +152,7 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         token = "vnm-native-local-dev"
     raw_catalog = source.get("VNM_NATIVE_GAMES_JSON")
     catalog = DEFAULT_CATALOG
+    explicit_catalog = bool(raw_catalog and raw_catalog.strip())
     if raw_catalog:
         try:
             parsed = json.loads(raw_catalog)
@@ -70,6 +160,7 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
                 catalog = parsed
         except json.JSONDecodeError:
             pass
+    library_dir = (source.get("VNM_NATIVE_LIBRARY_DIR") or "").strip()
     default_mode = source.get("VNM_NATIVE_STREAM_MODE", "webrtc")
     if default_mode not in ("vnc", "webrtc"):
         default_mode = "webrtc"
@@ -112,5 +203,9 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "cpus": float(source.get("VNM_NATIVE_CPUS", "4"))
             if str(source.get("VNM_NATIVE_CPUS", "4")).replace(".", "", 1).isdigit() else 4.0,
         "default_resolution": source.get("VNM_NATIVE_RESOLUTION", "1280x720"),
-        "catalog": validate_catalog(catalog),
+        "library_dir": library_dir,
+        "library_host_path": (source.get("VNM_NATIVE_LIBRARY_HOST_PATH") or "").strip(),
+        "library_volume": (source.get("VNM_NATIVE_LIBRARY_VOLUME") or "").strip(),
+        "explicit_catalog": explicit_catalog,
+        "catalog": validate_catalog(catalog, library_dir or "/library"),
     }

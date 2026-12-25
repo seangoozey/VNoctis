@@ -144,7 +144,16 @@ async def login(body: LoginBody):
 
 @app.get("/api/games")
 async def games(_=Depends(require_auth)):
-    return {"items": await app.state.manager.list_games(), "sessions": await app.state.manager.list_sessions()}
+    return {
+        "items": await app.state.manager.list_games(),
+        "sessions": await app.state.manager.list_sessions(),
+        "library": app.state.manager.library_info() if hasattr(app.state.manager, "library_info") else None,
+    }
+
+
+@app.post("/api/games/rescan")
+async def rescan_games(_=Depends(require_auth)):
+    return await app.state.manager.rescan_library()
 
 
 @app.get("/api/sessions")

@@ -1,0 +1,71 @@
+# Standalone INTRANET / LAN prototype stack for vnm-native on a Linux server.
+# Completely separate from vnm-api / vnm-builder / vnm-ui (own container name,
+# own bridge network, own named volumes, own orphan-cleanup project label).
+#
+# Games are discovered directly from your existing games directory mounted at
+# /library:ro — NO per-game staging copies are made. Game containers mount the
+# same host games folder read-only and store saves on a separate Docker volume.
+#
+# Recommended usage (builds both runtime + supervisor and resolves paths):
+#   ./scripts/vnm-native-server.sh up
+#
+# Manual equivalent:
+#   VNM_ROOT is read from .env (same variable main compose.yml uses).
+#   Override games folder with VNM_GAMES_HOST_PATH=/absolute/path/to/games.
+#   docker build -t vnm-native-webrtc:local ./services/vnm-native/webrtc-runtime
+#   docker compose -f compose.native-server.yml up -d --build
+
+name: vnm-native-server
+
+services:
+  vnm-native:
+    build: ./services/vnm-native
+    image: vnm-native-supervisor:local
+    container_name: vnm-native
+    restart: unless-stopped
+    ports:
+      # LAN-reachable by default for intranet R&D. Override VNM_NATIVE_BIND=127.0.0.1 to restrict.
+      - "${VNM_NATIVE_BIND:-0.0.0.0}:${VNM_NATIVE_PORT:-8310}:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${VNM_GAMES_HOST_PATH:-${VNM_ROOT}/games}:/library:ro
+      - native-saves:/saves
+      - config-cache:/vnm-config
+    environment:
+      VNM_NATIVE_LOCAL_TOKEN: ${VNM_NATIVE_LOCAL_TOKEN:-vnm-native-local-dev}
+      VNM_NATIVE_BIND: ${VNM_NATIVE_BIND:-0.0.0.0}
+      VNM_NATIVE_ICE_BIND_IP: ${VNM_NATIVE_ICE_BIND_IP:-0.0.0.0}
+      VNM_NATIVE_ADVERTISE_IP: ${VNM_NATIVE_ADVERTISE_IP:-}
+      VNM_NATIVE_ICE_SERVERS: ${VNM_NATIVE_ICE_SERVERS:-}
+      VNM_NATIVE_LIBRARY_DIR: /library
+      VNM_NATIVE_LIBRARY_HOST_PATH: ${VNM_GAMES_HOST_PATH:-${VNM_ROOT}/games}
+      VNM_NATIVE_NETWORK: vnm-native-server-net
+      VNM_NATIVE_PROJECT: vnm-native-server
+      VNM_NATIVE_SAVES_VOLUME: vnm-native-server-saves
+      VNM_NATIVE_CONFIG_VOLUME: vnm-native-server-config
+      VNM_NATIVE_STREAM_MODE: ${VNM_NATIVE_STREAM_MODE:-webrtc}
+      VNM_NATIVE_WEBRTC_IMAGE: ${VNM_NATIVE_WEBRTC_IMAGE:-vnm-native-webrtc:local}
+      VNM_NATIVE_RUNTIME_IMAGE: ${VNM_NATIVE_RUNTIME_IMAGE:-vnm-native-runtime:local}
+      VNM_NATIVE_GPU: ${VNM_NATIVE_GPU:-1}
+      VNM_NATIVE_WSL_GPU_LIBS: "0"
+      VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES: ${VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES:-compute,utility,graphics}
+      VNM_NATIVE_MAX_SESSIONS: ${VNM_NATIVE_MAX_SESSIONS:-2}
+      VNM_NATIVE_GAME_FPS: ${VNM_NATIVE_GAME_FPS:-30}
+      VNM_NATIVE_RESOLUTION: ${VNM_NATIVE_RESOLUTION:-1280x720}
+      VNM_NATIVE_IDLE_TIMEOUT_SECONDS: ${VNM_NATIVE_IDLE_TIMEOUT_SECONDS:-900}
+      VNM_NATIVE_MEM_LIMIT: ${VNM_NATIVE_MEM_LIMIT:-4g}
+      VNM_NATIVE_CPUS: ${VNM_NATIVE_CPUS:-4}
+    networks:
+      - native-net
+
+networks:
+  native-net:
+    name: vnm-native-server-net
+    driver: bridge
+    internal: false
+
+volumes:
+  native-saves:
+    name: vnm-native-server-saves
+  config-cache:
+    name: vnm-native-server-config
