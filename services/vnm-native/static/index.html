@@ -120,7 +120,7 @@
 
       <div id="tuningPanel" class="hidden">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <strong>Live stream tuning</strong>
+          <strong>Live stream tuning <span style="font-weight:normal; font-size:11px; opacity:.75;">(UI 2026-12-25-r2 · audio+realhover)</span></strong>
           <button id="closeTuningBtn" style="padding:2px 8px;">×</button>
         </div>
         <label>Game render FPS cap <span><span id="tgGameFpsVal">30</span> <input type="range" id="tgGameFps" min="15" max="60" value="30"></span></label>
@@ -497,9 +497,11 @@
       rtcMediaStream = mediaStream;
       rtcAudioStream = audioStream;
       pc.ontrack = e => {
+        // mediaStream carries all tracks for <video> mode (video+audio needed for playback & A/V sync);
+        // audioStream carries audio tracks for canvas mode's dedicated <audio> element.
+        if (!mediaStream.getTracks().includes(e.track)) mediaStream.addTrack(e.track);
         if (e.track.kind === 'video') {
           rtcVideoTrack = e.track;
-          if (!mediaStream.getTracks().includes(e.track)) mediaStream.addTrack(e.track);
           if (liveCfg.renderMode === 'canvas' && supportsDirectCanvas) {
             if (startCanvasRender(e.track)) {
               video.srcObject = null;

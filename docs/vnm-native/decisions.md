@@ -261,6 +261,16 @@ Bounded A/B run on Windows Docker Desktop + Chrome (AC main menu after CW, fresh
   - Verified locally via Playwright on AC Chapter Select (`nx 0.09, ny 0.615`) and New Game (`ny 0.548`): 5/5 legs each, cursor position and explicit coords both work, clean stop with 0 leftover containers. Pure frontend change in `static/index.html` (supervisor serves it; game runtime unchanged).
 - Branch stays `feature/vnm-native` (no merge).
 
+### D29. Video-mode audio track routing bug fix (caused silent `<video>` AND altered `<video>` A/V pacing) (2026-12-25) — Decided for R&D
+- **Owner report:** on server, 1080p felt "definitely more responsive on video mode than on canvas mode, but the audio drops out, so maybe that's why". Also owner did not see the `Measure Real Hover Response` button and noted canvas `drawImage` hook still counts ~48 fps max at 1080p.
+- **Bug found in D25/D26 canvas audio refactor:** `pc.ontrack` added video tracks to `mediaStream` (used by `<video>` in Video mode) and audio tracks ONLY to `audioStream` (used by `<audio id="rtcAudio">` in Canvas mode). In Video mode `<video>`'s `srcObject` (`mediaStream`) therefore had **0 audio tracks** → audio dropped out in Video mode, AND Chrome's `<video>` played with **no audio track for A/V sync** (which can change Chrome's `<video>` presentation behavior — confounding Video vs Canvas comparisons!).
+- **Fix:** `pc.ontrack` now adds every incoming track to `mediaStream` and audio tracks to `audioStream`. Verified in Chrome via Playwright switching Canvas → Video → Canvas through the Tuning `#tgRenderMode` select:
+  - Canvas: `<video>` `srcObject === null`, muted, hidden; `#rtcAudio` has **1 audio track**, `paused=false`, `muted=false`.
+  - Video: `<video>` has **1 video + 1 audio track**, `muted=false`, `paused=false`, visible; `#rtcAudio` paused with `srcObject=null`, muted (no double audio).
+  - Canvas again: restored 1 audio track on `#rtcAudio`. Clean stop with 0 leftover game containers.
+- **Why button was missing on server + prevention:** `/` already sends `Cache-Control: no-store`, so missing button meant server supervisor container was still running an older image (pre-`d001680`, e.g. supervisor never rebuilt or compose reused old image). Added explicit `docker build -t vnm-native-supervisor:local ./services/vnm-native` to `scripts/vnm-native-server.sh` `up` before compose up, and added a visible build stamp in Tuning header: **`(UI 2026-12-25-r2 · audio+realhover)`** so owner can visually confirm which UI build is loaded (and `grep` container `/app/static/index.html`).
+- Branch stays `feature/vnm-native` (no merge).
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected

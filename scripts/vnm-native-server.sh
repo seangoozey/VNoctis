@@ -66,6 +66,7 @@ case "${ACTION}" in
     resolve_games_dir
     echo "Using games library: ${VNM_GAMES_HOST_PATH}"
     docker build -t "${VNM_NATIVE_WEBRTC_IMAGE:-vnm-native-webrtc:local}" ./services/vnm-native/webrtc-runtime
+    docker build -t vnm-native-supervisor:local ./services/vnm-native
     docker compose -f "${COMPOSE_FILE}" up -d --build
     echo ""
     TOKEN_SHOW="${VNM_NATIVE_LOCAL_TOKEN:-$(env_val VNM_NATIVE_LOCAL_TOKEN)}"
