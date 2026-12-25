@@ -140,7 +140,7 @@ Phase 0c's first pass regressed badly in owner testing (8 s click delays, 12 s s
 - **Click reliability:** 20 rapid Settings-click / Escape cycles → **20/20 opened, 20/20 closed** on the single persistent X display connection. Content Warning Yes click → first visible frame change **100 ms** (screenshot-poll method including capture overhead). PLI test observed `pliCount` increment with clean IDR recovery.
 - **Glass-to-glass hover latency (browser-internal `requestVideoFrameCallback` + luma sampling on button region, 20 legs):** min **131 ms**, median **221 ms**, max **271 ms** at 30 fps capture. This is back in the `54938ee` latency regime (not 8–12 s), but **~50 ms glass-to-glass is not achievable with 30 fps capture** (33 ms frame interval × 2–3 pipeline stages + software llvmpipe render). Next isolated latency lever to test (if owner approves) is 60 fps capture/pacing, not encoder resets.
 - **Process hygiene:** 2 `ffmpeg` processes while viewing (1 `x11grab` video + 1 Pulse monitor audio), **0** after closing viewer.
-- Owner subjective evaluation on this stabilized build is still pending.
+- **Owner subjective verdict (D18):** 720p very responsive (imperfection below threshold to matter); 1080p looks good and responsiveness acceptable for AC; audio great. Local playability gate passed — next target is WAN responsiveness.
 
 ## Performance & GPU findings (2026-12-24 late tuning pass)
 

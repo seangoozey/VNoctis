@@ -126,6 +126,15 @@ Project is still in the **"is it worth it" evaluation phase**. These notes captu
 - **Kept (isolated & verified):** fullscreen `#playerStage` wrapper + pause guard, XFixes styled cursor canvas overlay (`-draw_mouse 0`), `webbrowser` external-link toast, game render-FPS interval-file cap, `getStats()` HUD, locked WS sends. `playoutDelayHint` remains removed.
 - **Latency honesty:** stabilized build is back to the `54938ee` latency regime (browser-internal hover glass-to-glass min 131 / median 221 ms at 30 fps capture, zero >200 ms frame gaps in clean run, 20/20 click reliability). Reaching owner's ~50 ms target will require **60 fps capture/pacing** (to be tested as a separate bounded change), not NVENC resets or `playoutDelayHint`. Owner subjective check of this build is the gate before GPU OpenGL server work.
 
+### D18. Owner verdict on stabilized Phase 0c — local playability gate PASSED (2026-12-24) — Decided
+Owner tested the stabilized build (`d5489b4`) on Windows Docker Desktop + Chrome and reported:
+- **720p:** "very responsive. You can tell that it isn't perfect, but its under the threshold to matter."
+- **1080p:** responsiveness is noticeable vs local but "for what I tested in this game, acceptable" and **looks good**.
+- **Audio:** "The audio is great."
+- **Overall:** workable progress; the explicit next goal named by owner is getting **this same responsiveness over the internet** (WAN): "If I got this responsiveness over the internet i'd be thrilled. That, of course, is the trick."
+
+**Implication:** local WebRTC native-streaming viability is no longer in question for AC. Further work shifts from local codec/capture rescue to **WAN readiness** (NAT traversal / TURN-STUN, non-loopback candidate handling, upload-bandwidth-aware bitrate so fixed bitrate never saturates home upload and causes bufferbloat, HTTPS/TLS termination and auth exposure for signaling). Server GPU OpenGL (Linux native NVIDIA GL instead of WSL2 llvmpipe) also becomes relevant for 1080p render headroom and multi-session scaling.
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected
