@@ -98,6 +98,17 @@ Project is still in the **"is it worth it" evaluation phase**. These notes captu
   - Resolution selector (restart-required session setting — clearly labeled separately from live knobs).
   - **Live metrics readout** alongside controls so tweaks are measurable: video fps, actual Mbps, `jitterBufferTargetDelay` & avg `jitterBufferDelay`, decode ms/frame, dropped frames, ICE RTT, audio jitter/buffer. Cursor feel judged by owner side-by-side.
 
+### D16. Phase 0c implementation choices verified in code (2026-12-24) — Decided for prototype
+- Zero-lookahead NVENC (`tune=ull`, `delay=0`, `rc-lookahead=0`, `bf=0`, `spatial-aq`) verified to emit 10/10 packets without holdback; every encoder context rebuild must force IDR on first frame (non-IDR rebuild stalls Chrome decoder).
+- Adaptive REMB bitrate clamped 4–20 Mbps (>25% change, ≥1.5 s throttle); manual HUD bitrate via context rebuild (PyAV `bit_rate` setter on open NVENC context does not reconfigure encoder).
+- Non-blocking `x11grab` pipe drained to newest whole frame; `recv()` explicitly paces FPS with wall-clock RTP `pts` (aiortc sender does not pace itself).
+- Input via two WebRTC DataChannels (`maxRetransmits:0, ordered:false` mousemove; ordered reliable clicks/keys/wheel) + single main-loop consumer queue; **fresh short-lived `XOpenDisplay` per click pair** (reused XTEST connection produced intermittent silent click misses at X/SDL level).
+- Styled cursor via `XFixesGetCursorImage` RGBA + hotspot over WS to browser `<canvas>` overlay at local pointer position; video capture omits cursor (`-draw_mouse 0`) and browser CSS hides native cursor — custom art preserved, no OS cursor, no double cursor.
+- **`playoutDelayHint` intentionally omitted:** Chrome receiver `playoutDelayHint` on video froze `framesDecoded` permanently (A/V sync lockup).
+- Fullscreen uses `#playerStage` wrapper `<div>` + `<video>` `pause` auto-resume guard (no native controls, clicking never pauses).
+- External `http(s)` links intercepted by wrapping Python `webbrowser.open*` in `.rpy` overlay and surfaced to host browser via non-blocking clickable link toast (no `xdg-open` inside container).
+- Owner has live tuning HUD with metrics to evaluate against ~50 ms glass-to-glass target; subjective verdict pending before server GPU OpenGL prep.
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected

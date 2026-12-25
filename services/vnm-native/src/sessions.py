@@ -231,22 +231,47 @@ class SessionManager:
         """Write a tiny RenPy script that paces GL redraws without editing game files."""
         lines = [
             'init -100 python:',
-            '    import time as _vnm_time',
-            '    _vnm_interval = 1.0 / FPSVAL.0',
+            '    import time as _vnm_time, os as _vnm_os, webbrowser as _vnm_wb, pygame as _vnm_pg',
+            '    _vnm_interval = [1.0 / FPSVAL.0]',
             '    _vnm_last_draw = [0.0]',
             '    _vnm_orig_ds = [None]',
+            '    _vnm_mouse_vis = [None]',
             '    def _vnm_paced_ds(*args, **kwargs):',
             '        try:',
             '            now = _vnm_time.time()',
-            '            target = _vnm_last_draw[0] + _vnm_interval',
+            '            target = _vnm_last_draw[0] + _vnm_interval[0]',
             '            if now < target:',
             '                _vnm_time.sleep(target - now)',
             '            _vnm_last_draw[0] = _vnm_time.time()',
             '        except Exception:',
             '            pass',
             '        return _vnm_orig_ds[0](*args, **kwargs)',
+            '    def _vnm_web_open(url, *args, **kwargs):',
+            '        try:',
+            '            with open("/tmp/vnm-external-links.log", "a") as _vf:',
+            '                _vf.write(str(url) + "\\n")',
+            '        except Exception:',
+            '            pass',
+            '        return True',
+            '    _vnm_wb.open = _vnm_web_open',
+            '    _vnm_wb.open_new = _vnm_web_open',
+            '    _vnm_wb.open_new_tab = _vnm_web_open',
             '    def _vnm_install_pacer():',
             '        try:',
+            '            try:',
+            '                _ftxt = open("/tmp/vnm-frame-interval").read().strip()',
+            '                _fval = float(_ftxt)',
+            '                if 0.01 <= _fval <= 0.2:',
+            '                    _vnm_interval[0] = _fval',
+            '            except Exception:',
+            '                pass',
+            '            try:',
+            '                _mv = 1 if _vnm_pg.mouse.get_visible() else 0',
+            '                if _mv != _vnm_mouse_vis[0]:',
+            '                    open("/tmp/vnm-mouse-visible", "w").write(str(_mv))',
+            '                    _vnm_mouse_vis[0] = _mv',
+            '            except Exception:',
+            '                pass',
             '            if renpy.display.interface is not None and _vnm_orig_ds[0] is None:',
             '                _vnm_orig_ds[0] = renpy.display.interface.draw_screen',
             '                renpy.display.interface.draw_screen = _vnm_paced_ds',
@@ -258,12 +283,19 @@ class SessionManager:
         target_dir = Path("/vnm-config")
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(target_dir, 0o777)  # game runs as UID 1000 and writes .rpyc cache
             target_file = target_dir / "zzz_vnm_native_fps.rpy"
             rpyc_file = target_dir / "zzz_vnm_native_fps.rpyc"
             if not target_file.is_file() or target_file.read_text(encoding="utf-8") != script:
                 target_file.write_text(script, encoding="utf-8")
                 if rpyc_file.is_file():
                     rpyc_file.unlink()
+            try:
+                os.chmod(target_file, 0o666)
+                if rpyc_file.is_file():
+                    os.chmod(rpyc_file, 0o666)
+            except OSError:
+                pass
         except OSError as exc:
             logger.warning("Could not write FPS pacing overlay: %s", exc)
 

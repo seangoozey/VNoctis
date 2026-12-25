@@ -47,6 +47,18 @@ class ConfigTests(unittest.TestCase):
         s = settings_from_env({"VNM_NATIVE_LOCAL_TOKEN": "short", "VNM_NATIVE_MAX_SESSIONS": "0"})
         self.assertEqual(s["token"], "vnm-native-local-dev")
         self.assertEqual(s["max_sessions"], 1)
+    def test_gpu_fps_and_wsl_lib_flags(self):
+        s = settings_from_env({})
+        self.assertFalse(s["gpu_enabled"])
+        self.assertFalse(s["wsl_gpu_libs"])
+        self.assertEqual(s["game_fps"], 30)
+        s2 = settings_from_env({
+            "VNM_NATIVE_GPU": "true", "VNM_NATIVE_WSL_GPU_LIBS": "1", "VNM_NATIVE_GAME_FPS": "45",
+        })
+        self.assertTrue(s2["gpu_enabled"])
+        self.assertTrue(s2["wsl_gpu_libs"])
+        self.assertEqual(s2["game_fps"], 45)
+        self.assertEqual(settings_from_env({"VNM_NATIVE_GAME_FPS": "999"})["game_fps"], 60)
 
 
 class HelperTests(unittest.TestCase):

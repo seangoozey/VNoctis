@@ -42,9 +42,9 @@ Owner verdict on VNC spike: interface responsive, proof-of-concept functional, b
 - Mouse/wheel/keyboard forwarded as JSON over the signaling WebSocket and injected via X11 XTest (`libX11`/`libXtst` ctypes, letterbox-normalized coordinates).
 - Verified with Playwright on AC: `1280x720` ~30 fps H.264, ~4.9 Mbps on detailed menu art, ~120 kbps Opus audio during menu music, XTest click passed Content Warning and started New Game, `Space` advanced dialogue, reconnect attaches to the same game process and existing `--savedir` saves, 11/11 unit tests pass. Subjectively comparing A/V sync and feel is now with the owner.
 
-## Phase 0c (planned, not started): Latency/sharpness optimization & live tuning bench
+## Phase 0c (BUILT 2026-12-24): Latency/sharpness optimization & live tuning bench
 
-Deferred pending owner go-ahead. Full decision record in `decisions.md` D15 (plus D14 for measured root causes).
+Built on `feature/vnm-native` per owner go-ahead. Decisions in D15/D16; full controls and measured numbers in `services/vnm-native/README.md` under "Phase 0c". Items 1–6 below implemented (except `playoutDelayHint` live slider, dropped after testing showed Chrome video receiver `playoutDelayHint` freezes video decode). Styled cursor uses XFixes bitmap+hotspot (custom art, no OS cursor). Next: owner subjective evaluation (~50 ms target) then native Linux server GPU OpenGL prep.
 
 Summary of next prototype pass once owner approves:
 1. **Zero-buffer NVENC:** `tune=ull`, `zerolatency=1`, `delay=0`, `rc-lookahead=0`, `bf=0` — measured 10/10 input frames emitted immediately vs. 8/10 with `tune=ll` (~67 ms saved). Verify visually for artifacts.
