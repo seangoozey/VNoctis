@@ -373,9 +373,4 @@ So a 31.4 ms X-probe median at 60 fps corresponds to roughly **~70–90 ms input
 
 **1080p60 capture ceiling (why HUD showed 48 fps at 1080 vs 61 fps at 720):** on idle 1080p Xvfb, `XGetSubImage` alone averages ~13 ms and total capture+convert wall time averages **16.1 ms** against the **16.67 ms** 60 fps frame budget (8.3 MB BGRA read over X11 socket per frame, competing with VirtualGL `proxy` XPutImage writes on the same single-threaded X server). 720p capture+convert is only ~5.4 ms, so 720p60 fits comfortably.
 
-**New Tuning button — `Measure real hover response (5x, use cursor)`:**
-1. Move your mouse over a game button that visibly changes on hover (this records the point; clicking the Tuning button afterward does not lose it).
-2. Open Tuning → click **Measure real hover response**. Takes ~8 s.
-3. It reports median/min/max **input-WS → game pixel change on the stream** and median video frames drawn before the reaction appears. Works in both Canvas and Video render modes, and on any game (no hardcoded coordinates). Also callable via `measureRealHover(5, {nx: 0.09, ny: 0.55})` in DevTools.
-
-Pure UI change in `static/index.html` — served by the supervisor; game runtime image is unchanged.
+**Update (D30): the real-hover luma-threshold button was REMOVED.** On owner server tests it produced impossible 3.5 ms noise false-positives and dropped 1s-timeout legs from its median (e.g. 1/5 legs at 925 ms). Only the deterministic X-window probe remains, renamed `Run stream-latency benchmark` (`Stream tail: X-window draw → canvas draw / video frame callback`) so it is not confused with full click-to-hover latency. Game-loop + render + VirtualGL adds roughly ~40–70 ms on top of stream tail (measured directly inside the container via XTest → Xvfb pixel readout). Use real hover/click feel on target hardware as the acceptance check. All UI lives in `static/index.html` served by the supervisor; check the Tuning header build stamp to confirm a fresh container.

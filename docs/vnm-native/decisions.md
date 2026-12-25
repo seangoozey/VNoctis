@@ -271,6 +271,17 @@ Bounded A/B run on Windows Docker Desktop + Chrome (AC main menu after CW, fresh
 - **Why button was missing on server + prevention:** `/` already sends `Cache-Control: no-store`, so missing button meant server supervisor container was still running an older image (pre-`d001680`, e.g. supervisor never rebuilt or compose reused old image). Added explicit `docker build -t vnm-native-supervisor:local ./services/vnm-native` to `scripts/vnm-native-server.sh` `up` before compose up, and added a visible build stamp in Tuning header: **`(UI 2026-12-25-r2 · audio+realhover)`** so owner can visually confirm which UI build is loaded (and `grep` container `/app/static/index.html`).
 - Branch stays `feature/vnm-native` (no merge).
 
+### D30. Retracted/removed the luma-threshold real-hover meter; keep only deterministic X-window probe (2026-12-25) — Decided
+- **Owner server test of D28's `measureRealHover`:** reported `1/5 legs`, median 925.8 ms (55 frames drawn), and on another run a minimum of **3.5 ms**. Owner verdict: "it doesn't even kind of work." Owner also judged latency chasing as potentially "chasing our tail".
+- **Why it failed (and why my local validation missed it):**
+  - Locally AC's main menu button patch happened to be a **uniform solid-color fill** with instant +37 luma swap and near-zero noise — an ideal case for a luma threshold. On real play/scenes with subtle hover visuals or background motion, a 2.5–8 luma mean threshold produces:
+    - False positives at ~3.5 ms from normal frame-to-frame codec noise/animation (physically impossible round-trip latency), and
+    - False negatives on subtle hover changes → legs time out at 1000 ms.
+  - **Methodology bug I made:** timed-out legs (`onsetMs === null`) were **excluded from the median** (`if (onsetMs !== null) legs.push(...)`), so 1 noise-triggered 925 ms leg among 4 failures was reported as `median 925.8 ms`. Never drop failed trials silently from latency statistics.
+- **Decision:** removed `measureHoverBtn`, `measureRealHover`, `realHoverResult`, and `lastRtcPointer` tracking from `static/index.html`. Renamed remaining deterministic benchmark button/labels to **`Run stream-latency benchmark` / `Stream tail (X-window draw → ...)`** so it is never confused with full click-to-eye hover latency (it measures X-server probe paint → browser draw/callback, bypassing the game loop). Kept the separate, reproducible fact from D28 (measured via container-side XGetImage): game loop + render + VirtualGL adds roughly **~40–70 ms before Xvfb** on top of stream tail.
+- Kept fixes intact: D29 audio track fix (verified again post-removal: `<video>` has 1 audio track unmuted in Video mode) and visible Tuning build stamp updated to **`(UI 2026-12-25-r3 · audiofix)`**. Verified locally: probe bench 12/12 ok (52.1 ms median local), bad button absent, clean stop with 0 leftover containers. Unit tests 21/21 pass.
+- Branch stays `feature/vnm-native` (no merge).
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected

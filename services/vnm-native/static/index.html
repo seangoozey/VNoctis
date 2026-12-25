@@ -120,7 +120,7 @@
 
       <div id="tuningPanel" class="hidden">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <strong>Live stream tuning <span style="font-weight:normal; font-size:11px; opacity:.75;">(UI 2026-12-25-r2 · audio+realhover)</span></strong>
+          <strong>Live stream tuning <span style="font-weight:normal; font-size:11px; opacity:.75;">(UI 2026-12-25-r3 · audiofix)</span></strong>
           <button id="closeTuningBtn" style="padding:2px 8px;">×</button>
         </div>
         <label>Game render FPS cap <span><span id="tgGameFpsVal">30</span> <input type="range" id="tgGameFps" min="15" max="60" value="30"></span></label>
@@ -136,9 +136,7 @@
           <option value="2560x1440">2560×1440</option>
         </select></label>
         <div class="actions" style="margin-top:6px;"><button id="tgApplyRes" style="width:100%;">Apply resolution / bitrate &amp; restart game</button></div>
-        <div class="actions" style="margin-top:8px;"><button id="runBenchBtn" class="primary" style="width:100%;">Run responsiveness benchmark (~6s)</button></div>
-        <div class="actions" style="margin-top:6px;"><button id="measureHoverBtn" class="primary" style="width:100%;">Measure real hover response (5x, use cursor)</button></div>
-        <pre id="realHoverResult" style="display:none;"></pre>
+        <div class="actions" style="margin-top:8px;"><button id="runBenchBtn" class="primary" style="width:100%;">Run stream-latency benchmark (~6s)</button></div>
         <pre id="benchResult" style="display:none;"></pre>
         <pre id="tuningStats">Waiting for stats…</pre>
       </div>
@@ -383,7 +381,6 @@
     }
 
     let lastPointerClient = null;
-    let lastRtcPointer = null;
     function updateCursorPosition(clientX, clientY) {
       lastPointerClient = { x: clientX, y: clientY };
       const cv = document.getElementById('rtcCursor');
@@ -626,7 +623,6 @@
       });
       for (const surface of [video, document.getElementById('rtcCanvas')]) {
         surface.addEventListener('mousemove', e => {
-          lastRtcPointer = { x: e.clientX, y: e.clientY };
           if (liveCfg.cursorOverlay && cursorMeta.has) updateCursorPosition(e.clientX, e.clientY);
           sendRtcInput({ kind: 'mousemove', ...rtcNormPos(e) });
         });
@@ -1207,7 +1203,7 @@
           window.__vnmBenchResult = result;
           const tail = (result.g2gMedianMs !== null && result.wsAckMedianMs !== null) ? (result.g2gMedianMs - result.wsAckMedianMs).toFixed(1) : '—';
           outEl.textContent =
-            `Glass-to-glass (X draw → ${isCanvasBench ? 'canvas draw' : 'screen'}, ${result.okSamples}/${result.totalSamples} ok):\n` +
+            `Stream tail (X-window draw → ${isCanvasBench ? 'canvas draw' : 'video frame callback'}, ${result.okSamples}/${result.totalSamples} ok):\n` +
             `median ${result.g2gMedianMs ?? '—'} ms · min ${result.g2gMinMs ?? '—'} · p90 ${result.g2gP90Ms ?? '—'} · max ${result.g2gMaxMs ?? '—'} ms\n` +
             `WS control round trip: median ${result.wsAckMedianMs ?? '—'} ms · server X paint+flush: ${result.serverDrawMedianMs ?? '—'} ms\n` +
             `Est. tail after WS ack (capture+encode+net+decode+render): ~${tail} ms\n` +
@@ -1223,7 +1219,7 @@
           return result;
         } finally {
           btn.disabled = false;
-          btn.textContent = 'Run responsiveness benchmark (~6s)';
+          btn.textContent = 'Run stream-latency benchmark (~6s)';
           window.__vnmBenchRunning = null;
         }
       })();
@@ -1231,118 +1227,7 @@
       return promise;
     }
 
-    // True input->game-pixel onset meter: measures WS input send until pixels around
-    // the chosen point change on the displayed surface. Unlike the X-window probe,
-    // this includes the game's own event loop, FPS cap sleep, render, and VirtualGL copy.
-    async function measureRealHover(repeats = 5, overridePos = null) {
-      if (window.__vnmRealHoverRunning) return window.__vnmRealHoverRunning;
-      const outEl = document.getElementById('realHoverResult');
-      const btn = document.getElementById('measureHoverBtn');
-      const promise = (async () => {
-        try {
-          if (!rtcWs || rtcWs.readyState !== WebSocket.OPEN || !rtcPc || rtcPc.connectionState !== 'connected') {
-            throw new Error('WebRTC stream is not connected.');
-          }
-          let pos = overridePos;
-          if (!pos) {
-            if (!lastRtcPointer) throw new Error('Hover the mouse over a game button on the stream first, then click this button.');
-            pos = rtcNormPos({ clientX: lastRtcPointer.x, clientY: lastRtcPointer.y });
-          }
-          const nx = Math.min(0.98, Math.max(0.02, pos.nx));
-          const ny = Math.min(0.98, Math.max(0.02, pos.ny));
-          const canvasOn = isCanvasModeActive();
-          const src = canvasOn ? document.getElementById('rtcCanvas') : document.getElementById('rtcVideo');
-          const sw = canvasOn ? src.width : src.videoWidth;
-          const sh = canvasOn ? src.height : src.videoHeight;
-          if (!sw || !sh) throw new Error('Video surface is not ready yet.');
-
-          outEl.style.display = 'block';
-          btn.disabled = true;
-          const cv = document.createElement('canvas');
-          const W = Math.max(16, Math.round(160 * sw / 1280));
-          const H = Math.max(8, Math.round(24 * sh / 720));
-          const px = Math.max(0, Math.min(sw - W, Math.round(nx * sw - W / 2)));
-          const py = Math.max(0, Math.min(sh - H, Math.round(ny * sh - H / 2)));
-          cv.width = W; cv.height = H;
-          const ctx = cv.getContext('2d', { willReadFrequently: true });
-          const readLum = () => {
-            ctx.drawImage(src, px, py, W, H, 0, 0, W, H);
-            const d = ctx.getImageData(0, 0, W, H).data;
-            let s = 0, n = 0;
-            for (let i = 0; i < d.length; i += 16) { s += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114; n++; }
-            return s / n;
-          };
-          const sendMove = (x, y) => {
-            if (rtcWs && rtcWs.readyState === WebSocket.OPEN) {
-              rtcWs.send(JSON.stringify({ type: 'input', event: { kind: 'mousemove', nx: x, ny: y } }));
-            }
-          };
-          const parkNx = nx < 0.5 ? Math.min(0.95, nx + 0.17) : Math.max(0.05, nx - 0.17);
-          const parkNy = 0.10;
-
-          const legs = [];
-          for (let i = 1; i <= repeats; i++) {
-            outEl.textContent = `Measuring real hover… leg ${i}/${repeats} (keep mouse over a static hoverable button)`;
-            sendMove(parkNx, parkNy);
-            await new Promise(r => setTimeout(r, 900));
-            const b = [];
-            const tB = performance.now();
-            while (performance.now() - tB < 250) {
-              b.push(readLum());
-              await new Promise(r => setTimeout(r, 4));
-            }
-            const base = b.reduce((a, v) => a + v, 0) / b.length;
-            const variance = b.reduce((a, v) => a + (v - base) * (v - base), 0) / Math.max(1, b.length - 1);
-            const thresh = Math.max(2.5, Math.min(8, 6 * Math.sqrt(variance)));
-            const startDrawn = canvasRender.drawn;
-            const t0 = performance.now();
-            sendMove(nx, ny);
-            let onsetMs = null, framesAtOnset = null, hits = 0;
-            while (performance.now() - t0 < 1000) {
-              const l = readLum();
-              const t = performance.now() - t0;
-              if (Math.abs(l - base) > thresh) { hits++; if (hits >= 2) { onsetMs = t; framesAtOnset = canvasRender.drawn - startDrawn; break; } }
-              else hits = 0;
-              await new Promise(r => setTimeout(r, 2));
-            }
-            if (onsetMs !== null) legs.push({ ms: +onsetMs.toFixed(1), frames: framesAtOnset });
-          }
-
-          if (!legs.length) {
-            outEl.textContent = 'No pixel change detected at cursor point. Hover directly over a button that visibly changes on hover, or pass explicit coordinates.';
-            return { status: 'no-response' };
-          }
-          const times = legs.map(x => x.ms).sort((a, b) => a - b);
-          const med = percentileSorted(times, 0.5);
-          const res = {
-            status: 'done', mode: canvasOn ? 'canvas' : 'video', okLegs: legs.length, totalLegs: repeats,
-            medianMs: med, minMs: times[0], maxMs: times[times.length - 1],
-            medianFramesDrawn: canvasOn ? percentileSorted(legs.map(x => x.frames).sort((a, b) => a - b), 0.5) : null,
-            legs,
-          };
-          window.__vnmRealHoverResult = res;
-          outEl.textContent =
-            `Real input → game pixel change (${legs.length}/${repeats} legs):\n` +
-            `median ${res.medianMs} ms · min ${res.minMs} · max ${res.maxMs} ms\n` +
-            (res.medianFramesDrawn !== null ? `Video frames drawn before visible: median ${res.medianFramesDrawn}\n` : '') +
-            `(Includes game loop + FPS cap + render + stream + draw)`;
-          return res;
-        } catch (err) {
-          outEl.style.display = 'block';
-          outEl.textContent = 'Real hover measure failed: ' + String(err && err.message || err);
-          return { status: 'error', error: String(err && err.message || err) };
-        } finally {
-          btn.disabled = false;
-          window.__vnmRealHoverRunning = null;
-        }
-      })();
-      window.__vnmRealHoverRunning = promise;
-      return promise;
-    }
-    window.__vnmMeasureRealHover = measureRealHover;
-
     document.getElementById('runBenchBtn').addEventListener('click', () => { runResponsivenessBench(24); });
-    document.getElementById('measureHoverBtn').addEventListener('click', () => { measureRealHover(5); });
     document.getElementById('rescanBtn').addEventListener('click', async () => {
       const btn = document.getElementById('rescanBtn');
       btn.disabled = true; btn.textContent = 'Scanning…';
