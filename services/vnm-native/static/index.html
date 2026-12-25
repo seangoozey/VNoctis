@@ -40,7 +40,7 @@
     #playerStage:fullscreen #rtcVideo, #playerStage:fullscreen #streamFrame { width: 100%; height: 100%; }
     #rtcCursor { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 40; display: none; }
     #rtcVideo.custom-cursor-on { cursor: none; }
-    #tuningPanel { position: absolute; top: 12px; right: 12px; width: 340px; max-height: calc(100% - 24px); overflow-y: auto; background: rgba(17,24,39,.94); border: 1px solid rgba(255,255,255,.18); border-radius: 10px; padding: 12px 14px; z-index: 50; font-size: 12px; box-shadow: 0 8px 28px rgba(0,0,0,.45); }
+    #tuningPanel { position: absolute; top: 12px; right: 12px; width: 380px; max-height: calc(100% - 24px); overflow-y: auto; background: rgba(17,24,39,.94); border: 1px solid rgba(255,255,255,.18); border-radius: 10px; padding: 12px 14px; z-index: 50; font-size: 12px; box-shadow: 0 8px 28px rgba(0,0,0,.45); }
     #tuningPanel label { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 8px 0; }
     #tuningPanel input[type=range] { width: 145px; }
     #tuningPanel select { padding: 4px 6px; font-size: 12px; }
@@ -127,6 +127,8 @@
           <option value="2560x1440">2560×1440</option>
         </select></label>
         <div class="actions" style="margin-top:6px;"><button id="tgApplyRes" style="width:100%;">Apply resolution / bitrate &amp; restart game</button></div>
+        <div class="actions" style="margin-top:8px;"><button id="runBenchBtn" class="primary" style="width:100%;">Run responsiveness benchmark (~6s)</button></div>
+        <pre id="benchResult" style="display:none;"></pre>
         <pre id="tuningStats">Waiting for stats…</pre>
       </div>
 
@@ -159,6 +161,8 @@
     const cursorOffscreen = document.createElement('canvas');
     const cursorOffCtx = cursorOffscreen.getContext('2d');
     const liveCfg = { gameFps: 30, bitrateMbps: 12, cursorOverlay: true };
+    window.__vnmIceServers = [];
+    let rtcHello = null;
     window.__vnmLiveCfg = liveCfg;
     window.__vnmCursorMeta = cursorMeta;
     window.__vnmCursorCount = 0;
@@ -170,6 +174,7 @@
       if (rtcWs) { try { rtcWs.close(); } catch {} rtcWs = null; }
       if (rtcPc) { try { rtcPc.close(); } catch {} rtcPc = null; }
       rtcSessionId = null;
+      rtcHello = null;
       const video = document.getElementById('rtcVideo');
       video.srcObject = null;
       video.classList.remove('custom-cursor-on');
@@ -299,7 +304,7 @@
           `jitter buf: avg ${summary.jbDelayMs ?? '—'} ms (target ${summary.jbTargetMs ?? '—'} ms)\n` +
           `decode: ${summary.decodeMs ?? '—'} ms/frame · dropped: ${summary.dropped ?? 0} · RTT: ${summary.rttMs ?? '—'} ms\n` +
           `keyframes: ${summary.keyFrames} · PLI sent: ${summary.pli} · freezes: ${summary.freezeCount}\n` +
-          `stream: capture FPS fixed per session · game render cap ${liveCfg.gameFps} fps · ${liveCfg.bitrateMbps} Mbps`;
+          `server: ${rtcHello ? rtcHello.encoder + ' · ' + rtcHello.width + 'x' + rtcHello.height + ' · ' + rtcHello.fps + ' fps · ' + rtcHello.bitrateMbps + ' Mbps' : '—'}`;
       } catch {}
     }
 
@@ -309,7 +314,7 @@
       const video = document.getElementById('rtcVideo');
       video.muted = false;
       document.getElementById('soundBtn').textContent = 'Mute sound';
-      const pc = new RTCPeerConnection({ iceServers: [] });
+      const pc = new RTCPeerConnection({ iceServers: window.__vnmIceServers || [] });
       rtcPc = pc;
 
       const mediaStream = new MediaStream();
@@ -352,6 +357,10 @@
             await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
             window.__vnmRtc.state = 'answered';
                 setTimeout(() => { if (rtcWs === ws) sendRtcTuning({}, true); }, 300);
+          } else if (msg.type === 'hello') {
+            rtcHello = msg;
+          } else if (msg.type === 'bench-ack') {
+            handleBenchAck(msg);
           } else if (msg.type === 'cursor') {
             handleCursorShape(msg);
           } else if (msg.type === 'link') {
@@ -574,6 +583,7 @@
     async function refresh() {
       try {
         const health = await fetch('/api/health').then(r => r.json());
+        window.__vnmIceServers = health.iceServers || [];
         document.getElementById('metaText').textContent =
           `Max concurrent sessions: ${health.maxSessions} · Idle timeout: ${Math.round(health.idleTimeoutSeconds / 60)} min · ${health.status}`;
 
@@ -839,6 +849,183 @@
     document.getElementById('logBtn').addEventListener('click', () => { if (currentPlayerId) openLog(currentPlayerId); });
     document.getElementById('closeLogBtn').addEventListener('click', () => { document.getElementById('logDialog').close(); currentLogId = null; });
     document.getElementById('refreshLogBtn').addEventListener('click', loadLog);
+
+    // ── Built-in glass-to-glass responsiveness benchmark ──
+    // Protocol: container maps a 48x48 override-redirect window at (0,0) on Xvfb and
+    // paints it pure white (want=1) or black (want=0) per bench-ping. Both tSend and
+    // frame-presentation detection use the browser's performance.now() clock, so no
+    // server/client clock sync is needed.
+    const benchState = { active: false, pending: null, acks: {}, ackWaiters: {} };
+
+    function handleBenchAck(msg) {
+      if (msg.stage === 'ping') {
+        benchState.acks[msg.seq] = { t: performance.now(), drawMs: msg.drawMs };
+        const w = benchState.ackWaiters[msg.seq];
+        if (w) { delete benchState.ackWaiters[msg.seq]; w(); }
+      } else {
+        const w = benchState.ackWaiters['stage:' + msg.stage];
+        if (w) { delete benchState.ackWaiters['stage:' + msg.stage]; w(msg); }
+      }
+    }
+
+    function sendBenchMsg(payload, waiterKey, timeoutMs = 3000) {
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => { delete benchState.ackWaiters[waiterKey]; resolve(null); }, timeoutMs);
+        benchState.ackWaiters[waiterKey] = (msg) => { clearTimeout(timer); resolve(msg || true); };
+        if (!rtcWs || rtcWs.readyState !== WebSocket.OPEN) { clearTimeout(timer); delete benchState.ackWaiters[waiterKey]; resolve(null); return; }
+        rtcWs.send(JSON.stringify(payload));
+      });
+    }
+
+    function percentileSorted(arr, q) {
+      if (!arr.length) return null;
+      return arr[Math.min(arr.length - 1, Math.floor(arr.length * q))];
+    }
+
+    async function runResponsivenessBench(sampleCount = 24) {
+      if (window.__vnmBenchRunning) return window.__vnmBenchRunning;
+      const outEl = document.getElementById('benchResult');
+      const btn = document.getElementById('runBenchBtn');
+      outEl.style.display = 'block';
+      const promise = (async () => {
+        try {
+          const video = document.getElementById('rtcVideo');
+          if (!rtcWs || rtcWs.readyState !== WebSocket.OPEN || !video || !video.videoWidth) throw new Error('Stream is not connected.');
+          if (typeof VideoFrame === 'undefined' || !video.requestVideoFrameCallback) throw new Error('Browser lacks VideoFrame / requestVideoFrameCallback support.');
+
+          btn.disabled = true;
+          btn.textContent = 'Benchmark running…';
+          outEl.textContent = 'Mapping 48×48 probe window and warming up…';
+          window.__vnmBenchResult = { status: 'running' };
+
+          const cv = document.createElement('canvas');
+          cv.width = 16; cv.height = 16;
+          const ctx = cv.getContext('2d', { willReadFrequently: true });
+          const hasVideoFrame = typeof VideoFrame !== 'undefined';
+          let lastLum = null;
+          benchState.active = true;
+          function tick() {
+            if (!benchState.active) return;
+            let vf = null;
+            try {
+              const s = Math.min(48, video.videoWidth || 1280);
+              if (hasVideoFrame) {
+                vf = new VideoFrame(video);
+                ctx.drawImage(vf, 0, 0, s, s, 0, 0, 16, 16);
+              } else {
+                // Fallback for non-secure HTTP LAN origins where WebCodecs is hidden.
+                ctx.drawImage(video, 0, 0, s, s, 0, 0, 16, 16);
+              }
+              const d = ctx.getImageData(0, 0, 16, 16).data;
+              let sum = 0;
+              for (let i = 0; i < d.length; i += 16) sum += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+              lastLum = sum / (d.length / 16);
+              const now = performance.now();
+              if (benchState.pending) {
+                const p = benchState.pending;
+                const ok = p.want === 1 ? lastLum > 150 : lastLum < 105;
+                if (ok && now >= p.tSend) {
+                  benchState.pending = null;
+                  p.resolve(now - p.tSend);
+                }
+              }
+            } catch (e) {
+              if (!window.__vnmBenchErr) window.__vnmBenchErr = String(e);
+            } finally { if (vf) vf.close(); }
+            if (benchState.active) {
+              if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick);
+              else setTimeout(tick, 16);
+            }
+          }
+          if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick);
+          else setTimeout(tick, 16);
+
+          const started = await sendBenchMsg({ type: 'bench-start' }, 'stage:start', 4000);
+          if (!started) throw new Error('Server did not acknowledge bench-start.');
+
+          // Wait until white probe patch is visible on decoded video (warm-up).
+          const warmStart = performance.now();
+          while ((lastLum === null || lastLum <= 150) && performance.now() - warmStart < 4000) {
+            await new Promise(r => setTimeout(r, 25));
+          }
+          if (lastLum === null || lastLum <= 150) throw new Error('Probe window never became visible on video (lastLum=' + lastLum + ').');
+          // Allow encoder/pipe cadence to settle.
+          await new Promise(r => setTimeout(r, 300));
+
+          const samples = [];
+          for (let i = 1; i <= sampleCount; i++) {
+            const want = i % 2 === 1 ? 0 : 1; // start by flipping white -> black
+            await new Promise(r => setTimeout(r, 80));
+            const prev = samples.length ? samples[samples.length - 1].g2gMs : null;
+            outEl.textContent = `Benchmarking… sample ${i}/${sampleCount} (last g2g: ${prev !== null ? prev.toFixed(1) + ' ms' : '—'})`;
+
+            delete benchState.acks[i];
+            const ackPromise = new Promise(res => { benchState.ackWaiters[i] = res; });
+            const tSend = performance.now();
+            const g2gPromise = new Promise(res => { benchState.pending = { want, tSend, resolve: res }; });
+            rtcWs.send(JSON.stringify({ type: 'bench-ping', seq: i, want }));
+            const timeoutPromise = new Promise(res => setTimeout(() => res(null), 2500));
+            const g2g = await Promise.race([g2gPromise, timeoutPromise]);
+            if (benchState.pending) benchState.pending = null;
+            await Promise.race([ackPromise, new Promise(r => setTimeout(r, 50))]);
+            const ack = benchState.acks[i];
+            samples.push({
+              seq: i, want,
+              g2gMs: g2g !== null ? +g2g.toFixed(1) : null,
+              wsAckMs: ack ? +(ack.t - tSend).toFixed(1) : null,
+              drawMs: ack && ack.drawMs !== undefined ? +Number(ack.drawMs).toFixed(2) : null,
+            });
+          }
+
+          await sendBenchMsg({ type: 'bench-stop' }, 'stage:stop', 1500);
+          benchState.active = false;
+
+          const okG2G = samples.map(s => s.g2gMs).filter(v => v !== null).sort((a, b) => a - b);
+          const okAck = samples.map(s => s.wsAckMs).filter(v => v !== null).sort((a, b) => a - b);
+          const okDraw = samples.map(s => s.drawMs).filter(v => v !== null).sort((a, b) => a - b);
+          const st = window.__vnmRtcStats || {};
+          const result = {
+            status: 'done',
+            okSamples: okG2G.length,
+            totalSamples: sampleCount,
+            g2gMinMs: okG2G[0] ?? null,
+            g2gMedianMs: percentileSorted(okG2G, 0.5),
+            g2gP90Ms: percentileSorted(okG2G, 0.9),
+            g2gMaxMs: okG2G[okG2G.length - 1] ?? null,
+            wsAckMedianMs: percentileSorted(okAck, 0.5),
+            serverDrawMedianMs: percentileSorted(okDraw, 0.5),
+            encoder: rtcHello ? rtcHello.encoder : null,
+            stats: { fps: st.fps, jbDelayMs: st.jbDelayMs, decodeMs: st.decodeMs, rttMs: st.rttMs, freezeCount: st.freezeCount },
+            samples,
+          };
+          window.__vnmBenchResult = result;
+          const tail = (result.g2gMedianMs !== null && result.wsAckMedianMs !== null) ? (result.g2gMedianMs - result.wsAckMedianMs).toFixed(1) : '—';
+          outEl.textContent =
+            `Glass-to-glass (X draw → screen, ${result.okSamples}/${result.totalSamples} ok):\n` +
+            `median ${result.g2gMedianMs ?? '—'} ms · min ${result.g2gMinMs ?? '—'} · p90 ${result.g2gP90Ms ?? '—'} · max ${result.g2gMaxMs ?? '—'} ms\n` +
+            `WS control round trip: median ${result.wsAckMedianMs ?? '—'} ms · server X paint+flush: ${result.serverDrawMedianMs ?? '—'} ms\n` +
+            `Est. stream tail (capture+encode+net+decode): ~${tail} ms\n` +
+            `video ${st.fps ?? '—'} fps · jb ${st.jbDelayMs ?? '—'} ms · decode ${st.decodeMs ?? '—'} ms · ICE RTT ${st.rttMs ?? '—'} ms\n` +
+            `encoder: ${result.encoder || '—'}`;
+          return result;
+        } catch (err) {
+          benchState.active = false;
+          try { if (rtcWs && rtcWs.readyState === WebSocket.OPEN) rtcWs.send(JSON.stringify({ type: 'bench-stop' })); } catch {}
+          const result = { status: 'error', error: String(err && err.message || err) };
+          window.__vnmBenchResult = result;
+          outEl.textContent = 'Benchmark failed: ' + result.error;
+          return result;
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'Run responsiveness benchmark (~6s)';
+          window.__vnmBenchRunning = null;
+        }
+      })();
+      window.__vnmBenchRunning = promise;
+      return promise;
+    }
+
+    document.getElementById('runBenchBtn').addEventListener('click', () => { runResponsivenessBench(24); });
 
     refresh();
     setInterval(refresh, 2500);

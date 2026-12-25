@@ -16,8 +16,12 @@ services:
     container_name: vnm-native-local
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${VNM_NATIVE_PORT:-8310}:8080"
+      - "${VNM_NATIVE_BIND:-127.0.0.1}:${VNM_NATIVE_PORT:-8310}:8080"
     environment:
+      VNM_NATIVE_BIND: ${VNM_NATIVE_BIND:-127.0.0.1}
+      VNM_NATIVE_ICE_BIND_IP: ${VNM_NATIVE_ICE_BIND_IP:-}
+      VNM_NATIVE_ADVERTISE_IP: ${VNM_NATIVE_ADVERTISE_IP:-}
+      VNM_NATIVE_ICE_SERVERS: ${VNM_NATIVE_ICE_SERVERS:-}
       VNM_NATIVE_LOCAL_TOKEN: ${VNM_NATIVE_LOCAL_TOKEN:-vnm-native-local-dev}
       VNM_NATIVE_RUNTIME_IMAGE: vnm-native-runtime:local
       VNM_NATIVE_NETWORK: vnm-native-ingress
@@ -34,6 +38,7 @@ services:
       VNM_NATIVE_WEBRTC_IMAGE: vnm-native-webrtc:local
       VNM_NATIVE_GPU: ${VNM_NATIVE_GPU:-1}
       VNM_NATIVE_WSL_GPU_LIBS: ${VNM_NATIVE_WSL_GPU_LIBS:-1}
+      VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES: ${VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES:-compute,utility,graphics}
     volumes:
       # Only the supervisor ever talks to Docker; game containers never mount the socket.
       - /var/run/docker.sock:/var/run/docker.sock

@@ -372,6 +372,12 @@ class SessionManager:
                         "SIGNAL_TOKEN": signal_token,
                         "ICE_UDP_PORT": "10000",
                     }
+                    if self.settings.get("gpu_enabled") and not self.settings.get("wsl_gpu_libs"):
+                        # Native Linux NVIDIA Container Toolkit: default 'compute,utility'
+                        # omits OpenGL/EGL graphics libs unless 'graphics' is requested.
+                        container_env["NVIDIA_DRIVER_CAPABILITIES"] = self.settings.get(
+                            "nvidia_driver_capabilities", "compute,utility,graphics"
+                        )
                 run_kwargs = dict(
                     image=image,
                     detach=True,
@@ -399,12 +405,13 @@ class SessionManager:
                     restart_policy={"Name": "no"},
                 )
                 if mode == "webrtc":
-                    # Publish aiortc's ICE UDP port ONLY on host loopback with an explicit free port.
+                    # Publish aiortc's ICE UDP port on configured bind interface (loopback by default).
+                    ice_bind_ip = self.settings.get("ice_bind_ip", "127.0.0.1")
                     import socket
                     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                        s.bind(("127.0.0.1", 0))
+                        s.bind((ice_bind_ip, 0))
                         free_port = s.getsockname()[1]
-                    run_kwargs["ports"] = {"10000/udp": ("127.0.0.1", free_port)}
+                    run_kwargs["ports"] = {"10000/udp": (ice_bind_ip, free_port)}
                     if self.settings.get("wsl_gpu_libs"):
                         # Windows Docker Desktop (WSL2) driver libs for NVENC preload.
                         run_kwargs["volumes"]["/usr/lib/wsl"] = {"bind": "/usr/lib/wsl", "mode": "ro"}
@@ -555,11 +562,17 @@ class SessionManager:
         return session
 
 
-def rewrite_sdp_for_loopback(sdp: str, mapped_port: int | None, strip_mdns: bool = False) -> str:
-    """Rewrite host candidate lines to loopback published port (or strip mDNS).
+def rewrite_sdp_for_loopback(
+    sdp: str,
+    mapped_port: int | None,
+    strip_mdns: bool = False,
+    advertise_ip: str = "127.0.0.1",
+) -> str:
+    """Rewrite host candidate lines to published port on advertise_ip (or strip mDNS).
 
     With port=None only filters mDNS .local candidates; otherwise keeps host
-    candidates rewritten to 127.0.0.1:<mapped_port> and drops non-host candidates.
+    candidates rewritten to <advertise_ip>:<mapped_port> and drops non-host
+    candidates. advertise_ip defaults to 127.0.0.1 for loopback-only operation.
     """
     out: list[str] = []
     for line in sdp.splitlines(keepends=True):
@@ -568,11 +581,11 @@ def rewrite_sdp_for_loopback(sdp: str, mapped_port: int | None, strip_mdns: bool
         if stripped.startswith("a=candidate:"):
             parts = stripped[len("a=candidate:"):].split()
             if ".local" in stripped:
-                # Unresolvable mDNS names never route over loopback port mapping.
+                # Unresolvable mDNS names never route over direct port mapping.
                 continue
             if mapped_port is not None:
                 if len(parts) >= 8 and parts[6].lower() == "typ" and parts[7] == "host":
-                    parts[4] = "127.0.0.1"
+                    parts[4] = advertise_ip
                     parts[5] = str(mapped_port)
                     out.append("a=candidate:" + " ".join(parts) + ending)
                 # Drop non-host candidates when using direct loopback port mapping.

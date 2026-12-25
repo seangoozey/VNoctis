@@ -134,7 +134,7 @@ Phase 0c's first pass regressed badly in owner testing (8 s click delays, 12 s s
 - **Overlay `.rpyc` permissions:** `_stage_fps_overlay` `chmod 0777` on `/vnm-config` and `0666` on `.rpy` lets UID 1000 write `.rpyc`.
 
 ### Measured verification of stabilized build (Windows Docker Desktop + Chrome via Playwright, AC)
-- **Unit tests:** **13/13 passing** (includes new per-session `bitrateMbps` clamp + `VNM_VIDEO_BITRATE` env test).
+- **Unit tests:** **17/17 passing** (per-session bitrate clamp/env, LAN config parsing & SDP advertise IP, native-Linux GPU `NVIDIA_DRIVER_CAPABILITIES`).
 - **NAL verification inside runtime image:** `forced-idr: 1` emits `nals=[7, 8, 6, 6, 5]` on frame 0, on mid-stream `PictureType.I`, and on first frame after context recreation; zero lookahead delay (contrast: without `forced-idr`, frame 4 `PictureType.I` produced `nals=[6, 1]`).
 - **Stream health (30 fps, 1280×720):** 30.0–30.1 fps steady, browser jitter buffer avg **~0.1 ms**, RTT 1–4 ms, 0 dropped packets on clean run, max `requestVideoFrameCallback` frame gap **166 ms** over 871 frames (`over200 = 0`, `over500 = 0`, `freezeCount = 0` on clean run).
 - **Click reliability:** 20 rapid Settings-click / Escape cycles → **20/20 opened, 20/20 closed** on the single persistent X display connection. Content Warning Yes click → first visible frame change **100 ms** (screenshot-poll method including capture overhead). PLI test observed `pliCount` increment with clean IDR recovery.
@@ -179,3 +179,47 @@ Verified on WebRTC mode with Another Chance (`test-data/AnotherChance-v1.69-pc`,
 - **Software OpenGL (`llvmpipe`)** in container. GPU pass-through is a later Linux-server profile step.
 - **Custom Ren'Py patches/mods that crash natively:** native execution matches local Linux desktop behavior, but any game-specific engine quirk still exists — only cross-check against running the game locally on Linux.
 - Sessions are tracked in supervisor memory; restarting supervisor forgets session records (startup cleanup removes labeled orphan containers; saves persist).
+
+## Built-in responsiveness benchmark (2026-12-25, `feature/vnm-native`)
+
+Open **Tuning** in the WebRTC player → click **Run responsiveness benchmark (~6s)**. Runs 24 automated samples (~5–6s) and prints live stats directly in the HUD; programmatic access via `await runResponsivenessBench(24)` (result stored in `window.__vnmBenchResult`).
+
+**How it works (game-agnostic, no clock sync needed):**
+1. On `bench-start` the game container maps a tiny **48×48 override-redirect topmost X11 window** at `(0,0)` filled pure white. On each `bench-ping {seq, want}` it repaints that window pure white (`want=1`) or black (`want=0`) and flushes X. Absolute color levels (not blind toggles) make server state drift impossible.
+2. The browser measures `tSend = performance.now()` immediately before sending `bench-ping`, and its `requestVideoFrameCallback` loop samples the top-left 48×48 region of `<video>` via `VideoFrame` + 2D canvas (`16×16` downsample, `drawImage(video)` fallback on non-secure HTTP origins) until luma crosses `>150` (white) or `<105` (black). Both timestamps use the browser's own clock — **zero server/client clock synchronization assumptions**.
+3. It also records `wsAckMs` (`bench-ping` send → `bench-ack` receipt on WS through supervisor proxy, which includes server X paint+flush). `g2gMedian - wsAckMedian` estimates the **stream pipeline tail** (x11grab capture interval + encode + RTP + decode + browser present).
+4. On `bench-stop`, on benchmark error, and on WS disconnect/close, the probe window is **unmapped** (`IsUnMapped` verified with `xwininfo`). Only 48×48 corner pixels are overlaid during those ~6 seconds.
+
+**What this metric means:** it measures **X display pixels → capture/encode/network/decode → browser frame presentation** (plus ~2–3 ms WS delivery leg). It intentionally excludes Ren'Py game logic tick + OpenGL draw time *before* pixels hit Xvfb. Comparing this number against real in-game hover glass-to-glass separates **streaming cost** from **game/software-GL render cost** — ideal for A/B comparisons on the server (CPU vs GPU OpenGL, resolutions, codecs).
+
+**Measured local results (24 samples each, AC):**
+- Loopback 720p: **24/24 ok**, g2g median **184.8 ms** (min 166.6, p90 185.5, max 186.3); WS control RTT median 3.0 ms; server X paint+flush 0.08 ms; est. stream tail ~181.8 ms.
+- Loopback 1080p: **24/24 ok**, g2g median **151.5 ms** (min 133.0, p90 168.2, max 174.8); est. stream tail ~148.8 ms (different scene state — compare identical scenes for A/B).
+- LAN URL `http://192.168.1.143:8310/` (LAN-bind mode, plain HTTP non-secure context): **24/24 ok**, g2g median **168.1 ms** (min 150.7, p90 185.0, max 185.4), WS control RTT 2.3 ms, browser ICE remote candidate `192.168.1.143:<mapped UDP port>` (verified non-loopback).
+
+## Intranet / LAN testing mode (2026-12-25)
+
+Defaults remain loopback-only (`127.0.0.1`) for safety on a local PC. For LAN tests where other devices on your network open the supervisor URL:
+
+```bash
+# Supervisor HTTP + WebRTC UDP published on all interfaces (0.0.0.0):
+VNM_NATIVE_BIND=0.0.0.0 docker compose -f compose.native-local.yml up -d --build
+# Then open from another LAN device: http://<server-LAN-IP>:8310/
+```
+
+Config knobs (all optional):
+- `VNM_NATIVE_BIND` (default `127.0.0.1`): host bind IP for supervisor port `VNM_NATIVE_PORT` (default `8310`).
+- `VNM_NATIVE_ICE_BIND_IP` (default follows `VNM_NATIVE_BIND`): host bind IP for per-session published WebRTC UDP ports (`10000/udp` in game container).
+- `VNM_NATIVE_ADVERTISE_IP` (default empty = **auto from request `Host` header IP**): IP rewritten into SDP answer host candidates. Auto mode uses the exact IP the client used to reach supervisor, so multi-homed servers work without manual config. Set explicitly (e.g. `192.168.1.200`) to force a specific NIC address.
+- `VNM_NATIVE_ICE_SERVERS` (JSON list of RTCIceServer objects, default `[]`): passed to browser `RTCPeerConnection` via `/api/health`. On a flat LAN direct host candidates suffice (`[]`); use STUN/TURN only if clients sit behind separate NATs or AP client isolation. Container-side aiortc uses `iceServers=[]` (host candidates via Docker UDP port-forward).
+- WebSocket signaling goes through supervisor `/api/sessions/{id}/webrtc` (token cookie or `token` query param), so media WebRTC DTLS-SRTP fingerprints are negotiated through supervisor auth. Container `/ws` itself requires its random per-session `SIGNAL_TOKEN`.
+- Codec `time_base`/`framerate` and `gop_size = 2 * fps` now scale with `GAME_VIDEO_FPS` (fixes 1 s GOP doubling IDR rate if FPS is raised to 60). Server `hello` message reports active encoder (`h264_nvenc` or `libx264`), resolution, fps, and bitrate into HUD.
+
+## Tesla P40 server notes (driver `570.172.08`)
+
+- **Verified NVENC hardware:** Tesla P40 **does have NVENC** — NVIDIA's official Video Encode and Decode GPU Support Matrix lists `Tesla P40` (Pascal GP102) with **2 NVENC chips (6th gen), unrestricted concurrent sessions**, H.264 YUV 4:2:0 and HEVC 4K encode supported (`https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new`). Driver branch **570.172.08** supports Pascal GP102.
+- **GPU device passthrough on native Linux:** requires `nvidia-container-toolkit` configured for Docker and `VNM_NATIVE_GPU=1` on supervisor (passes `DeviceRequest(count=-1, capabilities=[["gpu"]])`). Supervisor now also sets container env `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics` by default on native Linux GPU (configurable via `VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES`) — toolkit's bare `compute,utility` default omits OpenGL/EGL driver libraries needed for hardware OpenGL. (WSL2 path with `VNM_NATIVE_WSL_GPU_LIBS=1` is unchanged and still mounts `/usr/lib/wsl` + NVENC preload from `/usr/lib/wsl/lib`.)
+- **Headless OpenGL rendering on Tesla (not NVENC):** Tesla P40 has no display outputs. Current `Xvfb` stack renders GL via Mesa `llvmpipe` on CPU. To use P40 hardware OpenGL on Linux we must give the game a real NVIDIA GL/EGL context — candidates to test on the server:
+  1. **VirtualGL (`vglrun`) with EGL device display** (`VGL_DISPLAY=egl`, `vglrun -d egl …` or `vglrun` against a headless nvidia X server) rendering 3D on GPU into Pbuffers/EGL surfaces and compositing into Xvfb `:1` (where `x11grab` + NVENC capture). Requires VirtualGL package inside runtime image and NVIDIA EGL/GLX libs from host (`libEGL_nvidia.so.0`, `libGLX_nvidia.so.0`, `libnvidia-glcore.so.570.172.08`).
+  2. **Xorg with NVIDIA driver headless** (`:1` running `Xorg` instead of `Xvfb` with `Option "AllowEmptyInitialConfiguration" "True"` and dummy/connected display config) — check whether Tesla + 570.172.08 datacenter driver exposes GLX screens on a displayless card; VirtualGL/EGL is generally more reliable on displayless Teslas.
+  - **Host driver package check:** confirm host has the **full graphics userspace** installed for `570.172.08`, not just compute/headless-only packages — check `ls /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0 /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0` and `nvidia-container-toolkit --version`. Also verify container `nvidia-smi` sees P40 and `ffmpeg -encoders | grep nvenc` lists `h264_nvenc`.

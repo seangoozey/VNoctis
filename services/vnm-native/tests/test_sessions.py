@@ -141,6 +141,28 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s_clamped["bitrateMbps"], 30.0)
             self.assertEqual(mgr._docker().containers.last_kwargs["environment"]["VNM_VIDEO_BITRATE"], "30000000")
 
+    async def test_native_linux_gpu_adds_graphics_capability_not_on_wsl(self):
+        for label, gpu, wsl, expect_caps in (
+            ("linux gpu", True, False, True),
+            ("wsl gpu", True, True, False),
+            ("cpu only", False, False, False),
+        ):
+            mgr = self.make_manager(VNM_NATIVE_GPU="1" if gpu else "0", VNM_NATIVE_WSL_GPU_LIBS="1" if wsl else "0")
+
+            async def noop_monitor(self, sid):
+                return None
+
+            with self.subTest(label=label), patch("sessions.Path") as mock_path, patch("os.makedirs"), patch("os.chown"), patch.object(
+                SessionManager, "_monitor_session", new=noop_monitor
+            ):
+                mock_path.return_value.__truediv__.return_value = mock_path.return_value
+                await mgr.create_session("ac", "1280x720", "webrtc")
+                env = mgr._docker().containers.last_kwargs["environment"]
+                if expect_caps:
+                    self.assertEqual(env.get("NVIDIA_DRIVER_CAPABILITIES"), "compute,utility,graphics")
+                else:
+                    self.assertNotIn("NVIDIA_DRIVER_CAPABILITIES", env)
+
     async def test_idle_reaper_skips_viewed_sessions(self):
         mgr = self.make_manager(VNM_NATIVE_IDLE_TIMEOUT_SECONDS="60")
         mgr.sessions = {
@@ -187,6 +209,41 @@ class SdpRewriteTests(unittest.TestCase):
         self.assertNotIn(".local", out)
         self.assertIn("172.18.0.4 10000", out)
         self.assertIn("typ srflx", out)
+
+    def test_rewrites_host_candidate_to_lan_advertise_ip(self):
+        out = rewrite_sdp_for_loopback(self.SDP, 45678, advertise_ip="192.168.1.200")
+        self.assertIn("a=candidate:1 1 udp 2130706431 192.168.1.200 45678 typ host generation 0\r\n", out)
+        self.assertNotIn("127.0.0.1 45678", out)
+        self.assertNotIn("typ srflx", out)
+
+
+class LanConfigTests(unittest.TestCase):
+    def test_lan_defaults_loopback_only(self):
+        s = settings_from_env({})
+        self.assertEqual(s["bind_ip"], "127.0.0.1")
+        self.assertEqual(s["ice_bind_ip"], "127.0.0.1")
+        self.assertEqual(s["advertise_ip"], "")
+        self.assertEqual(s["ice_servers"], [])
+
+    def test_lan_overrides_and_ice_servers_json(self):
+        s = settings_from_env({
+            "VNM_NATIVE_BIND": "0.0.0.0",
+            "VNM_NATIVE_ICE_SERVERS": '[{"urls":["stun:192.168.1.1:3478"]}]',
+        })
+        self.assertEqual(s["bind_ip"], "0.0.0.0")
+        # ICE UDP bind follows bind_ip unless explicitly overridden.
+        self.assertEqual(s["ice_bind_ip"], "0.0.0.0")
+        self.assertEqual(s["ice_servers"], [{"urls": ["stun:192.168.1.1:3478"]}])
+
+        s2 = settings_from_env({
+            "VNM_NATIVE_BIND": "0.0.0.0",
+            "VNM_NATIVE_ICE_BIND_IP": "192.168.1.200",
+            "VNM_NATIVE_ADVERTISE_IP": "192.168.1.200",
+            "VNM_NATIVE_ICE_SERVERS": "not json",
+        })
+        self.assertEqual(s2["ice_bind_ip"], "192.168.1.200")
+        self.assertEqual(s2["advertise_ip"], "192.168.1.200")
+        self.assertEqual(s2["ice_servers"], [])
 
 
 if __name__ == "__main__":

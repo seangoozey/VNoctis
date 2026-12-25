@@ -52,6 +52,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s vnm-we
 logger = logging.getLogger("vnm-webrtc")
 
 VIDEO_BITRATE = int(os.environ.get("VNM_VIDEO_BITRATE", "12000000"))
+VIDEO_FPS = max(15, min(60, int(os.environ.get("GAME_VIDEO_FPS", "30"))))
 
 # Zero internal frame holdback (1 input frame -> 1 packet immediately), and
 # forced-idr makes PictureType.I emit NAL type 5 (IDR) + SPS/PPS instead of an
@@ -129,9 +130,9 @@ class CrispH264Encoder(h264_codec.H264Encoder):
             self.codec.width = frame.width
             self.codec.height = frame.height
             self.codec.pix_fmt = "yuv420p"
-            self.codec.framerate = fractions.Fraction(h264_codec.MAX_FRAME_RATE, 1)
-            self.codec.time_base = fractions.Fraction(1, h264_codec.MAX_FRAME_RATE)
-            self.codec.gop_size = 60  # 2s periodic IDR backstop at 30 fps
+            self.codec.framerate = fractions.Fraction(VIDEO_FPS, 1)
+            self.codec.time_base = fractions.Fraction(1, VIDEO_FPS)
+            self.codec.gop_size = 2 * VIDEO_FPS  # 2s periodic IDR backstop at any fps
             if USE_NVENC:
                 self.codec.bit_rate = VIDEO_BITRATE
                 self.codec.profile = "High"
@@ -388,6 +389,104 @@ class XCursorWatcher:
         }
 
 
+class ResponsivenessProbe:
+    """Tiny override-redirect topmost X window (48x48 at 0,0) toggled white/black.
+
+    Mapped only during an active benchmark and unmapped on stop/disconnect, so it
+    never permanently covers game pixels. Toggling pure white/black luma is easy
+    for the browser to detect via VideoFrame sampling of the <video> element, giving
+    a game-agnostic, client-clock-measured glass-to-glass latency without needing
+    clock synchronization between server and browser.
+    """
+
+    SIZE = 48
+    CW_OVERRIDE_REDIRECT = 1 << 9
+    CW_EVENT_MASK = 1 << 11
+
+    def __init__(self):
+        self.x11 = ctypes.CDLL("libX11.so.6")
+
+        class XSetWindowAttributes(ctypes.Structure):
+            _fields_ = [
+                ("background_pixmap", ctypes.c_ulong),
+                ("background_pixel", ctypes.c_ulong),
+                ("border_pixmap", ctypes.c_ulong),
+                ("border_pixel", ctypes.c_ulong),
+                ("bit_gravity", ctypes.c_int),
+                ("win_gravity", ctypes.c_int),
+                ("backing_store", ctypes.c_int),
+                ("backing_planes", ctypes.c_ulong),
+                ("backing_pixel", ctypes.c_ulong),
+                ("save_under", ctypes.c_int),
+                ("event_mask", ctypes.c_long),
+                ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", ctypes.c_int),
+                ("colormap", ctypes.c_ulong),
+                ("cursor", ctypes.c_ulong),
+            ]
+
+        self.attr_struct = XSetWindowAttributes
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.x11.XCreateSimpleWindow.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong,
+        ]
+        self.x11.XCreateSimpleWindow.restype = ctypes.c_ulong
+        self.x11.XChangeWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        self.x11.XSetWindowBackground.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+        self.x11.XClearWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XUnmapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+
+        self.dpy = self.x11.XOpenDisplay(b":1")
+        self.win = None
+        self.mapped = False
+        self._last_want = 1
+
+    def _ensure_window(self):
+        if self.win or not self.dpy:
+            return
+        root = self.x11.XDefaultRootWindow(self.dpy)
+        self.win = self.x11.XCreateSimpleWindow(self.dpy, root, 0, 0, self.SIZE, self.SIZE, 0, 0xFFFFFF, 0xFFFFFF)
+        attrs = self.attr_struct()
+        attrs.override_redirect = 1
+        attrs.event_mask = 0
+        self.x11.XChangeWindowAttributes(
+            self.dpy, self.win, self.CW_OVERRIDE_REDIRECT | self.CW_EVENT_MASK, ctypes.byref(attrs)
+        )
+
+    def set_level(self, want: int) -> float:
+        """Paint probe window white (want=1) or black (want=0); return draw+flush ms."""
+        import time
+        self._ensure_window()
+        if not self.dpy or not self.win:
+            return 0.0
+        self._last_want = 1 if want else 0
+        t0 = time.perf_counter()
+        pixel = 0xFFFFFF if self._last_want else 0x000000
+        self.x11.XSetWindowBackground(self.dpy, self.win, pixel)
+        self.x11.XClearWindow(self.dpy, self.win)
+        if not self.mapped:
+            self.x11.XMapRaised(self.dpy, self.win)
+            self.mapped = True
+        self.x11.XFlush(self.dpy)
+        t1 = time.perf_counter()
+        return (t1 - t0) * 1000.0
+
+    def hide(self) -> None:
+        if self.dpy and self.win and self.mapped:
+            try:
+                self.x11.XUnmapWindow(self.dpy, self.win)
+                self.x11.XFlush(self.dpy)
+            except Exception:
+                pass
+            self.mapped = False
+
+
 class NativeSession:
     def __init__(self):
         self.width, self.height = parse_resolution(os.environ.get("GAME_RESOLUTION", "1280x720"))
@@ -400,6 +499,7 @@ class NativeSession:
         self.children: list[asyncio.subprocess.Process] = []
         self.active_peer: dict | None = None
         self.cursor_watcher: XCursorWatcher | None = None
+        self.probe: ResponsivenessProbe | None = None
 
     def write_frame_interval_file(self) -> None:
         tmp = "/tmp/vnm-frame-interval.tmp"
@@ -645,6 +745,16 @@ class NativeSession:
             asyncio.create_task(self._link_loop(ws, send_lock)),
         ]
         try:
+            async with send_lock:
+                if not ws.closed:
+                    await ws.send_str(json.dumps({
+                        "type": "hello",
+                        "encoder": "h264_nvenc" if USE_NVENC else "libx264",
+                        "width": self.width,
+                        "height": self.height,
+                        "fps": self.game_fps,
+                        "bitrateMbps": round(VIDEO_BITRATE / 1_000_000, 2),
+                    }))
             async for msg in ws:
                 if msg.type != web.WSMsgType.TEXT:
                     continue
@@ -663,6 +773,30 @@ class NativeSession:
                     async with send_lock:
                         if not ws.closed:
                             await ws.send_str(json.dumps(ack))
+                elif mtype == "bench-start":
+                    if self.probe is None:
+                        self.probe = ResponsivenessProbe()
+                    draw_ms = self.probe.set_level(1)
+                    async with send_lock:
+                        if not ws.closed:
+                            await ws.send_str(json.dumps({"type": "bench-ack", "stage": "start", "want": 1, "drawMs": draw_ms}))
+                elif mtype == "bench-ping":
+                    if self.probe is None:
+                        self.probe = ResponsivenessProbe()
+                    want = 1 if data.get("want", 1) else 0
+                    seq = int(data.get("seq", 0))
+                    draw_ms = self.probe.set_level(want)
+                    async with send_lock:
+                        if not ws.closed:
+                            await ws.send_str(json.dumps({
+                                "type": "bench-ack", "stage": "ping", "seq": seq, "want": want, "drawMs": draw_ms,
+                            }))
+                elif mtype == "bench-stop":
+                    if self.probe is not None:
+                        self.probe.hide()
+                    async with send_lock:
+                        if not ws.closed:
+                            await ws.send_str(json.dumps({"type": "bench-ack", "stage": "stop"}))
                 elif mtype == "input":
                     # Direct, ordered, single-threaded XTest injection (54938ee path):
                     # no cross-thread queue, no per-click XOpenDisplay/XSync.
@@ -673,6 +807,8 @@ class NativeSession:
         finally:
             for t in side_tasks:
                 t.cancel()
+            if self.probe is not None:
+                self.probe.hide()
             video_track.stop()
             audio_track.stop()
             try:

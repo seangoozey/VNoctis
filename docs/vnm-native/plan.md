@@ -56,6 +56,18 @@ Summary of next prototype pass once owner approves:
 
 ---
 
+## Phase 1 (current R&D): Intranet LAN testing + Tesla P40 GPU OpenGL (2026-12-25)
+
+Work stays on `feature/vnm-native` (no merge to `main` until owner asks). Order:
+1. **Intranet LAN validation** (built 2026-12-25, local LAN-IP verified): enable LAN mode with `VNM_NATIVE_BIND=0.0.0.0` on supervisor/local server; connect from a second LAN device (laptop/phone/desktop on same LAN); run the **Tuning → Run responsiveness benchmark** on both devices and compare HUD metrics (g2g median/p90/max, WS RTT, jitter buffer ms, fps).
+2. **Tesla P40 server bring-up** (Linux server, driver `570.172.08`):
+   - Prereqs on host: `nvidia-container-toolkit` working for Docker, full graphics userspace for 570.172.08 present (`libGLX_nvidia`, `libEGL_nvidia`), P40 visible via `nvidia-smi`.
+   - Set `VNM_NATIVE_GPU=1`, `VNM_NATIVE_WSL_GPU_LIBS=0`, `VNM_NATIVE_BIND=0.0.0.0` on server. Verify `h264_nvenc` is selected (server `hello` in HUD shows encoder).
+   - Replace CPU `llvmpipe` OpenGL rendering with P40 GPU OpenGL: test **VirtualGL (`vglrun` with EGL)** compositing into Xvfb `:1` first (keeps x11grab capture path unchanged), fallback headless NVIDIA Xorg. Measure with built-in responsiveness benchmark + hover A/B before and after at 1080p.
+3. Keep 30 fps capture/render default (D19 A/B showed 60 fps not worth it on llvmpipe); re-test on GPU OpenGL only after baseline on P40 is measured.
+
+---
+
 ## Original full-integration draft (kept for reference once prototype is validated)
 
 ## 1. Topology and services

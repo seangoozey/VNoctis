@@ -129,6 +129,7 @@ async def health():
         "maxSessions": settings["max_sessions"],
         "idleTimeoutSeconds": settings["idle_timeout_seconds"],
         "project": settings["project_label"],
+        "iceServers": settings.get("ice_servers", []),
     }
 
 
@@ -210,6 +211,13 @@ async def webrtc_signal_proxy(websocket: WebSocket, session_id: str):
     import json as _json
     from sessions import rewrite_sdp_for_loopback
 
+    # Advertise IP clients can reach for WebRTC UDP media: explicit config wins,
+    # otherwise use the Host header IP the client actually connected to (LAN IP or 127.0.0.1).
+    adv_ip = (manager.settings.get("advertise_ip") or "").strip()
+    if not adv_ip:
+        host_hdr = (websocket.headers.get("host") or "").split(":")[0].strip()
+        adv_ip = host_hdr if host_hdr and host_hdr != "localhost" else "127.0.0.1"
+
     async def browser_to_upstream():
         while True:
             event = await websocket.receive()
@@ -235,7 +243,7 @@ async def webrtc_signal_proxy(websocket: WebSocket, session_id: str):
                 try:
                     msg = _json.loads(message)
                     if msg.get("type") == "answer" and msg.get("sdp") and session.get("hostUdpPort"):
-                        msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"])
+                        msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"], advertise_ip=adv_ip)
                         message = _json.dumps(msg)
                 except ValueError:
                     pass

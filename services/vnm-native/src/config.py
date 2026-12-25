@@ -74,13 +74,31 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
     if default_mode not in ("vnc", "webrtc"):
         default_mode = "webrtc"
 
+    bind_ip = source.get("VNM_NATIVE_BIND", "127.0.0.1") or "127.0.0.1"
+    ice_bind_ip = source.get("VNM_NATIVE_ICE_BIND_IP") or bind_ip
+    advertise_ip = (source.get("VNM_NATIVE_ADVERTISE_IP") or "").strip()
+    ice_servers = []
+    raw_ice = source.get("VNM_NATIVE_ICE_SERVERS", "")
+    if raw_ice.strip():
+        try:
+            parsed_ice = json.loads(raw_ice)
+            if isinstance(parsed_ice, list):
+                ice_servers = parsed_ice
+        except json.JSONDecodeError:
+            pass
+
     return {
+        "bind_ip": bind_ip,
+        "ice_bind_ip": ice_bind_ip,
+        "advertise_ip": advertise_ip,
+        "ice_servers": ice_servers,
         "token": token,
         "runtime_image": source.get("VNM_NATIVE_RUNTIME_IMAGE", "vnm-native-runtime:local"),
         "webrtc_runtime_image": source.get("VNM_NATIVE_WEBRTC_IMAGE", "vnm-native-webrtc:local"),
         "default_mode": default_mode,
         "gpu_enabled": source.get("VNM_NATIVE_GPU", "0").lower() in ("1", "true", "yes"),
         "wsl_gpu_libs": source.get("VNM_NATIVE_WSL_GPU_LIBS", "0").lower() in ("1", "true", "yes"),
+        "nvidia_driver_capabilities": source.get("VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES", "compute,utility,graphics"),
         "network_name": source.get("VNM_NATIVE_NETWORK", "vnm-native-ingress"),
         "project_label": source.get("VNM_NATIVE_PROJECT", "vnm-native-local"),
         "saves_volume": source.get("VNM_NATIVE_SAVES_VOLUME", "vnm-native-saves"),
