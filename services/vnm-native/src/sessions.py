@@ -479,6 +479,8 @@ class SessionManager:
                         "GAME_RESOLUTION": resolution,
                         "RENPY_SEARCHPATH": "/opt/vnm-config",
                         "GAME_VIDEO_FPS": str(self.settings.get("game_fps", 30)),
+                        "GAME_AUDIO": "1" if self.settings.get("audio_enabled", True) else "0",
+                        "VNM_LP_THREADS": str(self.settings.get("lp_threads", 4)),
                         "VNM_VIDEO_BITRATE": str(bitrate_bps),
                         "SIGNAL_TOKEN": signal_token,
                         "ICE_UDP_PORT": "10000",

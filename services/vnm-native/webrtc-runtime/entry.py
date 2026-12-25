@@ -723,8 +723,10 @@ class NativeSession:
 
         pc = RTCPeerConnection(configuration=self._ice_config())
         video_track = RawVideoTrack(self.width, self.height, self.game_fps)
-        audio_track = PulseAudioTrack()
-        audio_track.contentHint = "music"
+        audio_enabled = os.environ.get("GAME_AUDIO", "1") != "0"
+        audio_track = PulseAudioTrack() if audio_enabled else None
+        if audio_track is not None:
+            audio_track.contentHint = "music"
         self.active_peer = {"ws": ws, "pc": pc}
 
         caps = RTCRtpSender.getCapabilities("video").codecs
@@ -732,11 +734,13 @@ class NativeSession:
         v_trans = pc.addTransceiver(video_track, direction="sendonly")
         if h264_codecs:
             v_trans.setCodecPreferences(h264_codecs)
-        pc.addTransceiver(audio_track, direction="sendonly")
+        if audio_track is not None:
+            pc.addTransceiver(audio_track, direction="sendonly")
 
         async def on_closed_state():
             video_track.stop()
-            audio_track.stop()
+            if audio_track is not None:
+                audio_track.stop()
             try:
                 await ws.close()
             except Exception:
@@ -818,7 +822,8 @@ class NativeSession:
             if self.probe is not None:
                 self.probe.hide()
             video_track.stop()
-            audio_track.stop()
+            if audio_track is not None:
+                audio_track.stop()
             try:
                 await pc.close()
             except Exception:

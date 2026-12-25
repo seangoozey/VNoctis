@@ -60,6 +60,10 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(s2["gpu_enabled"])
         self.assertTrue(s2["wsl_gpu_libs"])
         self.assertEqual(s2["game_fps"], 45)
+        s3 = settings_from_env({"VNM_NATIVE_AUDIO": "0", "VNM_NATIVE_LP_THREADS": "8"})
+        self.assertFalse(s3["audio_enabled"])
+        self.assertEqual(s3["lp_threads"], 8)
+        self.assertTrue(settings_from_env({})["audio_enabled"])
         self.assertEqual(settings_from_env({"VNM_NATIVE_GAME_FPS": "999"})["game_fps"], 60)
 
 
