@@ -23,6 +23,8 @@ RUN useradd -m -u 1000 gameuser \
   && chmod 1777 /tmp/.X11-unix
 
 COPY entry.py /opt/vnm-webrtc/entry.py
+# Ensure non-root gameuser (UID 1000) can read entry.py regardless of host umask/git modes.
+RUN chmod 755 /opt/vnm-webrtc /opt/vnm-webrtc/entry.py
 
 ENV HOME=/home/gameuser
 USER gameuser
