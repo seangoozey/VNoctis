@@ -134,23 +134,54 @@ class SessionManager:
         except Exception:
             return ""
 
+    def _container_log_tail(self, container_id: str, tail: int = 80) -> str:
+        try:
+            container = self._docker().containers.get(container_id)
+            logs = container.logs(tail=tail)
+            if isinstance(logs, (bytes, bytearray)):
+                return logs.decode("utf-8", errors="replace")
+            return str(logs or "")
+        except Exception:
+            return ""
+
     def _read_game_log(self, container_id: str) -> str:
         parts: list[str] = []
         try:
             container = self._docker().containers.get(container_id)
-            result = container.exec_run(
-                ["sh", "-c", "test -f /tmp/vnm-game.log && tail -n 200 /tmp/vnm-game.log || true"]
-            )
-            game_text = result.output.decode("utf-8", errors="replace")[-20000:] if result.output else ""
-            if game_text.strip():
-                parts.append(game_text)
-            container.reload()
-            if container.attrs.get("State", {}).get("Status") != "running" or not game_text.strip():
-                tail = container.logs(tail=150).decode("utf-8", errors="replace")
-                parts.append("--- Kasm/container log tail ---\n" + tail[-12000:])
-            return "\n".join(parts)[-32000:]
         except Exception as exc:
-            return f"Could not read game log: {exc}"
+            return f"Container record not found ({container_id[:12]}): {exc}"
+
+        running = False
+        try:
+            container.reload()
+            running = container.attrs.get("State", {}).get("Status") == "running"
+        except Exception:
+            pass
+
+        # exec_run ONLY works on running containers — on exited containers it raises 409
+        # and previously masked container.logs() output (where entry.py tracebacks live).
+        if running:
+            try:
+                result = container.exec_run(
+                    ["sh", "-c", "test -f /tmp/vnm-game.log && tail -n 200 /tmp/vnm-game.log || true"]
+                )
+                game_text = result.output.decode("utf-8", errors="replace")[-20000:] if result.output else ""
+                if game_text.strip():
+                    parts.append("--- Game output (/tmp/vnm-game.log) ---\n" + game_text)
+            except Exception as exc:
+                parts.append(f"(exec into running container failed: {exc})")
+
+        try:
+            logs = container.logs(tail=300)
+            clog = logs.decode("utf-8", errors="replace") if isinstance(logs, (bytes, bytearray)) else str(logs or "")
+            if clog.strip():
+                parts.append("--- Container stdout/stderr (entry.py / stack startup) ---\n" + clog[-24000:])
+        except Exception as exc:
+            parts.append(f"(Could not read container logs: {exc})")
+
+        if not parts:
+            return "No game or container logs were produced (container may have been killed before Python output, e.g. OOM or runtime hook failure)."
+        return "\n\n".join(parts)[-46000:]
 
     # ── Lifecycle ─────────────────────────────────────────────────
 
@@ -277,6 +308,7 @@ class SessionManager:
             "resolution": session["resolution"],
             "mode": session.get("mode", "vnc"),
             "bitrateMbps": session.get("bitrateMbps"),
+            "containerLogTail": session.get("containerLogTail"),
         }
 
     async def list_sessions(self) -> list[dict]:
@@ -531,8 +563,13 @@ class SessionManager:
             await asyncio.sleep(2)
             attrs = await asyncio.to_thread(self._container_state, session["containerId"])
             if attrs is None or attrs.get("State", {}).get("Status") not in ("running",):
+                exit_code = attrs.get("State", {}).get("ExitCode") if attrs else None
                 session["status"] = "exited"
-                session["error"] = "Game container exited before the stream became ready. Open Game log for details."
+                tail = await asyncio.to_thread(self._container_log_tail, session["containerId"])
+                session["containerLogTail"] = tail[-4000:]
+                lines = [l.strip() for l in tail.strip().splitlines() if l.strip()]
+                hint = lines[-1][:200] if lines else "no container stdout/stderr (possible OOM kill or GPU/mount hook failure)"
+                session["error"] = f"Game container exited (code {exit_code}): {hint}"
                 break
             networks = attrs.get("NetworkSettings", {}).get("Networks", {})
             net = networks.get(self.settings["network_name"]) or next(iter(networks.values()), {})
@@ -568,7 +605,7 @@ class SessionManager:
                 continue
         if not ready and session["status"] != "stopped" and session["status"] != "exited":
             session["status"] = "error"
-            session["error"] = "Timed out waiting for KasmVNC to become ready."
+            session["error"] = "Timed out waiting for stream server to become ready (90s). Open Game log for container output."
             return
 
         # Post-start monitor: report game exit and unexpected container death.
@@ -584,8 +621,13 @@ class SessionManager:
             if attrs is None or attrs.get("State", {}).get("Status") != "running":
                 if session["status"] == "running":
                     session["status"] = "exited"
+                    exit_code = attrs.get("State", {}).get("ExitCode") if attrs else None
+                    tail = await asyncio.to_thread(self._container_log_tail, session["containerId"])
+                    session["containerLogTail"] = tail[-4000:]
+                    lines = [l.strip() for l in tail.strip().splitlines() if l.strip()]
+                    hint = f" — last: {lines[-1][:160]}" if lines else ""
                     if session.get("gameExitCode") is None:
-                        session["error"] = "Game container stopped unexpectedly."
+                        session["error"] = f"Game container stopped unexpectedly (code {exit_code}){hint}"
 
     async def stop_session(self, session_id: str) -> bool:
         session = self.sessions.get(session_id)
