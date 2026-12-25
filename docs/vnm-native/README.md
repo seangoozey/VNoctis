@@ -10,9 +10,9 @@ Related documents:
 
 ## Current status
 
-- **Phase:** Local-only Phase 0 prototype on branch `feature/vnm-native` (`services/vnm-native/` + `compose.native-local.yml`).
-  - Runs on **127.0.0.1 only** (never LAN/public) to launch `AnotherChance` (or another configured Linux game) in its own KasmVNC container and stream it to a browser tab.
-  - Intentionally **not** wired into `vnm-api` or `vnm-ui` yet — owner evaluates real streaming quality (video, audio, input, saves) before deciding whether to integrate further.
+- **Phase:** Local-only Phase 0 prototype **tested by owner and confirmed functional** on branch `feature/vnm-native` (`services/vnm-native/` + `compose.native-local.yml`, PR #4).
+  - Owner verdict: proof of concept works (visual launch, input, saves; initial audio static root-caused and fixed). Initial tuning feedback: crushed resolution and ~500 ms audio lag → addressed by switching Kasm from default `video_quality=2` (Medium, 960×540 JPEG q5) to `video_quality=4` (Extreme, up to 1920×1200, q9, 60 fps), matching 4:3 display default (`1280x960`) for AC, and tightening AudioWorklet jitter buffers (70 ms prebuffer, 200 ms max backlog) with native 44.1 kHz mono Pulse capture (`PULSE_LATENCY_MSEC=20`).
+  - Runs on **127.0.0.1 only** (never LAN/public). Still **not** wired into `vnm-api` or `vnm-ui` yet — next decision is whether to integrate into VNoctis (auth + "Play Natively" in game modal) based on owner experience.
 - **Primary metric:** **time-cost vs. return value** (owner decision, see D10). No niche-game heroics, no reviving 7.4 web video.
 - **Parallel merged work:** Layer 1 static web preflight and Layer 2 target-SDK `lint` are merged into `main` (PR #3). They feed Build Options and flag native-stream candidates (`nativeStream.suitableForNativeStream`).
 - **Repo workflow rules (`AGENTS.md`):** Canonical remote is `origin` (`https://github.com/seangoozey/VNoctis.git`). Never commit feature work directly to `main`, never push to or PR against the historical `starrlord` upstream, and never merge without explicit owner approval. Merges are non-squash (`--no-ff`). Do not bump application versions on feature branches.
