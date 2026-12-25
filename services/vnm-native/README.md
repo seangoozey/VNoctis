@@ -284,3 +284,24 @@ Open `http://<server-LAN-IP>:8310/` from a browser on your LAN (or SSH tunnel / 
 - On P40 server NVENC was confirmed active (`encoder: h264_nvenc`, ~206 MiB context memory in `python3`, driver `570.172.08`). Note plain `nvidia-smi` `GPU-Util` measures graphics/CUDA cores, **not** the dedicated NVENC ASIC — check `nvidia-smi --query-gpu=utilization.encoder --format=csv -l 1` to see NVENC engine utilization.
 - Built-in meter measured on server intranet: 720p X-draw→screen median **152.4 ms** (p90 154.7, WS RTT 1.1 ms, jb 0.1 ms) and 1080p median **166.4 ms** (p90 194, WS RTT 1.6 ms) — ~151–165 ms is pure X-to-browser pipeline tail (network/jitter negligible).
 - **Audio A/V-sync hypothesis tested and ruled out (local A/B, 24 samples each):** disabling audio track (`VNM_NATIVE_AUDIO=0`) did NOT lower X→screen glass-to-glass (`audio ON` runs: medians 152.7 / 201.8 ms; `audio OFF` runs: medians 184.7 / 202.2 ms). Remaining ~150 ms tail lives in x11grab capture/pipe frame alignment + encode/transport/present, and shows ~30–50 ms run-to-run shifts consistent with discrete frame-backlog depth differences (1 frame = 33 ms). Default audio stays ON.
+
+## Direct X11 capture (`XGetSubImage`) vs ffmpeg x11grab pipe (2026-12-25 — default now `direct`)
+
+`entry.py` now supports two video capture backends selectable via `VNM_VIDEO_CAPTURE` (`direct` default, `ffmpeg` fallback; if `direct` fails at track init it automatically falls back to `ffmpeg` with a warning log):
+- `direct` (`DirectX11VideoTrack`): in-process core X11 `XGetSubImage` into one preallocated buffer (`ctypes` libX11), called **on demand** inside `recv()` after fixed-rate pacing sleep (skips missed slots rather than burst-catching up). Converts BGRA → yuv420p via PyAV `reformat` (libswscale — same BT.601 matrix as ffmpeg `x11grab`, verified exact luma values red Y=81, white Y=235, black Y=16). Dedicated single-worker `ThreadPoolExecutor` runs X calls on one thread off the asyncio loop; `stop()` waits for in-flight capture and cleanly frees buffer/image/closes display.
+- Why not XShm: MIT-SHM `XShmAttach` returned `BadAccess` on this Xvfb/container when client called `shmat` before `XShmAttach`, and subsequent `XShmGetImage` failed `BadValue`; core `XGetSubImage` over local UNIX socket was already **5.75 ms median at 720p** and **14.93 ms at 1080p** (capture+convert in isolated benchmark) — well inside a 33 ms frame budget with zero SysV shm complexity. Direct server-side rolling stats in container logs confirm ~5.7–7.6 ms capture+convert avg per 150-frame window.
+
+**Controlled A/B (24-sample built-in benchmark, static CW screen, isolated game containers, loopback, NVENC, 30 fps):**
+| Config | Mode | g2g min | g2g median (rep1 / rep2) | Server capture+convert |
+|---|---|---|---|---|
+| 720p | `ffmpeg` pipe | 148.9 / 135.5 ms | 152.0 / 168.6 ms | subprocess + pipe read |
+| 720p | `direct` | **110.1 / 108.8 ms** | **134.9 / 135.1 ms** (very tight p90 151.3–151.7) | **6.2–6.4 ms avg** |
+| 1080p | `ffmpeg` pipe | 150.4 / 184.5 ms | 184.6 / 185.1 ms | subprocess + pipe read |
+| 1080p | `direct` | **132.5 / 151.8 ms** | **151.5** / 184.6 ms | ~15–20 ms |
+
+**Further insight (browser `<video>` render queue plateaus):**
+- Measured medians cluster on discrete steps separated by **~33 ms (one 30 fps frame period)** — e.g. 151.5 vs 184.6 ms is exactly 33.1 ms apart.
+- One post-reconnect run on settled scene measured **median 80.4 ms / min 35.2 ms** (`max` 115.2) while three consecutive runs on another scene measured 182.9 / 185.1 / 184.8 ms — a ~105 ms difference = **3 frames**.
+- Server capture is only ~6 ms and NVENC is 1-in-1-out (zero lookahead verified), so the variable 33 ms plateaus and ~105 ms offset live in **Chrome's WebRTC `<video>` post-jitter-buffer render queue** (frames leave jitter buffer immediately — `jbDelay` ~0.1 ms — then sit in Chrome's renderer queue when its depth ratchets up to 3–4 frames). Reconnecting peer (Reload stream) resets that queue.
+- Cleanup/reconnect verified: reload stream stops and recreates `DirectX11VideoTrack` cleanly with no tracebacks, audio Opus continues, benchmark works after reconnect, probe window unmapped after test, 0 leftover game containers on stop.
+- Unit tests: **21/21 passing**.

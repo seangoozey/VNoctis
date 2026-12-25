@@ -170,6 +170,14 @@ Bounded A/B run on Windows Docker Desktop + Chrome (AC main menu after CW, fresh
 - **Isolation:** dedicated compose project name `vnm-native-server`, container `vnm-native`, network `vnm-native-server-net`, volumes `vnm-native-server-*`, label `vnm.native.project=vnm-native-server`. Orphan cleanup and script `down` act ONLY on that label. Default bind on server compose is `0.0.0.0` for LAN intranet convenience (owner approved relaxed security for short-lived intranet tests); local PC `compose.native-local.yml` keeps `127.0.0.1` default and original staged-volume catalog untouched.
 - **Branch policy unchanged:** stay on `feature/vnm-native`, do not merge to `main`.
 
+### D22. Direct in-process X11 capture replaces ffmpeg x11grab pipe as default (2026-12-25) — Decided for R&D
+- **Motivation:** built-in meter showed ~150–165 ms X-draw→screen tail even with WS RTT ~1 ms, jb ~0.1 ms, and ~6 ms NVENC. Suspected ffmpeg x11grab pipe backlog + independent capture clock.
+- **Implementation:** `DirectX11VideoTrack` using core X11 `XGetSubImage` (libX11 via ctypes) into one preallocated malloc buffer on a dedicated single-worker thread, BGRA→yuv420p via PyAV `reformat` (identical libswscale BT.601 color as ffmpeg — verified luma red 81, white 235, black 16). Paces in `recv()` to fixed slots (skips missed slots, captures after sleep so pixels are fresh). Safe teardown (`executor.shutdown(wait=True)` before freeing buffer/XFree/closing Display). Chose `XGetSubImage` over XShm after MIT-SHM `BadAccess`/`BadValue` issues in container Xvfb — core X11 was already 5.75 ms at 720p / 14.9 ms at 1080p.
+- **Config:** `VNM_VIDEO_CAPTURE=direct` default (compose + supervisor pass-through); `VNM_VIDEO_CAPTURE=ffmpeg` retains old pipe path; automatic ffmpeg fallback if direct init raises.
+- **Measured A/B:** 720p `direct` medians 134.9/135.1 ms vs `ffmpeg` 152.0/168.6 ms (min 108.8 vs 135.5 ms); server capture+convert avg ~5.7–7.6 ms.
+- **Key finding on remaining X→screen floor:** X→screen medians quantize on ~33 ms (1-frame) steps (80.4 ms post-reconnect best vs ~183 ms typical runs; min observed 35.2 ms). NVENC and capture are near-zero queue, so remaining variable latency is Chrome's WebRTC `<video>` post-jitter-buffer render queue depth (~3 frames = ~100 ms when queue ratchets up; `jitterBufferDelay` stays 0.1 ms because frames already left jitter buffer). Audio A/V-sync ruled out (D20 audio-off A/B). Next candidate if we pursue lower glass-to-glass further: testing Chrome receiver `track.contentHint` / render-queue control or WebRTC frame presentation behavior (do NOT touch `playoutDelayHint` — froze decode earlier). Game GPU OpenGL remains relevant for game-render CPU cost (D19) separately from this stream-tail metric.
+- Branch stays `feature/vnm-native` (no merge to `main`).
+
 ## Rejected (do not re-propose as default architecture)
 
 ### R1. Layer 3 pre-publish headless browser smoke test gate — Rejected

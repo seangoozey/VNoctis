@@ -196,6 +196,7 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "config_volume": source.get("VNM_NATIVE_CONFIG_VOLUME", "vnm-native-config"),
         "game_fps": max(15, min(60, int(source.get("VNM_NATIVE_GAME_FPS", "30")) if str(source.get("VNM_NATIVE_GAME_FPS", "30")).isdigit() else 30)),
         "audio_enabled": source.get("VNM_NATIVE_AUDIO", "1").lower() not in ("0", "false", "no"),
+        "video_capture": source.get("VNM_VIDEO_CAPTURE", "direct").strip().lower() or "direct",
         "lp_threads": max(1, min(64, int(source.get("VNM_NATIVE_LP_THREADS", "4")) if str(source.get("VNM_NATIVE_LP_THREADS", "4")).isdigit() else 4)),
         "max_sessions": max(1, min(16, int(source.get("VNM_NATIVE_MAX_SESSIONS", "2")))
             if str(source.get("VNM_NATIVE_MAX_SESSIONS", "2")).lstrip("-").isdigit() else 2),

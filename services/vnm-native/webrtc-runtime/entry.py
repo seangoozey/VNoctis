@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from fractions import Fraction
 import fractions
@@ -273,6 +274,178 @@ class RawVideoTrack(MediaStreamTrack):
         super().stop()
 
 
+class DirectX11VideoTrack(MediaStreamTrack):
+    """In-process X11 XGetSubImage capture (no ffmpeg subprocess, no pipe backlog).
+
+    Paces delivery to target FPS in recv(), sleeps until the frame's target slot,
+    then captures the freshest Xvfb root pixels on demand via XGetSubImage into a
+    preallocated buffer and converts BGRA -> yuv420p via PyAV/libswscale (same
+    BT.601 color matrix as ffmpeg -pix_fmt yuv420p). Dedicated single-worker
+    executor runs X calls on one consistent thread, off the asyncio loop.
+    """
+
+    kind = "video"
+
+    class _XImage(ctypes.Structure):
+        _fields_ = [
+            ("width", ctypes.c_int), ("height", ctypes.c_int),
+            ("xoffset", ctypes.c_int), ("format", ctypes.c_int),
+            ("data", ctypes.c_void_p),
+            ("byte_order", ctypes.c_int), ("bitmap_unit", ctypes.c_int),
+            ("bitmap_bit_order", ctypes.c_int), ("bitmap_pad", ctypes.c_int),
+            ("depth", ctypes.c_int), ("bytes_per_line", ctypes.c_int),
+            ("bits_per_pixel", ctypes.c_int),
+            ("red_mask", ctypes.c_ulong), ("green_mask", ctypes.c_ulong), ("blue_mask", ctypes.c_ulong),
+            ("obdata", ctypes.c_void_p),
+        ]
+
+    def __init__(self, width: int, height: int, fps: int):
+        super().__init__()
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self._interval = 1.0 / max(1, fps)
+        self._next_deadline: float | None = None
+        self._pts = 0
+        self._pts_step = 90000 // fps
+        self._closed = False
+        self._frames_done = 0
+        self._cap_acc_ms = 0.0
+        self._cap_max_ms = 0.0
+
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.libc = ctypes.CDLL("libc.so.6")
+        x11 = self.x11
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        x11.XDefaultScreen.restype = ctypes.c_int
+        x11.XDefaultVisual.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDefaultVisual.restype = ctypes.c_void_p
+        x11.XDefaultDepth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDefaultDepth.restype = ctypes.c_int
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XCreateImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int,
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+        ]
+        x11.XCreateImage.restype = ctypes.POINTER(self._XImage)
+        x11.XGetSubImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int,
+            ctypes.POINTER(self._XImage), ctypes.c_int, ctypes.c_int,
+        ]
+        x11.XGetSubImage.restype = ctypes.POINTER(self._XImage)
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.libc.malloc.argtypes = [ctypes.c_size_t]
+        self.libc.malloc.restype = ctypes.c_void_p
+        self.libc.free.argtypes = [ctypes.c_void_p]
+
+        self.dpy = x11.XOpenDisplay(b":1")
+        if not self.dpy:
+            raise RuntimeError("DirectX11VideoTrack: could not open X display :1")
+        root = x11.XDefaultRootWindow(self.dpy)
+        self.root = root
+        visual = x11.XDefaultVisual(self.dpy, x11.XDefaultScreen(self.dpy))
+        depth = x11.XDefaultDepth(self.dpy, x11.XDefaultScreen(self.dpy))
+        self.ximg = x11.XCreateImage(self.dpy, visual, depth, 2, 0, None, width, height, 32, 0)
+        if not self.ximg:
+            x11.XCloseDisplay(self.dpy)
+            raise RuntimeError("DirectX11VideoTrack: XCreateImage failed")
+        self.bpl = int(self.ximg.contents.bytes_per_line)
+        self.buf_size = self.bpl * height
+        self.buf_ptr = self.libc.malloc(self.buf_size)
+        if not self.buf_ptr:
+            raise RuntimeError("DirectX11VideoTrack: buffer allocation failed")
+        self.ximg.contents.data = self.buf_ptr
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="x11cap")
+        logger.info("DirectX11VideoTrack started %dx%d @ %d fps (in-process XGetSubImage, zero pipe backlog)", width, height, fps)
+
+    def _capture_and_convert(self):
+        import time
+        x11 = self.x11
+        t0 = time.perf_counter()
+        res = x11.XGetSubImage(self.dpy, self.root, 0, 0, self.width, self.height, 0xFFFFFFFFFFFFFFFF, 2, self.ximg, 0, 0)
+        x11.XSync(self.dpy, 0)
+        if not res:
+            raise RuntimeError("XGetSubImage failed")
+        raw = np.ctypeslib.as_array((ctypes.c_uint8 * self.buf_size).from_address(self.buf_ptr)).reshape(self.height, self.bpl)[:, :self.width * 4].reshape(self.height, self.width, 4)
+        yuv = av.VideoFrame.from_ndarray(np.ascontiguousarray(raw), format="bgra").reformat(format="yuv420p")
+        t1 = time.perf_counter()
+        yuv.pts = self._pts
+        yuv.time_base = Fraction(1, 90000)
+        return yuv, (t1 - t0) * 1000.0
+
+    async def recv(self):
+        import time
+        if self._closed:
+            raise MediaStreamError("Video track closed")
+        # Fixed-rate delivery schedule; skip missed slots rather than burst-catch-up.
+        now = time.monotonic()
+        if self._next_deadline is None:
+            self._next_deadline = now + self._interval
+            target = now
+        else:
+            target = self._next_deadline
+            self._next_deadline += self._interval
+            if now > self._next_deadline + self._interval:
+                self._next_deadline = now + self._interval
+                target = now
+        wait = target - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        if self._closed:
+            raise MediaStreamError("Video track closed")
+
+        loop = asyncio.get_running_loop()
+        yuv, cap_ms = await loop.run_in_executor(self._executor, self._capture_and_convert)
+        yuv.pts = self._pts
+        yuv.time_base = Fraction(1, 90000)
+        self._pts += self._pts_step
+
+        self._frames_done += 1
+        self._cap_acc_ms += cap_ms
+        if cap_ms > self._cap_max_ms:
+            self._cap_max_ms = cap_ms
+        if self._frames_done >= 150:
+            logger.info(
+                "DirectX11VideoTrack window=150 capture+convert avg=%.2f ms max=%.2f ms",
+                self._cap_acc_ms / self._frames_done, self._cap_max_ms,
+            )
+            self._frames_done = 0
+            self._cap_acc_ms = 0.0
+            self._cap_max_ms = 0.0
+        return yuv
+
+    def stop(self):
+        if self._closed:
+            return
+        self._closed = True
+        super().stop()
+        try:
+            # Wait for any in-flight X call on our dedicated thread to finish before
+            # touching XImage / closing display (safe teardown, runs once on close).
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        except Exception:
+            pass
+        try:
+            if self.ximg:
+                self.ximg.contents.data = None
+                self.x11.XFree(self.ximg)
+                self.ximg = None
+            if self.buf_ptr:
+                self.libc.free(self.buf_ptr)
+                self.buf_ptr = None
+            if self.dpy:
+                self.x11.XCloseDisplay(self.dpy)
+                self.dpy = None
+        except Exception:
+            pass
+
+
 class PulseAudioTrack(MediaStreamTrack):
     kind = "audio"
 
@@ -491,6 +664,7 @@ class NativeSession:
     def __init__(self):
         self.width, self.height = parse_resolution(os.environ.get("GAME_RESOLUTION", "1280x720"))
         self.game_fps = int(os.environ.get("GAME_VIDEO_FPS", "30"))
+        self.capture_mode = os.environ.get("VNM_VIDEO_CAPTURE", "direct")
         self.save_dir = os.environ.get("GAME_SAVE_DIR", "/saves/default/game")
         self.game_dir = os.environ.get("GAME_DIR", "/game") or "/game"
         self.launch_script = os.path.basename(os.environ.get("GAME_LAUNCH_SCRIPT", ""))
@@ -722,7 +896,14 @@ class NativeSession:
             self.active_peer = None
 
         pc = RTCPeerConnection(configuration=self._ice_config())
-        video_track = RawVideoTrack(self.width, self.height, self.game_fps)
+        if self.capture_mode == "direct":
+            try:
+                video_track = DirectX11VideoTrack(self.width, self.height, self.game_fps)
+            except Exception as exc:
+                logger.warning("DirectX11 capture init failed (%s), falling back to ffmpeg x11grab", exc)
+                video_track = RawVideoTrack(self.width, self.height, self.game_fps)
+        else:
+            video_track = RawVideoTrack(self.width, self.height, self.game_fps)
         audio_enabled = os.environ.get("GAME_AUDIO", "1") != "0"
         audio_track = PulseAudioTrack() if audio_enabled else None
         if audio_track is not None:
@@ -765,6 +946,7 @@ class NativeSession:
                         "width": self.width,
                         "height": self.height,
                         "fps": self.game_fps,
+                        "captureMode": self.capture_mode,
                         "bitrateMbps": round(VIDEO_BITRATE / 1_000_000, 2),
                     }))
             async for msg in ws:

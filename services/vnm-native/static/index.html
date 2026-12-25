@@ -307,7 +307,7 @@
           `jitter buf: avg ${summary.jbDelayMs ?? '—'} ms (target ${summary.jbTargetMs ?? '—'} ms)\n` +
           `decode: ${summary.decodeMs ?? '—'} ms/frame · dropped: ${summary.dropped ?? 0} · RTT: ${summary.rttMs ?? '—'} ms\n` +
           `keyframes: ${summary.keyFrames} · PLI sent: ${summary.pli} · freezes: ${summary.freezeCount}\n` +
-          `server: ${rtcHello ? rtcHello.encoder + ' · ' + rtcHello.width + 'x' + rtcHello.height + ' · ' + rtcHello.fps + ' fps · ' + rtcHello.bitrateMbps + ' Mbps' : '—'}`;
+          `server: ${rtcHello ? rtcHello.encoder + ' · ' + (rtcHello.captureMode || 'ffmpeg') + ' · ' + rtcHello.width + 'x' + rtcHello.height + ' · ' + rtcHello.fps + ' fps · ' + rtcHello.bitrateMbps + ' Mbps' : '—'}`;
       } catch {}
     }
 

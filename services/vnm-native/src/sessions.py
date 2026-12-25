@@ -480,6 +480,7 @@ class SessionManager:
                         "RENPY_SEARCHPATH": "/opt/vnm-config",
                         "GAME_VIDEO_FPS": str(self.settings.get("game_fps", 30)),
                         "GAME_AUDIO": "1" if self.settings.get("audio_enabled", True) else "0",
+                        "VNM_VIDEO_CAPTURE": self.settings.get("video_capture", "direct"),
                         "VNM_LP_THREADS": str(self.settings.get("lp_threads", 4)),
                         "VNM_VIDEO_BITRATE": str(bitrate_bps),
                         "SIGNAL_TOKEN": signal_token,
