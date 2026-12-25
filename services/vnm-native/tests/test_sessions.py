@@ -64,8 +64,8 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(s3["audio_enabled"])
         self.assertEqual(s3["lp_threads"], 8)
         self.assertTrue(settings_from_env({})["audio_enabled"])
-        self.assertEqual(settings_from_env({})["video_capture"], "direct")
-        self.assertEqual(settings_from_env({"VNM_VIDEO_CAPTURE": "ffmpeg"})["video_capture"], "ffmpeg")
+        self.assertEqual(settings_from_env({})["video_capture"], "ffmpeg")
+        self.assertEqual(settings_from_env({"VNM_VIDEO_CAPTURE": "direct"})["video_capture"], "direct")
         self.assertEqual(settings_from_env({"VNM_NATIVE_GAME_FPS": "999"})["game_fps"], 60)
 
 

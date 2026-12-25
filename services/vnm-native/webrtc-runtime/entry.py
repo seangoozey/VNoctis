@@ -664,7 +664,7 @@ class NativeSession:
     def __init__(self):
         self.width, self.height = parse_resolution(os.environ.get("GAME_RESOLUTION", "1280x720"))
         self.game_fps = int(os.environ.get("GAME_VIDEO_FPS", "30"))
-        self.capture_mode = os.environ.get("VNM_VIDEO_CAPTURE", "direct")
+        self.capture_mode = os.environ.get("VNM_VIDEO_CAPTURE", "ffmpeg")
         self.save_dir = os.environ.get("GAME_SAVE_DIR", "/saves/default/game")
         self.game_dir = os.environ.get("GAME_DIR", "/game") or "/game"
         self.launch_script = os.path.basename(os.environ.get("GAME_LAUNCH_SCRIPT", ""))
