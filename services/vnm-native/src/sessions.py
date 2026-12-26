@@ -699,6 +699,9 @@ class SessionManager:
                     },
                     shm_size="1g",
                     mem_limit=self.settings["mem_limit"],
+                    memswap_limit=self.settings["mem_limit"],
+                    cap_drop=list(self.settings["cap_drop"]) if self.settings.get("cap_drop") is not None else ["ALL"],
+                    init=True,
                     nano_cpus=int(self.settings["cpus"] * 1_000_000_000),
                     pids_limit=512,
                     security_opt=["no-new-privileges:true"],
@@ -1012,6 +1015,21 @@ def rewrite_sdp_dual_candidates(
     return "".join(out) if saw_media else ""
 
 
+def valid_ipv4_literal(value: str | None, allow_loopback: bool = False) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if addr.version != 4 or addr.is_multicast or addr.is_unspecified:
+        return None
+    if addr.is_loopback and not allow_loopback:
+        return None
+    return str(addr)
+
+
 def rewrite_sdp_for_loopback(
     sdp: str,
     mapped_port: int | None,
@@ -1023,7 +1041,9 @@ def rewrite_sdp_for_loopback(
     With port=None only filters mDNS .local candidates; otherwise keeps host
     candidates rewritten to <advertise_ip>:<mapped_port> and drops non-host
     candidates. advertise_ip defaults to 127.0.0.1 for loopback-only operation.
+    Never writes non-IPv4 strings (FQDNs, malformed values) into candidate lines.
     """
+    valid_adv_ip = valid_ipv4_literal(advertise_ip, allow_loopback=True)
     out: list[str] = []
     for line in sdp.splitlines(keepends=True):
         stripped = line.strip()
@@ -1034,11 +1054,11 @@ def rewrite_sdp_for_loopback(
                 # Unresolvable mDNS names never route over direct port mapping.
                 continue
             if mapped_port is not None:
-                if len(parts) >= 8 and parts[6].lower() == "typ" and parts[7] == "host":
-                    parts[4] = advertise_ip
+                if len(parts) >= 8 and parts[6].lower() == "typ" and parts[7] == "host" and valid_adv_ip:
+                    parts[4] = valid_adv_ip
                     parts[5] = str(mapped_port)
                     out.append("a=candidate:" + " ".join(parts) + ending)
-                # Drop non-host candidates when using direct loopback port mapping.
+                # Drop non-host candidates (or all candidates if IP invalid) on direct mapping.
                 continue
         out.append(line)
     return "".join(out)

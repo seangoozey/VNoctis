@@ -53,8 +53,11 @@ async def lifespan(app: FastAPI):
     app.state.manager = manager
     app.state.bench_store = None
     app.state.public_ip_cache = None
-    if not settings.get("standalone_ui", True) and len(settings.get("internal_token") or "") < 16:
-        raise RuntimeError("NATIVE_INTERNAL_TOKEN (>=16 chars) is required when VNM_NATIVE_STANDALONE_UI=0.")
+    if not settings.get("standalone_ui", True) and len(settings.get("internal_token") or "") < 32:
+        raise RuntimeError(
+            "NATIVE_INTERNAL_TOKEN (>=32 characters) is required when VNM_NATIVE_STANDALONE_UI=0. "
+            "Generate with: openssl rand -hex 32"
+        )
     with suppress(Exception):
         _get_bench_store()
     try:
@@ -179,6 +182,8 @@ async def health():
 
 @app.post("/api/login")
 async def login(body: LoginBody):
+    if not _standalone():
+        raise HTTPException(status_code=404, detail="Standalone UI disabled.")
     if not _token_valid(body.token):
         raise HTTPException(status_code=401, detail="Invalid token.")
     response = JSONResponse({"ok": True})
@@ -442,9 +447,10 @@ async def _run_webrtc_proxy(websocket: WebSocket, session_id: str, dual_candidat
 
     upstream_url = f"ws://{session['ip']}:8080/ws?token={session['signalToken']}"
     try:
-        upstream = await websockets.connect(upstream_url, max_size=4 * 1024 * 1024, ping_interval=None)
+        upstream = await websockets.connect(upstream_url, max_size=4 * 1024 * 1024, ping_interval=None, open_timeout=15)
     except Exception as exc:
-        logger.warning("WebRTC signaling upstream failed: %s", exc)
+        # Log exception class only: websocket exception strings can include URL query (?token=...).
+        logger.warning("WebRTC signaling upstream failed for session %s (%s)", session_id, type(exc).__name__)
         await websocket.close(code=1011)
         return
 
@@ -457,12 +463,19 @@ async def _run_webrtc_proxy(websocket: WebSocket, session_id: str, dual_candidat
     settings = manager.settings
     lan_ip = (settings.get("lan_ip") or "").strip()
     wan_ip = (await _get_public_ip()) if dual_candidates else ""
-    adv_ip = (settings.get("advertise_ip") or "").strip()
-    if not adv_ip:
-        host_hdr = (websocket.headers.get("host") or "").split(":")[0].strip()
-        adv_ip = host_hdr if host_hdr and host_hdr != "localhost" else "127.0.0.1"
-    session["advertiseIp"] = wan_ip or adv_ip
-    session["lanCandidateIp"] = lan_ip or None
+    from sessions import valid_ipv4_literal
+    override_ip = valid_ipv4_literal(settings.get("advertise_ip"), allow_loopback=True)
+    host_hdr = (websocket.headers.get("host") or "").split(":")[0].strip()
+    if dual_candidates:
+        # Integrated mode: advertise only verified IPv4 literals (LAN + discovered WAN),
+        # never the WS Host header domain. If both fail, omit candidates cleanly and flag it.
+        fallback_ip = override_ip or valid_ipv4_literal(lan_ip, allow_loopback=False)
+        adv_ip = fallback_ip or ""
+        session["advertiseIp"] = wan_ip or fallback_ip or None
+    else:
+        adv_ip = override_ip or valid_ipv4_literal(host_hdr, allow_loopback=True) or "127.0.0.1"
+        session["advertiseIp"] = adv_ip
+    session["lanCandidateIp"] = valid_ipv4_literal(lan_ip, allow_loopback=False) or None
 
     async def browser_to_upstream():
         while True:
@@ -492,7 +505,13 @@ async def _run_webrtc_proxy(websocket: WebSocket, session_id: str, dual_candidat
                             rewritten = rewrite_sdp_dual_candidates(
                                 msg["sdp"], session["hostUdpPort"], lan_ip=lan_ip or None, wan_ip=wan_ip or None
                             )
+                            if not rewritten and not adv_ip:
+                                logger.warning(
+                                    "No valid LAN/WAN IPv4 candidate available for session %s; answer has no host candidates. Set VNM_NATIVE_LAN_IP.",
+                                    session_id,
+                                )
                             msg["sdp"] = rewritten or rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"], advertise_ip=adv_ip)
+                            msg["wanAvailable"] = bool(wan_ip)
                         else:
                             msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"], advertise_ip=adv_ip)
                         message = json.dumps(msg)
@@ -500,25 +519,35 @@ async def _run_webrtc_proxy(websocket: WebSocket, session_id: str, dual_candidat
                     pass
                 await websocket.send_text(message)
 
+    pump_browser: asyncio.Task | None = None
+    pump_upstream: asyncio.Task | None = None
     try:
-        done, pending = await asyncio.wait(
-            {asyncio.create_task(browser_to_upstream()), asyncio.create_task(upstream_to_browser())},
+        pump_browser = asyncio.create_task(browser_to_upstream())
+        pump_upstream = asyncio.create_task(upstream_to_browser())
+        done, _pending = await asyncio.wait(
+            {pump_browser, pump_upstream},
             return_when=asyncio.FIRST_COMPLETED,
         )
-        for task in pending:
-            task.cancel()
         for task in done:
             with suppress(Exception):
                 task.exception()
     except Exception as exc:
-        logger.info("WebRTC signaling bridge closed: %s", exc)
+        logger.info("WebRTC signaling bridge closed (%s)", type(exc).__name__)
     finally:
         session["activeStreams"] = max(0, session["activeStreams"] - 1)
         session["lastViewerAt"] = time.time()
+        # Ensure cancelled pump tasks actually finish before releasing sockets (no FD/task leaks).
+        for t in (pump_browser, pump_upstream):
+            if t is not None and not t.done():
+                t.cancel()
+        for t in (pump_browser, pump_upstream):
+            if t is not None:
+                with suppress(Exception, asyncio.CancelledError):
+                    await t
         with suppress(Exception):
-            await upstream.close()
+            await asyncio.wait_for(upstream.close(), timeout=5)
         with suppress(Exception):
-            await websocket.close()
+            await asyncio.wait_for(websocket.close(), timeout=5)
 
 
 # ── Legacy standalone WebRTC signaling WS (disabled when standalone_ui=False) ──
@@ -559,9 +588,9 @@ class InternalCreateSessionBody(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     librarySubdir: str = Field(min_length=1, max_length=400)
     launchScript: str = Field(min_length=1, max_length=128)
-    resolution: str | None = "1920x1080"
-    gameFps: int | None = 30
-    bitrateMbps: float | None = 12.0
+    resolution: str | None = Field(default="1920x1080", pattern=r"^(1920x1080|1280x720)$")
+    gameFps: int | None = Field(default=30, ge=15, le=60)
+    bitrateMbps: float | None = Field(default=12.0, ge=1, le=40)
     skipSplash: bool | None = True
     patchBundleId: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     patchCount: int = Field(default=0, ge=0, le=500)

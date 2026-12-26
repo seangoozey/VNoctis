@@ -10,4 +10,4 @@ COPY static/ ./static/
 
 EXPOSE 8080
 
-CMD ["python", "-m", "uvicorn", "main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["python", "-m", "uvicorn", "main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8080", "--ws-max-size", "4194304"]

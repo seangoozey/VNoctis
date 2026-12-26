@@ -28,7 +28,7 @@ RUN curl -fsSL "https://github.com/VirtualGL/virtualgl/releases/download/${VIRTU
   && rm -rf /var/lib/apt/lists/* \
   && test -x /opt/VirtualGL/bin/vglrun
 
-RUN pip install --no-cache-dir aiortc==1.18.0 numpy==2.2.1 aiohttp==3.11.11
+RUN pip install --no-cache-dir aiortc==1.18.0 numpy==2.2.1 aiohttp==3.14.5
 
 RUN useradd -m -u 1000 gameuser \
   && mkdir -p /tmp/.X11-unix /saves \

@@ -1,5 +1,7 @@
-fastapi==0.115.6
-uvicorn[standard]==0.32.1
+fastapi==0.168.5
+starlette==1.11.2
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
 httpx==0.28.1
 docker==7.1.0
 websockets==14.1
