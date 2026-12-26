@@ -55,6 +55,7 @@ model User {
   username     String         @unique
   passwordHash String                                     // bcrypt hash (cost factor 12)
   role         String         @default("viewer")          // "admin" | "viewer"
+  nativeStreamAllowed Boolean      @default(true)           // Per-user native container streaming capability (admin toggles in User Management)
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
   favorites    UserFavorite[]
@@ -287,4 +288,25 @@ model ImportUpload {
   job WorkJob @relation(fields: [id], references: [id], onDelete: Cascade)
   @@index([ownerId, expiresAt])
   pendingChunks String @default("[]")
+}
+
+// Native streaming session ownership & metadata mirror. Scalar userId/gameId are
+// intentional (no FK cascade on game deletion; session history rows persist for audit).
+model NativeSession {
+  id           String    @id
+  userId       String
+  gameId       String
+  status       String    @default("starting")
+  resolution   String    @default("1920x1080")
+  gameFps      Int       @default(30)
+  bitrateMbps  Float     @default(12.0)
+  skipSplash   Boolean   @default(true)
+  hostUdpPort  Int?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  lastViewerAt DateTime?
+  stoppedAt    DateTime?
+
+  @@index([userId, createdAt])
+  @@index([userId, gameId, status])
 }

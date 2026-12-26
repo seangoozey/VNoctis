@@ -1,6 +1,82 @@
 # vnm-native Implementation Plan (Draft)
 
-Status: Draft — no runtime implementation yet. Items marked **[Owner]** were confirmed in discussion; items marked **[Proposed]** are recommended defaults still open to owner adjustment. See `decisions.md`.
+**Integration architecture & M1 implementation:** see [`integration-plan.md`](./integration-plan.md) (D35–D37, O1–O6 locked) and [`integrated-deploy.md`](./integrated-deploy.md) for running M1 on branch `feature/native-integration`. M1 is implemented on `feature/native-integration`; unmerged, M4 security audit and explicit owner approval required before `main` merge or WAN enablement. (Sections below describe the earlier Phase 0 prototype and remain as design history.)
+
+Status: **Direction: pursue VNoctis integration (D35, 2026-12-25; supersedes open-ended pause in D34); still unmerged on `feature/vnm-native` (PR #4 open, not merged).** Phase 0 prototype + server GPU (VirtualGL/NVENC) + Milestone B1 objective bench suite are implemented and verified (`services/vnm-native/`, `compose.native-local.yml`, `compose.native-server.yml`). Technical feasibility succeeded; owner judged long-run personal value vs effort "middling at best, probably" relative to the alternative of native local installs with Syncthing save sync on fixed devices (phone excepted). Direct UDP port forwards remain interim transport until the full security audit **after** `vnm-api`/web-auth integration. TURN/Tailscale transport work is explicitly deferred by D35; B2 (`loopRtt`) and launch-setting selectors remain unapproved unless part of the upcoming integration plan. Items marked **[Owner]** were confirmed in discussion; items marked **[Proposed]** are recommended defaults still open to owner adjustment. See `decisions.md` (notably D10 time-cost/return metric, D11 no 7.4 web runtime work, D12 per-session game containers, D32 B1 scope, D34 verdict/pause).
+
+## Phase 0 (current): Local-only prototype, browser-tested by owner
+
+- **Scope:** Standalone local compose stack (`compose.native-local.yml`) with one Python FastAPI supervisor (`vnm-native`) and KasmVNC-based per-session game containers.
+- **Local-only binding:** published only on `127.0.0.1:${VNM_NATIVE_PORT:-8310}` — unreachable from LAN or WAN. A local token (`VNM_NATIVE_LOCAL_TOKEN`, HttpOnly cookie for iframe/WS handshake) gates API and proxy requests.
+- **Why sibling containers (D12) rather than one shared container:** each session gets a clean KasmVNC container with cgroup limits, read-only game volume mount, no internet network access (dedicated `internal` Docker network reachable only by supervisor), and disposable teardown (`stop` + `remove`). The supervisor is the only component holding `/var/run/docker.sock`.
+- **Secure stream proxy:** browser iframe and WebSocket connect to the supervisor at `/s/{sessionId}/...`; supervisor strips the prefix, connects to `https://<container-ip>:6901` (KasmVNC runs with `-sslOnly`) and injects `Authorization: Basic kasm_user:<random VNC_PW>` server-side. Subprotocols are forwarded so noVNC binary WebSockets negotiate cleanly.
+- **Save persistence:** named Docker volume `vnm-native-saves` mounted at `/saves`; game launched with `--savedir /saves/<userId>/<gameId>` (Ren'Py 7.4+ supports `--savedir`). Per-user and per-game subfolders prevent cross-user overwrites and persist across container stops/restarts.
+- **Game mounting without Windows/host path translation bugs:** game files are staged once into a named Docker volume (`vnm-native-game-ac`) from the local `test-data` bind mount, then mounted read-only into game containers. Named volumes work identically on Windows Docker Desktop and Linux servers and avoid host-path lookup issues when creating sibling containers over Docker socket.
+- **Guardrails:** `VNM_NATIVE_MAX_SESSIONS` (default 2), idle reaper when zero WebSocket viewers remain (`VNM_NATIVE_IDLE_TIMEOUT_SECONDS`, default 900s), container memory/CPU limits via env (`VNM_NATIVE_MEM_LIMIT` default `4g`, `VNM_NATIVE_CPUS` default `4`), orphan cleanup on supervisor startup scoped by project label.
+- **Explicitly deferred until owner approves local prototype results:** integration into `vnm-api` (`/api/v1/native/...`), VNoctis JWT auth / `useAuth.jsx` binding, React embedded player in `vnm-ui`, Docker socket proxy/rootless hardening, GPU pass-through profile on Linux server, catalog-wide auto-discovery beyond configured local games.
+
+### Phase 0 verification results (2026-12-24, Windows Docker Desktop + Chromium via Playwright)
+
+Verified end-to-end with `AnotherChance` (`test-data/AnotherChance-v1.69-pc`, native 7.4.4 Linux binary):
+
+- `vnm-native-local` publishes **only** `8080/tcp -> 127.0.0.1:8310`.
+- Static preflight of native libs: `ldd` on `AnotherChance` and bundled `.so` files in the runtime image reported **zero missing shared libraries**.
+- Game launch → KasmVNC ready → HTTP proxy `200` → WebSocket proxy handshake returns RFB banner `RFB 003.008` with Basic Auth injected server-side (browser never sees VNC password).
+- Visual screenshots verified: Content Warning screen → click **Yes, continue** → animated main menu → **New Game** → in-game dialogue (custom AC `BaseChar` textbox renders natively) → `Escape` Save Game menu.
+- Audio verified in browser: `/api/sessions/<id>/audio.pcm` PCM stream drove Web Audio (`AudioContext.state: running`, ~3.75 MB PCM received over a ~40 s play session, zero audio errors).
+- Save persistence verified: saved slot 1 (`Day 1 - Bedroom`) into `/saves/local-user/another-chance/1-1-LT1.save`, clicked **Stop session** (game container removed, saves volume retained), relaunched a **new** game container, and **Load Game** displayed the saved thumbnail/entry.
+- Only HTTP >= 400 response during browser session was the intentional initial `401` before login. Unit tests: 9/9 passing in Linux container.
+
+Operational gotchas discovered (documented so future sessions don't rediscover them):
+1. Kasm `vnc_startup.sh` interpolates `$KASM_SVC_SEND_CUT_TEXT` and `$KASM_SVC_ACCEPT_CUT_TEXT` directly as CLI flags — never set them to `"0"`.
+2. `shutil.copyfile` staging drops execute bits; use `copy2` and explicitly `chmod 0755` `.sh` scripts and `lib/linux-x86_64` contents on the named volume (game mount itself is read-only).
+3. Do not point the iframe or start audio while session status is `starting`; wait for `running` (otherwise iframe loads supervisor's JSON error response and audio attaches before Pulse is ready).
+4. Kasm `index.html` `initSetting` reads URL query parameters first — passing `?path=s/<id>/websockify&autoconnect=true&resize=scale` routes noVNC's WebSocket cleanly through our subpath proxy; strip COOP/COEP/CSP/X-Frame-Options headers when proxying.
+5. Kasm serves no files on `HEAD` (returns 404); HTTP proxy uses real method requests from browser `GET`s.
+
+### Phase 0b — WebRTC transport spike (2026-12-24, default transport for owner evaluation)
+
+Owner verdict on VNC spike: interface responsive, proof-of-concept functional, but picture looked washed-out/blurry (Kasm Medium JPEG cap) and custom AudioWorklet PCM audio lagged or dropped out under tightened backlog caps. Rather than keep tuning two independent pipes (RFB pixels + ad-hoc PCM stream), added a native WebRTC transport (`services/vnm-native/webrtc-runtime/`, `mode="webrtc"`, default):
+
+- Per-session WebRTC game containers run Xvfb (default `1280x720` native AC resolution, undecorated Openbox placed at 0,0 — no maximize letterboxing), PulseAudio null sink + monitor, and the native Linux game binary with `--savedir /saves/<userId>/<gameId>`.
+- A small Python `aiortc` server in that container streams **one `RTCPeerConnection`** carrying H.264 video (`x11grab` 30 fps → custom libx264 Baseline `ultrafast`/`zerolatency` 5–16 Mbps encoder) and Opus audio (`vnm_sink.monitor` 48 kHz stereo 20 ms frames). Browser renders into native `<video>` (`autoplay playsinline`), getting native browser A/V sync.
+- Loopback UDP transport without TURN: one fixed container UDP port (`10000`) published on a random host loopback port (`127.0.0.1:<port>`); supervisor proxies signaling WS and rewrites answer SDP host candidates to `127.0.0.1:<mapped_port>` (offers strip `.local` mDNS). Containers must attach to normal bridge `vnm-native-ingress` because Docker ignores published ports on `internal: true` networks.
+- Mouse/wheel/keyboard forwarded as JSON over the signaling WebSocket and injected via X11 XTest (`libX11`/`libXtst` ctypes, letterbox-normalized coordinates).
+- Verified with Playwright on AC: `1280x720` ~30 fps H.264, ~4.9 Mbps on detailed menu art, ~120 kbps Opus audio during menu music, XTest click passed Content Warning and started New Game, `Space` advanced dialogue, reconnect attaches to the same game process and existing `--savedir` saves, 11/11 unit tests pass. Subjectively comparing A/V sync and feel is now with the owner.
+
+## Phase 0c (BUILT 2026-12-24): Latency/sharpness optimization & live tuning bench
+
+**Status: stabilized after owner regression report (see D17).** D16's first pass (DataChannel input, REMB/manual NVENC context rebuilds, non-blocking latest-frame drain, per-click XOpenDisplay/XSync) caused 8–12 s freezes in owner testing and was reverted. Kept: zero-lookahead NVENC with `forced-idr=1` at fixed per-session bitrate (no REMB rebuilds), `54938ee` blocking pipe-paced capture at fixed FPS, direct WS XTest input on one persistent display, XFixes styled cursor canvas (custom art, no OS cursor), fullscreen wrapper + pause guard, external-link toast, game render-FPS cap slider, and `getStats` HUD. `playoutDelayHint` and live REMB/context-rebuild sliders are deliberately excluded. Next: owner subjective re-test on `http://127.0.0.1:8310/`; only then bounded 60 fps capture experiment or server GPU OpenGL prep.
+
+Summary of next prototype pass once owner approves:
+1. **Zero-buffer NVENC:** `tune=ull`, `zerolatency=1`, `delay=0`, `rc-lookahead=0`, `bf=0` — measured 10/10 input frames emitted immediately vs. 8/10 with `tune=ll` (~67 ms saved). Verify visually for artifacts.
+2. **Styled cursor at local speed (no system cursor, keep custom cursor art):** deliver game cursor bitmap + hotspot (XFixes cursor image or `renpy.config.mouse` export) to browser canvas overlay positioned by local mouse; hide in-video cursor without leaving a double cursor. Must not use generic arrow overlay.
+3. **Adaptive bitrate & network input:** honor RTCP REMB `target_bitrate` via live NVENC `bit_rate` update, small VBV window, avoid IDR bursts (`intra-refresh` or long GOP + PLI keyframes), `spatial-aq` for text. Input over WebRTC DataChannels (`unordered, maxRetransmits=0` for `mousemove`, ordered reliable for clicks/keys) directly inside `RTCPeerConnection` — removes Python supervisor WS relay hop and TCP head-of-line blocking.
+4. **Resolution / text legibility:** 1920×1080 (or client-matched) render target with 1:1 mapping; measure llvmpipe CPU before raising `VNM_NATIVE_GAME_FPS` above 30. Target ~50 ms glass-to-glass (≤100 ms max bar for mini-game click timing).
+5. **Live tuning HUD in player:** sliders/selects for render FPS, capture FPS, bitrate, NVENC quality/AQ knobs, `track.playoutDelayHint` — live without rebuilds; resolution change explicitly marked restart-required. Live stats overlay (fps, Mbps, jitter buffer avg/target, decode ms, drops, RTT) shown next to controls.
+6. **Fullscreen & external link hygiene:** fullscreen wrapper `<div>` (not `<video>` — Chrome pauses video on click in native video fullscreen); intercept external `http(s)` links so they open in host browser or are safely stubbed rather than hanging/crashing container games.
+
+---
+
+## Phase 1 (current R&D): Intranet LAN testing + Tesla P40 GPU OpenGL (2026-12-25)
+
+Work stays on `feature/vnm-native` (no merge to `main` until owner asks). Order:
+1. **Intranet LAN validation** (built 2026-12-25, local LAN-IP verified): enable LAN mode with `VNM_NATIVE_BIND=0.0.0.0` on supervisor/local server; connect from a second LAN device (laptop/phone/desktop on same LAN); run the **Tuning → Run responsiveness benchmark** on both devices and compare HUD metrics (g2g median/p90/max, WS RTT, jitter buffer ms, fps).
+2. **Tesla P40 server bring-up** (Linux server, driver `570.172.08`):
+   - Prereqs on host: `nvidia-container-toolkit` working for Docker, full graphics userspace for 570.172.08 present (`libGLX_nvidia`, `libEGL_nvidia`), P40 visible via `nvidia-smi`.
+   - Set `VNM_NATIVE_GPU=1`, `VNM_NATIVE_WSL_GPU_LIBS=0`, `VNM_NATIVE_BIND=0.0.0.0` on server. Verify `h264_nvenc` is selected (server `hello` in HUD shows encoder).
+   - Replace CPU `llvmpipe` OpenGL rendering with P40 GPU OpenGL: **implemented (D24)** — VirtualGL 3.1.5 (`vglrun -d egl0 -c proxy`, EGL back end) compositing into Xvfb `:1`, keeping direct X11 capture/input/cursor unchanged, with `glxinfo -B` software-renderer probe and automatic `llvmpipe` fallback (`gl_mode=vgl` default on server compose, `cpu` locally). `VNM_VIDEO_CAPTURE=direct` default restored (D24). Measure on P40 with built-in responsiveness benchmark + real hover A/B before and after at 720p/1080p; confirm HUD `GL:` line shows Tesla/NVIDIA renderer and `nvidia-smi` lists the game process. Fallback plan if headless EGL fails on P40: headless NVIDIA Xorg `:0` + `vglrun -d :0` (not yet implemented).
+3. Keep 30 fps capture/render default (D19 A/B showed 60 fps not worth it on llvmpipe); re-test on GPU OpenGL only after baseline on P40 is measured.
+4. **GPU OpenGL on P40 verified by owner (D25):** `Tesla P40/PCIe/SSE2` via VirtualGL EGL, session CPU ~400% → ~62.5%; hover lag unchanged between 720p/1080p. Browser `<video>` queue bypass via canvas direct draw (`MediaStreamTrackProcessor` → `<canvas>`) also built with Tuning A/B toggle, later superseded by D31 default (`video`).
+5. **Phase 1 pause point reached (D31, 2026-12-25):** Owner prefers `video` render mode (now default in UI `r4`, with audio fixed in D29). Phase 1 R&D goals are demonstrated on the P40 server: non-web-buildable Ren'Py games run natively in browser, GPU GL renders on P40 (CPU ~400% → ~62.5%), NVENC + Opus audio + per-session saves work. Latency micro-chasing is paused by owner. Next decisions (owner-gated, not started): whether to keep `vnm-native` as a standalone intranet stack or integrate into VNoctis (`vnm-api` session API + auth ticket + `vnm-ui` embedded player — Phases 2+ below), and whether to merge `feature/vnm-native` to `main` (PR #4, currently unmerged by owner request).
+
+---
+
+## Planned objective bench suite (design only, not implemented)
+
+- Proposal document: [`docs/vnm-native/benchmark-plan.md`](benchmark-plan.md) — modest, sequence-matched client→server→client probes (`wsPing`, `loopRtt` game-loop RTT, deterministic X-window stream tail `xTail`, plus `streamHealth`), strict anti-D30 statistical rules (browser clock only, timeouts counted with timeout-cap percentile, raw samples kept, Python unit-tested summary math), session-grouped Quick/Single/Extended batteries, preflight confound checks (tab visibility, ICE candidate/relay reporting, baseline RTT), per-case server-side persistence on a dedicated Docker volume with JSON/CSV export and cross-instance import, History / Run detail / Compare UI design, and Milestones B1 (core probes + storage + UI) and B2 (game-loop RTT overlay) with fault-injection validation of the bench itself.
+
+## Original full-integration draft (kept for reference once prototype is validated)
 
 ## 1. Topology and services
 
