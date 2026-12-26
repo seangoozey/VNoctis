@@ -1,4 +1,4 @@
-# Native GPU Streaming (vnm-native) — Integrated Deployment Guide (M1 + M2)
+# Native GPU Streaming (vnm-native) — Integrated Deployment Guide
 
 This describes the **integrated** native streaming mode implemented on `feature/native-integration` (Milestones M1 and M2 of [`integration-plan.md`](./integration-plan.md), owner decisions D35–D37, D41). It runs the native Linux Ren'Py build of a game in a per-session Docker container on the server and streams H.264 video + Opus audio over WebRTC to the VNoctis React UI.
 
@@ -125,11 +125,10 @@ The Docker Images workflow builds `vnoctis-vnm-native` and `vnoctis-vnm-native-w
 Build `vnm-api` and `vnm-ui` from the branch too (they contain the native API routes, migrations, and player UI — `main` images do not have them):
 
 ```bash
-docker build -t vnoctis-vnm-api:native-m1 ./services/vnm-api
-docker build -t vnoctis-vnm-ui:native-m1 ./services/vnm-ui
-docker build -t vnoctis-vnm-native:local ./services/vnm-native
-# Optional pre-build — VNM_NATIVE_AUTO_BUILD_RUNTIME=true builds this automatically if missing:
-docker build -t vnm-native-webrtc:local ./services/vnm-native/webrtc-runtime
+# Compose builds the supervisor, API, and UI images directly from this checkout
+# (set matching VNM_*_IMAGE tags below). The per-session game runtime image is
+# built automatically by the supervisor from source — no manual docker build needed.
+docker compose build vnm-api vnm-ui vnm-native
 ```
 
 In `.env` (keep all your existing `.env` values and override compose files unchanged):
@@ -151,7 +150,7 @@ Then (include any real local compose override `-f` files you still use — `comp
 ```bash
 docker compose config --quiet
 # (COMPOSE_PROFILES=native is in .env, so --profile is not needed)
-docker compose up -d --build vnm-ui vnm-native
+docker compose up -d --build vnm-api vnm-ui vnm-native
 ```
 
 With default `VNM_NATIVE_RUNTIME_AUTO_REBUILD=true`, the runtime image above is built from source on first startup/launch and automatically rebuilt whenever `services/vnm-native/webrtc-runtime` source files change — **no extra `.env` variables and no manual `docker build` of the runtime image are needed after `git switch`/`git pull`**. Only newly started game containers pick up a rebuilt image; already running sessions keep their existing container. On a cold first runtime build (several minutes), the launch modal and player show explicit "Building native game runtime image…" progress text and `vnm-api` allows up to 15 minutes instead of timing out at 2 minutes. Back up the SQLite data directory (`VNM_ROOT/data`) before recreating `vnm-api`; migrations add `User.nativeStreamAllowed` and `NativeSession` additively.
@@ -169,7 +168,8 @@ With default `VNM_NATIVE_RUNTIME_AUTO_REBUILD=true`, the runtime image above is 
   - Canvas direct frame drawing (`MediaStreamTrackProcessor` reader + `MessageChannel` with stale-frame drop — never accumulates a playback queue), audio on a dedicated `<audio>` element (browser A/V sync preserved in Video mode via combined `MediaStream` on `<video>`).
   - Top bar: `← Library` (detaches — **session keeps running** on server), live status pill, Canvas/Video switch (reconnects cleanly), live 30/60 FPS cap toggle (`tuning` message over WS without encoder rebuild), Mute, game cursor-art overlay toggle, Stats HUD (fps/Mbps/RTT/ICE candidate types/encoder), Reconnect, Fullscreen (requests fullscreen on the **wrapper div**, never `<video>`, and `<video controls={false}>` auto-resumes on pause so Chrome's video overlay controls never pause gameplay on click), and **`End session`** (explicit confirm, stops & removes container, preserves per-user saves on `vnm-native-saves`).
   - External links inside the game (e.g. Patreon) are intercepted by the runtime overlay and surface as an in-page **Open external link ↗** card rather than navigating away or failing silently.
-  - Reconnect uses a fresh single-use ticket. If the session ends or container exits, the player shows a clean stopped state with a one-click restart button.
+  - Reconnect uses a fresh single-use ticket. Normal game quit (`game-exit` push) and self-stops return straight to Library; explicit end-reason cards handle device takeover (`"Session opened on another device"`, with Back to Library and Resume on this device, code `4420`), admin kick (`"Ended by administrator"`, code `4423`), and idle timeout (`"Ended after inactivity"`, code `4424`), backed by `NativeSession.stopReason` and status polling. Generic "Stream disconnected" is only shown when the session is still running on the server.
+- **Lifecycle UX (post-review):** End session uses an app `ConfirmModal` (never `window.confirm`), fires a background stop with retries and immediately navigates to Library; game exit is watched by `entry.py` (`_watch_game`) so the container exits and is auto-removed after log capture; `GameDetailModal` shows `▶ Resume` for your running/starting session; top navbar **Native** link (monitor icon between Jobs and Users) opens `/admin/native` with a supervisor status monitor + rebuild button.
 - **Offline mode:** `/play-native/...` refuses to launch in offline mode and explains native streaming needs a server connection.
 
 ## Saves, patches, and lifecycle notes
@@ -246,6 +246,6 @@ Native launches now apply the game's **enabled VNoctis patches** (`GamePatch` ro
 
 ## Scope boundaries and required pre-merge work
 
-- **Not yet (optional M3):** web ↔ native save backup/sync bridge (`integration-plan.md` §6.2 M2/M3 manual save backup/restore and live sync were scoped separately from native patches; neither is required to merge native play + M2 value, and M3 live sync must never silently merge diverged saves). Standalone local R&D bench/compose (`compose.native-local.yml`) remains on branch `feature/vnm-native` (PR #4 stays open and unmerged).
+- **Not yet (optional M3):** web ↔ native save backup/sync bridge (`integration-plan.md` §6.2 M2/M3 manual save backup/restore and live sync were scoped separately from native patches; neither is required to merge native play + M2 value, and M3 live sync must never silently merge diverged saves). Standalone local R&D compose (`compose.native-local.yml`) is also present on this branch; R&D branch `feature/vnm-native` is retained on origin as an archive (PR #4 closed unmerged).
 - **M4 security audit (application/container):** implemented on `feature/native-security-audit` and documented in [`security-audit.md`](./security-audit.md) (findings register, `npm audit`/`pip-audit` results, live container/egress/FD-leak E2E evidence, and optional host firewall rules for `vnm-native-games`). Includes `CapDrop=ALL` (`VNM_NATIVE_CAP_DROP` escape hatch), ≥32-char `NATIVE_INTERNAL_TOKEN` enforced on both `vnm-api` and `vnm-native` at startup, WS rate limits and 4 MiB WS size caps on both proxy hops, and hardened WS bridge socket cleanup.
 - **Required before merging to `main`:** owner P40 GPU/VirtualGL smoke with `CapDrop=ALL` and owner external auth/WAN smoke (`security-audit.md` §6), plus **explicit owner approval**. PR #5 stays **unmerged** until then.

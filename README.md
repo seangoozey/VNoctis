@@ -60,6 +60,7 @@ These screenshots show the original interface. Dashboard, Jobs and save backup c
 - **Save Backups** — Reimportable VNoctis snapshot ZIPs, personal bulk backups and reviewed administrator migrations across users, including games not yet installed.
 - **Game Caching and Offline Preparation** — Reuse downloaded game assets and manage per-account offline preparation from the dashboard; see [download storage](docs/game-download-storage.md).
 - **In-Browser Player** — Full-screen iframe player with chrome bar, orientation hints for mobile, and save synchronization notices; on iOS (iPhone/iPad) the chrome bar is replaced with a minimal floating "← Library" pill overlay that auto-fades to maximise gameplay viewport
+- **Native Linux Game Streaming (optional)** — Stream a game's native Linux build from an isolated per-session Docker container on the server GPU (or CPU OpenGL fallback) into the browser over WebRTC (H.264 + Opus audio), for games that cannot build or run reliably as web builds; per-user server saves separate from browser saves, ephemeral enabled-patch overlays, explicit session-end reason screens, and an admin supervisor/benchmark page. See [Native Linux Game Streaming](#native-linux-game-streaming).
 - **Metadata Management** — Edit metadata manually, refresh from VNDB or Steam, force-link or unlink VNDB / Steam IDs via tabbed search with autocomplete, custom covers via URL
 - **Dark / Light Theme** — System-aware theme toggle with manual override, animated star-field background on build screens and library (dark mode), fully responsive from mobile to desktop
 - **Multi-User Authentication** — Database-backed user accounts with bcrypt password hashing, two roles (`admin` / `viewer`), persistent JWT sessions with `userId` + `role`, automatic session validation, login rate limiting, and an admin user management panel for creating, editing, and deleting accounts
@@ -68,16 +69,21 @@ These screenshots show the original interface. Dashboard, Jobs and save backup c
 - **Responsive Startup** — Verified Ren'Py web builds show interface-preparation progress and yield between screen batches. Loading avoids chained-timer throttling in hidden desktop tabs; mobile suspension still applies. Existing games need rebuilding. See [browser startup](docs/web-startup.md).
 - **Custom Loading Screen** — Branded web presplash image automatically replaces the default Ren'Py loading screen in all web builds
 - **Cloudflare R2 Publishing** — One-click publish of built web games to Cloudflare R2 object storage with real-time SSE progress streaming, automatic static gallery generation (self-contained HTML with integrated in-browser player), publish status badges on all cards, per-game unpublish, and an admin settings modal for credentials (AES-256-GCM encrypted at rest)
-- **Docker-Native** — Three-service Compose stack with health checks, builder resource limits, network isolation, and bind-mounted persistent data; a legacy standalone build file uses named volumes
+- **Docker-Native** — Three-service core Compose stack (plus an opt-in fourth `native` profile service for GPU streaming) with health checks, builder resource limits, network isolation, and bind-mounted persistent data; a legacy standalone build file uses named volumes
 
 ---
 
 ## 🏗️ Architecture
 
-The stack consists of three Docker services communicating over an internal bridge network:
+The core stack consists of three Docker services communicating over an internal bridge network; enabling native streaming adds a fourth Compose service (`vnm-native`, profile `native`) that spawns per-session game runtime containers on the Docker daemon:
 
 ```text
-Browser → vnm-ui (Nginx :80) → vnm-api (Fastify :3001) → vnm-builder (FastAPI :3002)
+Core:  Browser ──HTTPS──▶ vnm-ui (Nginx :80) ──▶ vnm-api (Fastify :3001) ──▶ vnm-builder (FastAPI :3002)
+
+Optional native streaming (COMPOSE_PROFILES=native):
+       Browser ──WSS signaling (/api/v1/native/sessions/:id/signal)──▶ vnm-api ──▶ vnm-native supervisor (:8080, no host port)
+       Browser ◀────────────────── WebRTC H.264 + Opus media (UDP) ─────────────────▶ per-session game container
+                                                                                    (spawned by vnm-native via docker.sock)
 ```
 
 Default mounts in `compose.yml`:
@@ -99,6 +105,7 @@ for downloads and the engine's generated files. Only the UI port is published.
 | **vnm-ui** | React 19 · Vite 6 · Tailwind CSS v4 · Nginx | SPA frontend — library page, game detail modals, search/filter/sort, in-browser player |
 | **vnm-api** | Node.js 24 · Fastify 5 · Prisma · SQLite | REST API — game scanning, VNDB & Steam metadata enrichment, cover & screenshot caching, durable job orchestration, save sync/history/backups and authenticated log reads |
 | **vnm-builder** | Python 3.11 · FastAPI | Build service — Ren'Py SDK `web_build`, persistent build queue, disposable overlays and CPU-aware asset optimization |
+| **vnm-native** *(profile `native`)* | Python 3.12 · FastAPI · WebRTC | Optional native supervisor — spawns sibling Linux game containers via the Docker API, bridges WebRTC signaling, builds/updates the game runtime image, manages per-user saves, concurrency caps and idle timeouts |
 
 ---
 
@@ -274,6 +281,26 @@ permission/resource overrides in both invocations.
 |---|---|---|
 | `BUILD_CONCURRENCY` | `1` | Maximum concurrent Ren'Py web builds |
 | `RENPY_SDK_VERSION` | `8.5.2` | Ren'Py SDK version — the builder auto-downloads the SDK + web platform on first start if they are not present in `RENPY_SDK_PATH` |
+
+### Native Streaming (optional)
+
+Only needed when enabling native Linux game streaming (see [Native Linux Game Streaming](#native-linux-game-streaming) for the full guide). Defaults below match `.env.example` and `compose.yml`.
+
+| Variable | Default | Description |
+|---|---|---|
+| `COMPOSE_PROFILES` | *(empty)* | Set to `native` in `.env` to start the `vnm-native` supervisor with normal `docker compose up` (no `--profile` flag needed) |
+| `VNM_NATIVE_ENABLED` | `false` | Enables native routes and UI on `vnm-api` (requires `NATIVE_INTERNAL_TOKEN` ≥32 chars at API startup) |
+| `NATIVE_INTERNAL_TOKEN` | *(empty)* | Shared service-to-service secret between `vnm-api` and `vnm-native`. Generate with `openssl rand -hex 32`; both services **fail closed at startup** when enabled if it is missing or shorter than 32 characters |
+| `VNM_NATIVE_LAN_IP` | *(empty)* | Server's LAN IPv4 advertised to LAN players so clients connect directly without router NAT hairpin |
+| `VNM_NATIVE_ADVERTISE_IP` | *(auto)* | Leave blank to auto-discover WAN IPv4 via HTTPS IP-echo for remote play (or override with a verified IPv4 literal; never a domain) |
+| `VNM_NATIVE_UDP_PORT_RANGE` | `40000-40015` | Host UDP ports allocated to game containers for WebRTC media (one per session; forward on router only for remote play) |
+| `VNM_NATIVE_GPU` / `VNM_NATIVE_GL_MODE` | `1` / `vgl` | GPU VirtualGL OpenGL mode by default; set `VNM_NATIVE_GPU=0` and `VNM_NATIVE_GL_MODE=cpu` for software OpenGL without a GPU |
+| `VNM_NATIVE_MAX_SESSIONS` / `VNM_NATIVE_USER_MAX_SESSIONS` | `3` / `2` | Global and per-user concurrent native container caps |
+| `VNM_NATIVE_IDLE_TIMEOUT_SECONDS` | `900` | Stops a session after this many idle seconds with zero connected streams (15 minutes) |
+| `VNM_NATIVE_MEM_LIMIT` / `VNM_NATIVE_CPUS` | `4g` / `4` | Per-game-container memory/swap and CPU limits |
+| `VNM_NATIVE_IMAGE` | `ghcr.io/seangoozey/vnoctis-vnm-native:${VNM_NATIVE_IMAGE_TAG:-latest}` | The **supervisor service** image (a normal Compose service built by `docker compose build vnm-native`) |
+| `VNM_NATIVE_WEBRTC_IMAGE` | `ghcr.io/seangoozey/vnoctis-vnm-native-webrtc:${VNM_NATIVE_IMAGE_TAG:-latest}` | The **per-session game runtime template** image spawned by the supervisor — not a Compose service. Source-managed by default |
+| `VNM_NATIVE_RUNTIME_AUTO_REBUILD` | `true` | Builds the game runtime image from checkout `./services/vnm-native/webrtc-runtime` when missing and rebuilds automatically when its source SHA-256 changes, so `git pull` + normal compose commands need no manual runtime `docker build` |
 
 ### Image Compression (Web Builds)
 
@@ -635,6 +662,77 @@ This applies to all build paths: compressed, uncompressed, and rebuilds. The fil
 
 ---
 
+## Native Linux Game Streaming
+
+Native streaming runs a game's **bundled Linux build** (`lib/linux-x86_64` + `.sh` launcher) inside a fresh, isolated Docker container on your server and streams its video and audio into the browser over **WebRTC** (H.264 video via NVENC or libx264, Opus audio). It is designed for games whose web build fails, is missing a web runtime, or uses native plugins that cannot run under WebAssembly.
+
+It is **online-only** (never part of the offline web shell) and uses real server GPU/CPU and memory while a session runs.
+
+### Requirements
+
+- **Linux Docker host** (or Linux VM) with Docker Compose v2. The `vnm-native` supervisor mounts `/var/run/docker.sock` to create sibling game containers.
+- **Graphics:** an NVIDIA GPU with [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) configured on Docker for GPU VirtualGL mode (`VNM_NATIVE_GPU=1`, `VNM_NATIVE_GL_MODE=vgl` — verified on a Tesla P40), or CPU OpenGL without a GPU (`VNM_NATIVE_GPU=0`, `VNM_NATIVE_GL_MODE=cpu`).
+- **HTTPS (or localhost)** in front of VNoctis for the default `canvas` player mode (`MediaStreamTrackProcessor`); `video` mode is available as a fallback. WebRTC **signaling** travels over authenticated WSS through your normal HTTPS reverse proxy. **Media** travels over UDP directly between browser and game container — HTTP-only reverse proxies (including Cloudflare's orange-cloud proxy) do not carry WebRTC UDP.
+- **LAN play:** set `VNM_NATIVE_LAN_IP` to the server's LAN IPv4 so LAN browsers get a direct candidate. **Remote (WAN) play:** forward your configured UDP port range (default `40000-40015`, external = internal) on your router to the server. No public IP needs to be hardcoded: WAN IPv4 is auto-discovered unless `VNM_NATIVE_ADVERTISE_IP` overrides it. Double-NAT setups require forwards on both routers. The `vnm-native` supervisor itself **publishes no host TCP port**.
+
+### Enable and start
+
+1. Back up `${VNM_ROOT}/data` (SQLite DB) before first enabling — native migrations add columns/tables additively and `vnm-api` applies them automatically via `prisma migrate deploy` on startup.
+2. Add to `.env` (keep all existing settings):
+
+   ```dotenv
+   COMPOSE_PROFILES=native
+   VNM_NATIVE_ENABLED=true
+   NATIVE_INTERNAL_TOKEN=<output of: openssl rand -hex 32>
+   VNM_NATIVE_LAN_IP=<server LAN IPv4>
+   # GPU defaults (VNM_NATIVE_GPU=1, VNM_NATIVE_GL_MODE=vgl); or for CPU-only testing:
+   # VNM_NATIVE_GPU=0
+   # VNM_NATIVE_GL_MODE=cpu
+   ```
+
+3. Build and start normally from the repo root (include only your real local `-f` overrides):
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+   Because `COMPOSE_PROFILES=native` is in `.env`, no `--profile` flag is needed. The **game runtime image** is **not** a Compose service: the supervisor builds it from `./services/vnm-native/webrtc-runtime` automatically and rebuilds it when runtime source files change (`VNM_NATIVE_RUNTIME_AUTO_REBUILD=true` by default), so there is **no manual `docker build` step** after switching branches or pulling updates. Only newly launched containers use a rebuilt runtime image.
+
+   **First cold build takes several minutes** (apt + Python WebRTC packages); the launch modal and player show explicit "Building native game runtime image…" progress text and allow up to 15 minutes rather than timing out at 2 minutes.
+
+### Using native play
+
+- **Per-user access:** User Management has a per-user **Native** checkbox (and Create User checkbox), default on; admins always retain access to avoid lockout. Disallowed users do not see Native buttons or badges, get `403` on create/ticket/WS upgrade, and see a clean "Native streaming is disabled for your account" screen on direct `/play-native/...` URLs.
+- **Launching:** open a game card → **`▶ Native`** in Game Details (hidden when preflight reports no Linux runtime, `nativeCapable === false`, unless you already have a session to resume). The launch dialog defaults to **1080p · 30 fps · 12 Mbps · Canvas** with selectors for resolution (1080p/720p), FPS (30/60), bitrate, Canvas vs. Video (fallback) mode, skip-splash (skips Ren'Py splashscreen only, never `start`), and a one-click **Mobile preset** (720p · 30 fps · 6 Mbps). Games with enabled VNoctis patches apply them automatically as a temporary per-session overlay (`/patches`) — `/games` is never modified.
+- **Resume & library badges:** if you already have a running or starting native session for that game, the launcher button becomes **`▶ Resume`**. Cards/modals also show small advisory `Native` / `Native running` badges when you are allowed native access. Full per-game Web vs. Native mode management is a separate post-merge feature (see Scope limits below).
+- **Top navbar `Native` admin page** (monitor icon, between **Jobs** and **Users**, `/admin/native`):
+  - **Supervisor status card:** online/unreachable state, runtime image tag and state, source-sync mode, active/max sessions and user cap, GPU/GL mode, idle timeout, UDP port range, and a **Rebuild runtime image** button for newly launched sessions.
+  - **Sessions view:** all users' native sessions, logs, and confirmed **Stop session** (admin kick).
+  - **Benchmarks tab:** admin-only embedded responsiveness benchmark suite (resolution/mode/FPS/bitrate matrices, environment tags, saved runs in the `native-bench-data` volume, JSON/CSV export and import, comparison view). Runs go through authenticated `vnm-api` routes, never directly to the supervisor.
+
+### Session lifecycle and disconnect messages
+
+| Event | What the player sees | Server behavior |
+|---|---|---|
+| **End session** (player or admin panel) | App-styled confirm dialog, then **immediate return to Library** | Stop runs in the background with retries; user never waits on Docker stop |
+| **In-game Quit / game process exits** | **Immediate return to Library** via `game-exit` push (plus 5 s status fallback) | Runtime shuts down cleanly; container exits and is auto-removed after logs are captured |
+| **Same account opens stream on another device** | Card: **"Session opened on another device"** with **Back to Library** and **Resume on this device** (no generic disconnect banner) | Container is single-peer: new connection replaces old peer (WS close code `4420`); game container keeps running |
+| **Admin stops/kicks session** | Card: **"Ended by administrator"** with **Back to Library** (pushed before container stop, ~sub-second) | `stopReason='admin'` persisted; container stopped and staging cleaned |
+| **Idle timeout (no viewers past limit)** | Card: **"Ended after inactivity"** with **Back to Library** | Supervisor reaper stops with `stopReason='idle'` and keeps recent stop reason for status lookups |
+| **← Library / closing tab** | Detaches back to Library | Session keeps running on server until resumed, ended, game quit, or idle timeout |
+| **Genuine network drop** | Generic disconnect banner with **Reconnect** (only shown when session still active) | `vnm-api` restarts alone do not kill game containers; player re-mints a fresh single-use ticket and retries |
+
+Private WebSocket close codes: `4420` takeover, `4423` admin stop, `4424` idle, `4425` user stop (kept distinct from `4401` auth, `4404` upstream-404/legacy-disabled, `4409` not-ready).
+
+### Saves, security model, and scope limits
+
+- **Native saves are separate from browser web saves.** They live on Docker volume `vnm-native-saves` per user and game (`--savedir`) and survive container restarts. They are not silently merged with browser saves; use **Save History** export/import tools for manual transfer.
+- **Isolation & auth:** all native browser traffic goes through JWT-authenticated `vnm-api`. Signaling uses **single-use, 60 s tickets** in `Sec-WebSocket-Protocol` (never in URLs) and is **strictly owner-only** — even admins cannot mint a ticket to attach to another user's stream (no spectator mode). Game containers run with `CapDrop=ALL` (configurable escape hatch `VNM_NATIVE_CAP_DROP`), `no-new-privileges`, `init` (`tini`), `pids_limit=512`, swap-equal memory caps, read-only `/game` bind and library mount, and sit on `vnm-native-games` — a network isolated from `vnm-api` and `vnm-builder`. Standalone supervisor UI/API routes are disabled (`VNM_NATIVE_STANDALONE_UI=0`); only `/internal/*` guarded by `NATIVE_INTERNAL_TOKEN` is reachable by `vnm-api`. Full hardening evidence and optional host firewall rules are in [`docs/vnm-native/security-audit.md`](docs/vnm-native/security-audit.md); full deployment reference is in [`docs/vnm-native/integrated-deploy.md`](docs/vnm-native/integrated-deploy.md).
+- **Docker socket trade-off:** `vnm-native` controls the Docker daemon to spawn siblings, so treat supervisor compromise as host-root equivalent. Only `vnm-api` can talk to it over the internal network with the shared token.
+- **Deferred items (tracked as GitHub issues):** mobile hover simulation (#8), mobile fullscreen exit ergonomics (#9), **per-game Web/Native mode reconciliation and Native filter** for converting unreliable web builds to Native mode (#10, planned branch `feature/native-launch-mode` after merge — PR #5's simple badges are not the mode manager), safe web-build removal & `Failed` reclassification (#11), and investigation of a specific game's video workaround (#12). Web ↔ native automatic save sync (M3) is also not included.
+
+---
+
 ## 💾 Saves, Backups and Offline Play
 
 ### Save synchronization and history
@@ -710,8 +808,8 @@ are documented in the linked feature guides and route implementations.
 | `POST` | `/auth/logout` | — | End session (client removes token) |
 | `GET` | `/auth/me` | any | Validate current session, returns `{ userId, username, role }` |
 | `GET` | `/users` | admin | List all users with favorite counts |
-| `POST` | `/users` | admin | Create a new user (`{ username, password, role? }`) |
-| `PATCH` | `/users/:userId` | admin | Update a user's role (`{ role }`) |
+| `POST` | `/users` | admin | Create a new user (`{ username, password, role?, nativeStreamAllowed? }`) |
+| `PATCH` | `/users/:userId` | admin | Update a user's role or native permission (`{ role?, nativeStreamAllowed? }`) |
 | `DELETE` | `/users/:userId` | admin | Delete a user and their favorites/saves/history; cannot delete self or last admin |
 | `POST` | `/users/:userId/reset-password` | admin | Reset a user's password (`{ password }`) |
 
@@ -768,6 +866,27 @@ are documented in the linked feature guides and route implementations.
 | POST | `/games/:gameId/patches` | Confirm installation at the reviewed revision |
 | PUT | `/games/:gameId/patches` | Confirm complete package order and enabled state |
 | DELETE | `/games/:gameId/patches/:packageId` | Discard a draft, or remove an installed package using `?revision=` |
+
+### Native Streaming *(requires `VNM_NATIVE_ENABLED=true` and `COMPOSE_PROFILES=native`)*
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/native/status` | any | `{ enabled, nativeAllowed, supervisor, maxSessions, userMaxSessions, runtimeImage }` for current user |
+| `GET` | `/native/sessions` | any | Own recent sessions (`?all=true` for admins to include all users); reconciled against live supervisor state |
+| `GET` | `/native/sessions/:sessionId` | owner | Session status incl. `status` and `stopReason`; other users get uniform `404` |
+| `POST` | `/native/sessions` | `nativeStreamAllowed` | Launch session (`{ gameId, resolution?, gameFps?, bitrateMbps?, skipSplash? }`); `409 SESSION_ALREADY_RUNNING` with `existingSessionId` if one exists for this user+game |
+| `POST`, `DELETE` | `/native/sessions/:sessionId/stop` | owner | Stop own session (`stopReason='user'`); admin stopping another user's uses the admin route |
+| `POST` | `/native/sessions/:sessionId/signal-ticket` | strict owner | Mint single-use 60 s WS ticket (`404` for anyone else, including admins; `403` if `nativeStreamAllowed` revoked); returns `{ ticket, subprotocol, path }` |
+| `GET` *(WebSocket)* | `/native/sessions/:sessionId/signal` | ticket | Signaling bridge carrying `Sec-WebSocket-Protocol: ['vnm-native', 'ticket.<hex>']`; rejected pre-upgrade on invalid ticket |
+| `GET` | `/native/admin/sessions` | admin | All users' sessions (includes `username`) |
+| `POST` | `/native/admin/sessions/:sessionId/stop` | admin | Admin stop/kick (`stopReason='admin'`) |
+| `GET` | `/native/admin/supervisor` | admin | Supervisor health, caps, GPU/GL mode, idle timeout, runtime image state |
+| `POST` | `/native/admin/runtime/rebuild` | admin | Trigger a source rebuild of the per-session game runtime image |
+| `GET`, `POST` | `/native/admin/bench/runs` | admin | List or create stored benchmark runs |
+| `GET`, `PUT`, `DELETE` | `/native/admin/bench/runs/:runId` | admin | Read, update (e.g. pin/label), or delete a benchmark run |
+| `PUT` | `/native/admin/bench/runs/:runId/cases/:caseId` | admin | Upsert one benchmark case result |
+| `POST` | `/native/admin/bench/runs/import` | admin | Import benchmark run JSON |
+| `GET` | `/native/admin/bench/export/all`, `/export.csv`, `/runs/:runId/export`, `/runs/:runId/export.csv` | admin | Export all or single benchmark runs as JSON or CSV |
 
 ### Background Jobs (admin)
 
@@ -941,6 +1060,10 @@ see [fork development](docs/fork-development.md).
 │   │   ├── src/              # SDK builds, overlays, compression, save adapters
 │   │   ├── tests/            # Compatibility, jobs, CPU limits and asset reuse
 │   │   └── test/             # Save metadata/adapter and offline inventory checks
+│   ├── vnm-native/
+│   │   ├── src/              # Optional native supervisor (sessions, WebRTC proxy, caps, idle reaper, bench store)
+│   │   ├── webrtc-runtime/   # Per-session game container runtime (Xvfb, VirtualGL/GL, NVENC/x264, entry.py)
+│   │   └── tests/            # Supervisor and WebRTC bridge unit tests (Linux)
 │   └── vnm-ui/
 │       ├── public/           # Save bridge/workers and app/game offline workers
 │       ├── src/components/   # Launchers, history/backups and shared controls
@@ -994,6 +1117,11 @@ maintainer checkout. It is not supplied by a clone and is not backed up by Git.
 | **Logs disappear when closing a launcher** | Open **Jobs → View log** or `/build-log/<jobId>`. The durable log remains until its job record is explicitly removed. |
 | **Published fork image cannot be pulled** | Verify the fork's Docker Images workflow completed and the GHCR package is public, or authenticate with package access. Use the `.env` source-build configuration until publication is ready. |
 | **Static gallery not updating** | Use **Admin → R2 Settings → Regenerate Gallery** (or `POST /api/v1/publish/gallery`) to force a gallery rebuild. This uploads a fresh `index.html` and `gallery.json` without re-uploading any game files. |
+| **Native containers won't start — `NATIVE_INTERNAL_TOKEN` error** | Both `vnm-api` and `vnm-native` refuse to start when `VNM_NATIVE_ENABLED=true` without a `NATIVE_INTERNAL_TOKEN` of at least 32 characters. Set `openssl rand -hex 32` output in `.env` and `docker compose up -d`. |
+| **Native launch stays "Building native game runtime image" or first launch slow** | First build compiles/pulls the runtime image from source (several minutes). Watch progress in the launch modal or check **Admin Native → Supervisor** card; `vnm-api` allows up to 15 minutes. Subsequent launches with unchanged runtime source are fast. |
+| **LAN native session starts but WebRTC fails to connect** | Set `VNM_NATIVE_LAN_IP` to the server's LAN IPv4 in `.env` and recreate `vnm-native`. Ensure browser and server can reach each other on UDP `VNM_NATIVE_UDP_PORT_RANGE` (default `40000-40015`); HTTPS-only proxies do not forward WebRTC UDP. |
+| **Remote (WAN) native play fails to reach connected state** | Forward the external UDP range (`VNM_NATIVE_UDP_PORT_RANGE`, external = internal) to the server's LAN IP on every router/NAT hop (external = internal port numbers matter because ICE ports are written into SDP). Verify WAN IPv4 discovery or set `VNM_NATIVE_ADVERTISE_IP`. |
+| **Native button missing on a game** | Native streaming must be enabled and allowed for your account (`nativeAllowed`), and preflight `nativeCapable !== false` (game must ship a Linux runtime `lib/linux-x86_64` and `.sh` launcher). Run Web preflight or check account's **Native** permission in User Management. |
 
 ---
 
