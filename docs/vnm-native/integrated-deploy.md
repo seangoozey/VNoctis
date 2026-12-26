@@ -13,7 +13,7 @@ It complements `web_build` (WASM in browser): native streaming requires a **live
 > **Runtime image auto-provisioning (`VNM_NATIVE_AUTO_BUILD_RUNTIME=true` default):** when the native profile is enabled and `vnm-native` is running, the supervisor checks for `VNM_NATIVE_WEBRTC_IMAGE` locally on startup (background, non-blocking) and before any native session launch. If missing locally, it:
 > 1. Tries a registry **pull** (when `VNM_NATIVE_AUTO_PULL_RUNTIME=true`).
 > 2. If pull is disabled or fails (e.g. fork GHCR package not published), **builds it automatically from source** via the Docker daemon from `./services/vnm-native/webrtc-runtime` (mounted read-only into the supervisor at `/opt/webrtc-runtime-src` in `compose.yml`). Concurrent launches share one build (asyncio lock coalescing), and `list_sessions`/`stop_session` are never blocked by a build. HTTP build timeout is 1800s.
-> 3. If auto-pull and auto-build both fail or are disabled and context is unavailable, returns an actionable error naming the exact `docker build -t <tag> ./services/vnm-native/webrtc-runtime` command. Never overwrites an image already present locally.
+> 3. If auto-pull and auto-build both fail or are disabled and context is unavailable, returns an actionable error naming the exact `docker build -t <tag> ./services/vnm-native/webrtc-runtime` command. By default an image already present locally is never overwritten; with opt-in **`VNM_NATIVE_RUNTIME_AUTO_REBUILD=true`**, locally built images carry a `vnm.native.runtime-src-sha256` label and are automatically rebuilt from the mounted source whenever `Dockerfile` or root `*.py` files change (on supervisor startup and before launch, coalesced, skipping registry pull for source rebuilds). Set this to `true` when testing branches from a source checkout so `git pull` + `docker compose up -d --build` needs no manual runtime `docker build`.
 >
 > **Why `COMPOSE_PROFILES=native` and `VNM_NATIVE_ENABLED=true` are two `.env` lines:** Docker Compose has no conditional `if` on services, and YAML env interpolation cannot map `VNM_NATIVE_ENABLED=true` to a profile name. `COMPOSE_PROFILES=native` controls Compose pulling/building/starting the `vnm-native` container and its image; `VNM_NATIVE_ENABLED=true` controls `vnm-api`'s native routes and UI button. With both set in `.env`, plain `docker compose up -d` handles everything — including building a missing runtime image on first launch. If you deploy without the git checkout's `./services/vnm-native/webrtc-runtime` folder (compose file only), auto-build context won't exist and auto-pull must supply the image.
 >
@@ -139,6 +139,10 @@ VNM_API_IMAGE=vnoctis-vnm-api:native-m1
 VNM_UI_IMAGE=vnoctis-vnm-ui:native-m1
 VNM_NATIVE_IMAGE=vnoctis-vnm-native:local
 VNM_NATIVE_WEBRTC_IMAGE=vnm-native-webrtc:local
+# Auto-build runtime when missing AND rebuild automatically after git pull changes source:
+VNM_NATIVE_AUTO_BUILD_RUNTIME=true
+VNM_NATIVE_AUTO_PULL_RUNTIME=false
+VNM_NATIVE_RUNTIME_AUTO_REBUILD=true
 COMPOSE_PROFILES=native
 VNM_NATIVE_ENABLED=true
 NATIVE_INTERNAL_TOKEN=<64 hex chars from openssl rand -hex 32>
@@ -149,16 +153,17 @@ Then (include any real local compose override `-f` files you still use — `comp
 
 ```bash
 docker compose config --quiet
-docker compose up -d vnm-api vnm-ui vnm-native
+# (COMPOSE_PROFILES=native is in .env, so --profile is not needed)
+docker compose up -d --build vnm-ui vnm-native
 ```
 
-A locally present runtime image is never overwritten by auto-pull. Back up the SQLite data directory (`VNM_ROOT/data`) before recreating `vnm-api`; migrations add `User.nativeStreamAllowed` and `NativeSession` additively.
+With `VNM_NATIVE_RUNTIME_AUTO_REBUILD=true` and `VNM_NATIVE_WEBRTC_IMAGE=vnm-native-webrtc:local` set above, the runtime image is built on first startup/launch and automatically rebuilt on subsequent launches whenever `services/vnm-native/webrtc-runtime` source files change — no manual `docker build` of the runtime image is needed after `git switch`/`git pull` (note only newly started game containers pick up a rebuilt image; running sessions keep their existing container). Without `VNM_NATIVE_RUNTIME_AUTO_REBUILD=true`, a locally present runtime image is never overwritten by auto-build/auto-pull. Back up the SQLite data directory (`VNM_ROOT/data`) before recreating `vnm-api`; migrations add `User.nativeStreamAllowed` and `NativeSession` additively.
 
 > **Compose note for existing servers:** standard deployments only need `docker compose up -d` from the repo root (`.env` handles `COMPOSE_PROFILES` and image tags). Only pass extra `-f` files for genuine local overrides you deliberately keep. Note `vnm-native` game containers mount `${VNM_ROOT}/games` — if you override `/games` on `vnm-api` to a different host directory, also set `VNM_NATIVE_LIBRARY_HOST_PATH` to that **host** directory path (and `vnm-native`'s `/library` mount to the same host directory).
 
 ## User experience in M1 (play flow, unchanged in M2)
 
-- **Game details modal:** shows a green **`▶ Native`** button next to `▶ Play` when native streaming is enabled, allowed for the user, and the game is not flagged native-unsupported by preflight (`nativeCapable === false` hides it; unrun preflight `null` still shows it and backend disk checks validate at launch).
+- **Game details modal:** shows a green **`▶ Native`** button next to `▶ Play` when native streaming is enabled, allowed for the user, and the game is not flagged native-unsupported by preflight (`nativeCapable === false` hides it; unrun preflight `null` still shows it and backend disk checks validate at launch). When the user already has a `running` or `starting` session for that game, the button becomes **`▶ Resume`** and jumps straight back into that session.
 - **Pre-launch modal (`NativeLaunchModal`):**
   - Defaults: **1080p (1920×1080) · 30 fps · 12 Mbps · Canvas** render mode, skip-splash checked (skips only Ren'Py `splashscreen` label, never `start`).
   - Explicit selectors for resolution (`1920x1080`, `1280x720`), FPS (`30`, `60`), bitrate (`4`, `6`, `12`, `20` Mbps), render mode (`Canvas — low latency (default)` vs `Video — compatibility fallback`), and **Mobile preset** button (`1280x720 · 30 fps · 6 Mbps`).

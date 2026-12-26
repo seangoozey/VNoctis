@@ -7,6 +7,7 @@ browsers never receive container IPs or VNC passwords.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import base64
 import logging
@@ -203,46 +204,90 @@ class SessionManager:
         ):
             asyncio.create_task(self.ensure_runtime_image(background=True))
 
+    def _runtime_source_hash(self, build_ctx: str) -> str | None:
+        """SHA-256 over Dockerfile + top-level .py files in runtime build context."""
+        ctx = Path(build_ctx)
+        if not (ctx / "Dockerfile").is_file():
+            return None
+        h = hashlib.sha256()
+        files = [ctx / "Dockerfile"] + sorted(ctx.glob("*.py"), key=lambda p: p.name)
+        for f in files:
+            try:
+                h.update(f.name.encode("utf-8") + b"\0" + f.read_bytes() + b"\0")
+            except (OSError, TypeError):
+                return None
+        return h.hexdigest()
+
     async def ensure_runtime_image(self, background: bool = False) -> str:
         """Ensure WebRTC game runtime image exists locally: present -> pull -> source build.
 
+        With VNM_NATIVE_RUNTIME_AUTO_REBUILD=true and auto-build enabled, an existing
+        locally managed image whose source-hash label no longer matches the mounted
+        build context is rebuilt from source (skipping registry pull) automatically.
+
         Shared asyncio.Lock coalesces concurrent callers (startup task + user launches)
         so only one pull/build runs at a time. Never raises when background=True; records
-        runtime_image_state instead. Returns 'present' | 'pulled' | 'built' | 'disabled' | 'error'.
+        runtime_image_state instead. Returns 'present' | 'pulled' | 'built' | 'rebuilt' | 'disabled' | 'error'.
         """
         image = self.settings.get("webrtc_runtime_image", "vnm-native-webrtc:local")
         auto_pull = bool(self.settings.get("auto_pull_runtime"))
         auto_build = bool(self.settings.get("auto_build_runtime", True))
+        auto_rebuild = bool(self.settings.get("runtime_auto_rebuild"))
         build_ctx = (self.settings.get("runtime_build_context") or "/opt/webrtc-runtime-src").rstrip("/")
         lock = getattr(self, "_runtime_image_lock", None)
         if lock is None:
             self._runtime_image_lock = asyncio.Lock()
             lock = self._runtime_image_lock
 
-        def _present(client) -> bool:
+        def _inspect(client):
             try:
-                client.images.get(image)
-                return True
+                img = client.images.get(image)
             except Exception:
-                return False
+                return False, False
+            attrs = getattr(img, "attrs", None) or (img if isinstance(img, dict) else {})
+            labels = (attrs.get("Config") or {}).get("Labels") or attrs.get("Labels") or {}
+            stale = bool(
+                auto_rebuild and auto_build
+                and labels.get("vnm.native.runtime-src-sha256") != src_hash
+            )
+            return True, stale
 
         def _build(client):
+            labels = {"vnm.native.runtime": "webrtc"}
+            if src_hash:
+                labels["vnm.native.runtime-src-sha256"] = src_hash
             return client.images.build(
                 path=build_ctx, tag=image, rm=True, pull=False, timeout=1800,
-                labels={"vnm.native.runtime": "webrtc"},
+                labels=labels,
             )
+
+        src_hash = self._runtime_source_hash(build_ctx)
 
         try:
             client = self._docker()
-            if await asyncio.to_thread(_present, client):
+            present, stale = await asyncio.to_thread(_inspect, client)
+            if present and not stale:
                 self.runtime_image_state = {"status": "ready", "error": None, "result": "present"}
                 return "present"
-            if background and not (auto_pull or auto_build):
+            if not present and background and not (auto_pull or auto_build):
                 return "disabled"
             async with lock:
-                if await asyncio.to_thread(_present, client):
+                present, stale = await asyncio.to_thread(_inspect, client)
+                if present and not stale:
                     self.runtime_image_state = {"status": "ready", "error": None, "result": "present"}
                     return "present"
+
+                if present and stale:
+                    # Local runtime source changed: rebuild from source directly (registry pull
+                    # would not contain uncommitted/unpushed local source edits).
+                    self.runtime_image_state = {"status": "building", "error": None}
+                    logger.info("Runtime source changed; rebuilding WebRTC image %s from %s ...", image, build_ctx)
+                    await asyncio.to_thread(_build, client)
+                    if not await asyncio.to_thread(lambda: _inspect(client)[0]):
+                        raise RuntimeError(f"Build finished but Docker does not list image {image}.")
+                    self.runtime_image_state = {"status": "ready", "error": None, "result": "rebuilt"}
+                    logger.info("WebRTC runtime image rebuilt from source: %s", image)
+                    return "rebuilt"
 
                 pull_err = None
                 if auto_pull:
@@ -262,7 +307,7 @@ class SessionManager:
                         self.runtime_image_state = {"status": "building", "error": None}
                         logger.info("Building WebRTC runtime image %s from %s ...", image, build_ctx)
                         await asyncio.to_thread(_build, client)
-                        if not await asyncio.to_thread(_present, client):
+                        if not (await asyncio.to_thread(_inspect, client))[0]:
                             raise RuntimeError(f"Build finished but Docker does not list image {image}.")
                         self.runtime_image_state = {"status": "ready", "error": None, "result": "built"}
                         logger.info("WebRTC runtime image built locally: %s", image)
