@@ -1,5 +1,7 @@
 # vnm-native Implementation Plan (Draft)
 
+**Integration architecture proposal:** see [`integration-plan.md`](./integration-plan.md) (D36, pending owner O1–O6 confirmation; unmerged, M4 security audit required before `main` merge or WAN enablement).
+
 Status: **Direction: pursue VNoctis integration (D35, 2026-12-25; supersedes open-ended pause in D34); still unmerged on `feature/vnm-native` (PR #4 open, not merged).** Phase 0 prototype + server GPU (VirtualGL/NVENC) + Milestone B1 objective bench suite are implemented and verified (`services/vnm-native/`, `compose.native-local.yml`, `compose.native-server.yml`). Technical feasibility succeeded; owner judged long-run personal value vs effort "middling at best, probably" relative to the alternative of native local installs with Syncthing save sync on fixed devices (phone excepted). Direct UDP port forwards remain interim transport until the full security audit **after** `vnm-api`/web-auth integration. TURN/Tailscale transport work is explicitly deferred by D35; B2 (`loopRtt`) and launch-setting selectors remain unapproved unless part of the upcoming integration plan. Items marked **[Owner]** were confirmed in discussion; items marked **[Proposed]** are recommended defaults still open to owner adjustment. See `decisions.md` (notably D10 time-cost/return metric, D11 no 7.4 web runtime work, D12 per-session game containers, D32 B1 scope, D34 verdict/pause).
 
 ## Phase 0 (current): Local-only prototype, browser-tested by owner
