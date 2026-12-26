@@ -313,7 +313,7 @@ Estimates are engineering-effort ranges (not calendar promises), grounded in wha
 
 ### M1 — Core integration: compose service, `vnm-api` auth gateway, WS signaling bridge, React native player, server-side per-user native saves
 
-**Status: implemented and locally verified on `feature/native-integration` (D38 — see `decisions.md` D38 and `integrated-deploy.md` for exact verified test counts, E2E results, and deploy steps). PR opened against `main`, unmerged pending M4 security audit and explicit owner approval.**
+**Status: implemented and verified on `feature/native-integration` — local E2E (D38) and owner P40 server smoke (D39: AnotherChance plus a second web-build-incapable game both launched and played without trouble via the integrated Native launch). PR #5 opened against `main`, unmerged pending M4 security audit and explicit owner approval.**
 
 Scope:
 - `vnm-native` internal-token guard + `/internal/*` API + standalone UI flag + VNoctis `gameId`/userId binding + `pids_limit` + startup reconciliation.
