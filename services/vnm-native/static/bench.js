@@ -196,7 +196,7 @@
     <main>
       <div id="bnPageNew">
         <div class="bn-card">
-          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.3</span>
+          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.4</span>
           <div style="margin-top:10px; display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:10px 20px;">
             <div>
               <label style="display:flex; flex-direction:column; align-items:flex-start; gap:4px;">Environment preset
@@ -682,6 +682,45 @@
     });
   }
 
+  async function waitForGameVisualsReady(timeoutMs = 120000) {
+    // Precondition gate ONLY (never used as a latency sample): sample mean luma of decoded
+    // frames on a tiny offscreen canvas. Black Ren'Py boot frames sit near luma 0-3; an actual
+    // game menu/scene is well above 12. Requires 3 consecutive non-black samples (~1.2s).
+    const t0 = performance.now();
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 32; probeCanvas.height = 18;
+    const ctx = probeCanvas.getContext('2d', { willReadFrequently: true });
+    let brightStreak = 0;
+    let lastLuma = 0;
+    let checks = 0;
+    while (performance.now() - t0 < timeoutMs) {
+      if (runner.cancel) return { ready: false, cancelled: true, waitMs: Math.round(performance.now() - t0) };
+      await sleep(400);
+      checks++;
+      const isCanvas = runner.renderMode === 'canvas';
+      const src = isCanvas ? document.getElementById('bnCanvas') : document.getElementById('bnVideo');
+      const w = isCanvas ? src.width : src.videoWidth;
+      const h = isCanvas ? src.height : src.videoHeight;
+      if (w > 0 && h > 0) {
+        try {
+          ctx.drawImage(src, 0, 0, 32, 18);
+          const d = ctx.getImageData(0, 0, 32, 18).data;
+          let sum = 0;
+          for (let i = 0; i < d.length; i += 4) sum += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+          lastLuma = sum / (d.length / 4);
+          brightStreak = lastLuma > 12 ? brightStreak + 1 : 0;
+        } catch { brightStreak = 0; }
+      }
+      if (brightStreak >= 3) {
+        return { ready: true, waitMs: Math.round(performance.now() - t0), meanLuma: +lastLuma.toFixed(1), checks };
+      }
+      if (checks % 5 === 0) {
+        setLiveStatus(`Waiting for game graphics on screen (mean luma ${lastLuma.toFixed(1)}, waited ${((performance.now() - t0) / 1000).toFixed(0)}s)…`, 'booting-visuals');
+      }
+    }
+    return { ready: false, timeout: true, waitMs: Math.round(performance.now() - t0), meanLuma: +lastLuma.toFixed(1), checks };
+  }
+
   async function runXTail(count, timeoutMs, metricKind) {
     const out = [];
     const video = document.getElementById('bnVideo');
@@ -1071,6 +1110,11 @@
 
           pubSess = await getPublicSession(session.id);
 
+          // Wait until real non-black game graphics are decoded and on screen (not just black boot frames).
+          setLiveStatus(`Waiting for game graphics on screen (${group.resolution} · ${renderMode})…`, 'booting-visuals');
+          const visualReady = await waitForGameVisualsReady(opts.visualReadyTimeoutMs || 120000);
+          if (visualReady.cancelled || runner.cancel) { finalStatus = 'cancelled'; disconnectBenchStream(); break; }
+
           // Pause for manual scene setup once per session group (before first render mode).
           if (pauseScene && !pausedForGroup) {
             pausedForGroup = true;
@@ -1080,8 +1124,8 @@
 
           // Re-park cursor in corner before measurements.
           wsSend({ type: 'input', event: { kind: 'mousemove', nx: 0.02, ny: 0.02 } });
-          const settleMs = renderMode === group.modes[0] ? 2500 : 2500;
-          setLiveStatus(`Warming up stream for ${group.resolution} · ${renderMode} (${(settleMs / 1000).toFixed(1)}s)…`, 'warmup');
+          const settleMs = opts.postReadySettleMs || 4000;
+          setLiveStatus(`Scene ready (luma ${visualReady.meanLuma ?? '—'}) — settling ${(settleMs / 1000).toFixed(1)}s for ${group.resolution} · ${renderMode}…`, 'warmup');
           for (let w = 0; w < settleMs; w += 100) {
             if (runner.cancel) break;
             await sleep(100);
@@ -1127,7 +1171,7 @@
             error: caseErr,
             skipReason: null,
             config: { resolution: group.resolution, renderMode, gameFps: group.gameFps, bitrateMbps: group.bitrateMbps, skipSplash },
-            probeConfig: { wsPingCount, wsPingTimeoutMs, xTailCount, xTailTimeoutMs, warmupSamples: 2 },
+            probeConfig: { wsPingCount, wsPingTimeoutMs, xTailCount, xTailTimeoutMs, warmupSamples: 2, postReadySettleMs: settleMs },
             metricMeta: { xTail: { metricKind }, wsPing: {} },
             rawMetrics: { wsPing: pingSamples, xTail: xtSamples },
             sessionInfo: {
@@ -1143,8 +1187,9 @@
               iceRttMaxMs: iceRtts.length ? +Math.max(...iceRtts).toFixed(1) : null,
               iceRttMedianMs: iceRtts.length ? +pctOf(iceRtts, 0.5).toFixed(1) : null,
             },
-            flags: { tabInterrupted: caseStatus === 'interrupted' },
-            streamHealth: sh,
+            flags: { tabInterrupted: caseStatus === 'interrupted', visualsReadyTimeout: visualReady.timeout === true },
+            streamHealth: { ...sh, visualReady },
+            visualReady,
           };
           const savedResp = await saveCaseSafe(runRecord.id, caseId, payload);
           runner.doneCases++;
@@ -1319,9 +1364,10 @@
       const net = c.network || {};
       if (net.relayed || (c.flags && c.flags.relayed)) flags.push('<span class="bn-badge warn">relay</span>');
       if (c.flags && c.flags.otherSessionsRunning) flags.push(`<span class="bn-badge warn">others:${c.flags.otherSessionsRunning}</span>`);
+      if (c.flags && c.flags.visualsReadyTimeout) flags.push('<span class="bn-badge bad">visual-ready timeout</span>');
       return `<tr>
         <td><strong>${esc(cfg.resolution)}</strong> ${esc(cfg.renderMode)}<br><span class="bn-muted">${esc(cfg.gameFps)}fps · ${esc(cfg.bitrateMbps)} Mbps</span></td>
-        <td>${esc(c.scenarioLabel)}</td>
+        <td>${esc(c.scenarioLabel)}<br><span class="bn-muted" style="font-size:10px;">${cfg.skipSplash ? 'skipSplash · ' : ''}${sh.visualReady && sh.visualReady.meanLuma !== undefined ? `luma ${sh.visualReady.meanLuma} · ready wait ${(sh.visualReady.waitMs / 1000).toFixed(1)}s` : ''}</span></td>
         <td>${ws.medianOkMs ?? '—'} ms <span class="bn-muted">(${ws.okCount ?? 0}/${ws.totalCount ?? 0})</span></td>
         <td>${xt.medianOkMs ?? '—'} ms <span class="bn-muted">(${xt.okCount ?? 0}/${xt.totalCount ?? 0})</span><br><span class="bn-muted" style="font-size:10px;">${esc(xt.metricKind || '')} · p95cap ${xt.p95AllCapMs ?? '—'}</span></td>
         <td>${sh.avgFps ?? '—'} fps · ${sh.avgMbps ?? '—'} Mbps<br><span class="bn-muted" style="font-size:10px;">jb ${sh.jbDelayMs ?? '—'}ms · dec ${sh.decodeMs ?? '—'}ms · frz ${sh.freezeDelta ?? 0} · drop ${sh.droppedDelta ?? 0}</span></td>
