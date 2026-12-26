@@ -44,4 +44,7 @@ USER gameuser
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/bin/tini", "--", "python3", "/opt/vnm-webrtc/entry.py"]
+# -s (subreaper) keeps tini happy when Docker also injects its own PID 1 init
+# (`init: true` in supervisor session containers) and still reaps directly when
+# the runtime image is launched without an external init.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python3", "/opt/vnm-webrtc/entry.py"]
