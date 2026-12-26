@@ -129,16 +129,16 @@ NATIVE_INTERNAL_TOKEN=<64 hex chars from openssl rand -hex 32>
 VNM_NATIVE_LAN_IP=<server LAN IPv4>
 ```
 
-Then (preserving your existing compose overrides, e.g. `compose.save-sync.yml`):
+Then (include any real local compose override `-f` files you still use — `compose.save-sync.yml` is a deprecated leftover and is not needed):
 
 ```bash
-docker compose -f compose.yml -f compose.save-sync.yml config --quiet   # include your normal -f files here
-docker compose -f compose.yml -f compose.save-sync.yml up -d vnm-api vnm-ui vnm-native
+docker compose config --quiet
+docker compose up -d vnm-api vnm-ui vnm-native
 ```
 
 A locally present runtime image is never overwritten by auto-pull. Back up the SQLite data directory (`VNM_ROOT/data`) before recreating `vnm-api`; migrations add `User.nativeStreamAllowed` and `NativeSession` additively.
 
-> **Compose note for existing servers:** if your server keeps local customizations in `compose.save-sync.yml` or untracked compose overrides, keep using `-f compose.yml -f compose.save-sync.yml` (plus your override files) when running `docker compose ... up -d`. Do not overwrite local volume/port customizations. Note `vnm-native` game containers mount `${VNM_ROOT}/games` — if you override `/games` on `vnm-api` to a different host directory, also set `VNM_NATIVE_LIBRARY_HOST_PATH` to that **host** directory path (and `vnm-native`'s `/library` mount to the same host directory).
+> **Compose note for existing servers:** standard deployments only need `docker compose up -d` from the repo root (`.env` handles `COMPOSE_PROFILES` and image tags). Only pass extra `-f` files for genuine local overrides you deliberately keep. Note `vnm-native` game containers mount `${VNM_ROOT}/games` — if you override `/games` on `vnm-api` to a different host directory, also set `VNM_NATIVE_LIBRARY_HOST_PATH` to that **host** directory path (and `vnm-native`'s `/library` mount to the same host directory).
 
 ## User experience in M1
 
