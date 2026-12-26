@@ -107,9 +107,20 @@ class FakeContainers:
         raise RuntimeError("not found in unit tests")
 
 
+class FakeImages:
+    def __init__(self):
+        self.missing = set()
+
+    def get(self, name):
+        if name in self.missing:
+            raise RuntimeError("image not found")
+        return {"id": f"sha256:{name}"}
+
+
 class FakeDocker:
     def __init__(self):
         self.containers = FakeContainers()
+        self.images = FakeImages()
 
 
 class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -137,6 +148,27 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SessionError) as ctx:
                 await mgr.create_session("ac")
             self.assertEqual(ctx.exception.status_code, 409)
+
+    async def test_missing_runtime_image_gives_actionable_error(self):
+        mgr = self.make_manager(VNM_NATIVE_MAX_SESSIONS="5")
+        mgr.docker_client = mgr._docker_client
+        mgr._docker_client.images.missing.add(mgr.settings["webrtc_runtime_image"])
+
+        async def noop_monitor(self, sid):
+            return None
+
+        with patch("sessions.Path") as mock_path, patch("os.makedirs"), patch("os.chown"), patch.object(
+            SessionManager, "_monitor_session", new=noop_monitor
+        ):
+            mock_path.return_value.__truediv__.return_value = mock_path.return_value
+            with self.assertRaises(SessionError) as ctx:
+                await mgr.create_session("ac", mode="webrtc")
+            self.assertEqual(ctx.exception.status_code, 500)
+            self.assertIn("not built/present", str(ctx.exception))
+            self.assertIn("docker build -t", str(ctx.exception))
+            self.assertIn("VNM_NATIVE_WEBRTC_IMAGE", str(ctx.exception))
+            # Container must NOT be created or pushed to daemon when image missing.
+            self.assertIsNone(getattr(mgr._docker_client.containers, "last_kwargs", None))
 
     async def test_bitrate_applies_per_session_env(self):
         mgr = self.make_manager(VNM_NATIVE_MAX_SESSIONS="5")
