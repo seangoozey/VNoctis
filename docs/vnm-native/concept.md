@@ -46,12 +46,12 @@ Non-goals:
 
 - Offline play in native mode (inherently requires server connectivity).
 - Proving arbitrary games are bug-free before running them (Layer 3 pre-publish headless browser smoke gating was explicitly rejected by the owner).
-- Maintaining game-specific patches to make individual games (e.g. Another Chance) work under Emscripten `web_build`.
+- Maintaining game-specific patches to make individual games (e.g. AC) work under Emscripten `web_build`.
 - High-concurrency public MMO-style session hosting (though auth and basic resource limits still apply so streams are private and bounded).
 
-## Why this works for games like Another Chance
+## Why this works for games like AC
 
-- The PC distribution of Another Chance already contains `AnotherChance.sh` and `lib/linux-x86_64/librenpython.so`, so it launches with **zero packaging or SDK download** on its exact shipped 7.4.4 runtime.
+- The PC distribution of AC already contains `AC.sh` and `lib/linux-x86_64/librenpython.so`, so it launches with **zero packaging or SDK download** on its exact shipped 7.4.4 runtime.
 - It bypasses `webloader`, progressive download placeholders, Emscripten Python 2 differences, and video stripping.
 - Native saves on the server are ordinary Ren'Py save files, so VNoctis's existing save backup/export machinery can back them up and users can export or cross-load them elsewhere.
 

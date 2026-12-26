@@ -149,7 +149,7 @@ Phase 0c's first pass regressed badly in owner testing (8 s click delays, 12 s s
 
 ## Performance & GPU findings (2026-12-24 late tuning pass)
 
-Measured on Another Chance animated main menu, Windows Docker Desktop, NVIDIA RTX 5060 Ti:
+Measured on AC animated main menu, Windows Docker Desktop, NVIDIA RTX 5060 Ti:
 
 | Metric | Before tuning pass | After tuning pass |
 |---|---|---|
@@ -169,7 +169,7 @@ Measured on Another Chance animated main menu, Windows Docker Desktop, NVIDIA RT
 
 ## Verification (2026-12-24, Windows Docker Desktop + Chrome via Playwright)
 
-Verified on WebRTC mode with Another Chance (`test-data/AnotherChance-v1.69-pc`, native Ren'Py 7.4.4 Linux binary):
+Verified on WebRTC mode with AC (`test-data/AC-v1.69-pc`, native Ren'Py 7.4.4 Linux binary):
 
 - ICE + DTLS connects without TURN; `<video>` renders `1280x720` at **~30 fps** (`video.currentTime` advances in real time).
 - H.264 bitrate adapts with content complexity: ~0.3 Mbps on static screens, ~4.9 Mbps on detailed main menu art. Text and line art are crisp (no Kasm JPEG washout).
@@ -265,7 +265,7 @@ Open `http://<server-LAN-IP>:8310/` from a browser on your LAN (or SSH tunnel / 
 ### Auto-discovery rules & direct read-only mounts
 - Scans immediate subfolders of `/library` for a `*.sh` launcher **AND** a Ren'Py Linux runtime marker (`renpy/` directory or `lib/linux-x86_64`, `lib/linux-i686`, `lib/linux`).
 - **Windows-only PC builds** (folders with `.exe` but no Linux `.sh` or runtime dir) are excluded automatically — a Linux container cannot run a Windows-only build. Top status line shows `N folders · M with Linux runtime`.
-- **Prefers** the `.sh` whose stem matches a binary in `lib/linux-x86_64/` (e.g. `AnotherChance.sh` ↔ `lib/linux-x86_64/AnotherChance`), then folder-name match, then shortest name.
+- **Prefers** the `.sh` whose stem matches a binary in `lib/linux-x86_64/` (e.g. `AC.sh` ↔ `lib/linux-x86_64/AC`), then folder-name match, then shortest name.
 - **No staging copy:** library-mode games set `seed.status = ready` after verifying the script exists (`detail: "Direct read-only library mount (no copy)"`). Game containers mount the library root read-only at `/library:ro` (same path as supervisor) and run with `GAME_DIR=/library/<folder>` and `cwd=GAME_DIR`. Saves write only to `/saves/local-user/<game-id>` on the saves volume. No multi-GB `copytree` and no per-game named volume.
 - **Rescan without restart:** click **Rescan games** in UI or `POST /api/games/rescan` (auth required). `/api/games` also returns `library` diagnostic info (`dir`, `exists`, `visibleFolders`, `linuxGamesFound`, `hostPath`) shown in the UI top bar — check this first if `Library dir ... NOT visible to supervisor` appears.
 - Explicit `VNM_NATIVE_GAMES_JSON` entries with per-game `volume` still work (merged with discovered ones when JSON is set explicitly) and keep the original copy-to-volume behavior.
@@ -397,7 +397,7 @@ Open the supervisor page and click **Bench suite** (toolbar next to `Rescan game
 - Cases are grouped by `{resolution, gameFps, bitrateMbps}`: one game launch per group, and render modes inside the group are tested by reconnecting the bench stream against that same game session.
 - **Pause per session group to choose game scene** is checked by default: during the pause panel, input is forwarded to the game so you can navigate to a specific scene, then click Continue (mouse is parked in a corner and given 2.5 s settle time before probing). Uncheck it to run hands-off on the menu.
 - Bench preview `<video>` is locally muted (so it is silent for you) but keeps the audio receive track active so server audio encoding load is representative.
-- **Skip splash/content warning** (checked by default in bench UI; `POST /api/sessions` field `skipSplash: true`, default `false` outside bench) sets Ren'Py's built-in `RENPY_SKIP_SPLASHSCREEN=1` on the game container. This bypasses only the `splashscreen` label (in Another Chance, just `call screen content_warning`) straight to the real main menu after all default/store initialization runs; the game's `start` label is never skipped. Verified live on AC to land on its main menu.
+- **Skip splash/content warning** (checked by default in bench UI; `POST /api/sessions` field `skipSplash: true`, default `false` outside bench) sets Ren'Py's built-in `RENPY_SKIP_SPLASHSCREEN=1` on the game container. This bypasses only the `splashscreen` label (in AC, just `call screen content_warning`) straight to the real main menu after all default/store initialization runs; the game's `start` label is never skipped. Verified live on AC to land on its main menu.
 - **Visual game-readiness gate (bench UI `b1.4`):** `session.status === "running"` only means `entry.py`'s `/healthz` answered, and `entry.py` sets `ready=True` immediately after spawning the game process — Ren'Py is still loading scripts and Xvfb is still black. Previously the bench only waited a fixed 2.5 s after first frame (`videoWidth > 0` is true on black frames), so short runs probed a black boot screen (~25–28 ms pipeline-only minimums). Now every case first calls `waitForGameVisualsReady` (samples mean luma of decoded frames on a 32×18 offscreen canvas — used **only as a readiness gate**, never as a latency sample — requiring mean luma > 12 on 3 consecutive 400 ms checks, 120 s timeout), then waits an extra 4 s post-ready settle before probing. Result metadata records `streamHealth.visualReady` (`ready`, `waitMs`, `meanLuma`, `checks`) and flag `visualsReadyTimeout` (also shown as a red badge in case detail). Live AC local verification: gate waited 5.74 s post-connect until `meanLuma` 118.6, `xTail` min rose from boot-screen ~25–28 ms artifacts to **41.9 ms** (median 55.8 ms), screenshot at probe phase confirmed the main menu on screen.
 - Keep the tab visible during a run: if the tab is hidden mid-case, the partial case is saved as `interrupted` and the runner waits for you to bring it back to the foreground. Each case is saved to disk immediately on completion; completed cases survive a cancel or reload. If a save PUT fails after a retry, results queue in `localStorage` and a sync bar offers **Retry sync**.
 

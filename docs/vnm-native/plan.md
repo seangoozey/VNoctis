@@ -17,10 +17,10 @@ Status: **Direction: pursue VNoctis integration (D35, 2026-12-25; supersedes ope
 
 ### Phase 0 verification results (2026-12-24, Windows Docker Desktop + Chromium via Playwright)
 
-Verified end-to-end with `AnotherChance` (`test-data/AnotherChance-v1.69-pc`, native 7.4.4 Linux binary):
+Verified end-to-end with `AC` (`test-data/AC-v1.69-pc`, native 7.4.4 Linux binary):
 
 - `vnm-native-local` publishes **only** `8080/tcp -> 127.0.0.1:8310`.
-- Static preflight of native libs: `ldd` on `AnotherChance` and bundled `.so` files in the runtime image reported **zero missing shared libraries**.
+- Static preflight of native libs: `ldd` on `AC` and bundled `.so` files in the runtime image reported **zero missing shared libraries**.
 - Game launch → KasmVNC ready → HTTP proxy `200` → WebSocket proxy handshake returns RFB banner `RFB 003.008` with Basic Auth injected server-side (browser never sees VNC password).
 - Visual screenshots verified: Content Warning screen → click **Yes, continue** → animated main menu → **New Game** → in-game dialogue (custom AC `BaseChar` textbox renders natively) → `Escape` Save Game menu.
 - Audio verified in browser: `/api/sessions/<id>/audio.pcm` PCM stream drove Web Audio (`AudioContext.state: running`, ~3.75 MB PCM received over a ~40 s play session, zero audio errors).
@@ -114,7 +114,7 @@ Two processes inside the container, managed by a small entrypoint/supervisor:
 
 - Game files mounted **read-only** (`/games:ro`) — native play never mutates original `.rpa`/`.rpy` files on disk.
 - Determine launch command from static inspection (reuse Layer 1 native checks where possible):
-  - Preferred: `<Game>.sh` or native Linux ELF in `lib/linux-x86_64/` (e.g. AC has `AnotherChance.sh` and `lib/linux-x86_64/librenpython.so` → runs its own bundled runtime with zero SDK requirement).
+  - Preferred: `<Game>.sh` or native Linux ELF in `lib/linux-x86_64/` (e.g. AC has `AC.sh` and `lib/linux-x86_64/librenpython.so` → runs its own bundled runtime with zero SDK requirement).
   - Pass Ren'Py CLI arguments safely via `execFile`-style argv (no shell string interpolation):
     - `--savedir <per-user-or-game-save-dir>` (Ren'Py 7.4's own CLI parser lists `--savedir DIRECTORY` in usage output — verified on 7.4.4).
   - Working directory set to game root (where `game/` and `renpy/` live); pass path explicitly.
@@ -156,7 +156,7 @@ Two processes inside the container, managed by a small entrypoint/supervisor:
 
 - **Phase 0 — Standalone throwaway PoC (no VNoctis integration):**
   - Build a scratch container with Xvfb, Mesa `libgl1` + `libgl1-mesa-dri` (OpenGL + GLX libs — we already know 7.4 native needs `libGL.so.1`), PulseAudio, and KasmVNC packages from Kasm's official Debian packages/repo.
-  - Mount AC read-only + scratch save dir, launch `AnotherChance.sh --savedir ...`.
+  - Mount AC read-only + scratch save dir, launch `AC.sh --savedir ...`.
   - Verify from Chrome (Playwright + manual interactive check): video renders, click/keyboard input works, audio plays, and AC runs natively into the `int_alarm` scene that broke on web (owner can manually verify this — automated bot only needs to verify boot + interaction without exception).
   - Validate GPU mapping path on Linux server later (locally software GL is acceptable fallback).
 - **Phase 1 — `vnm-native` service + supervisor + Compose plumbing:**

@@ -702,6 +702,7 @@ class NativeSession:
         self.ready = False
         self.children: list[asyncio.subprocess.Process] = []
         self.active_peer: dict | None = None
+        self.stop_event: asyncio.Event | None = None
         self.cursor_watcher: XCursorWatcher | None = None
         self.probe: ResponsivenessProbe | None = None
 
@@ -900,6 +901,8 @@ class NativeSession:
             log_file.write(f"Launch script missing: {script_path}\n".encode())
             log_file.close()
             Path("/tmp/vnm-game-exit-code").write_text("3")
+            if self.stop_event is not None:
+                self.stop_event.set()
         else:
             game_cmd = [str(script_path), "--savedir", self.save_dir]
             if use_vgl:
@@ -922,7 +925,24 @@ class NativeSession:
     async def _watch_game(self, proc: asyncio.subprocess.Process):
         code = await proc.wait()
         Path("/tmp/vnm-game-exit-code").write_text(str(code))
-        logger.info("Game process exited with code %s", code)
+        logger.info("Game process exited with code %s; shutting down native stack", code)
+        # Notify connected player(s) immediately so the browser can return to the
+        # library instead of staring at a blank Xvfb desktop, then exit entry.py so
+        # Docker stops the game container (supervisor marks session exited).
+        peer = self.active_peer
+        if peer is not None:
+            try:
+                ws = peer["ws"]
+                if not ws.closed:
+                    await asyncio.wait_for(
+                        ws.send_str(json.dumps({"type": "game-exit", "code": code})),
+                        timeout=2,
+                    )
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
+        if self.stop_event is not None:
+            self.stop_event.set()
 
     async def _place_window(self):
         env = self._env()
@@ -1256,17 +1276,20 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", 8080)
     await site.start()
 
-    await session_state.start_stack()
-
     stop_event = asyncio.Event()
+    session_state.stop_event = stop_event
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(sig, stop_event.set)
         except NotImplementedError:
             pass
-    await stop_event.wait()
-    await runner.cleanup()
+
+    try:
+        await session_state.start_stack()
+        await stop_event.wait()
+    finally:
+        await runner.cleanup()
 
 
 # Bind aiortc/aioice ICE UDP sockets to a fixed container port so supervisor can

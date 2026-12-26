@@ -9,6 +9,7 @@ Related documents:
 - **[concept.md](concept.md)** — the problem being solved, product goals, non-goals, user experience, and how it complements `web_build`.
 - **[plan.md](plan.md)** — container architecture, auth/proxy topology, GPU configuration, session lifecycle, security isolation, and phased delivery plan (historical Phase 0 sections; see `integration-plan.md` for integrated architecture).
 - **[decisions.md](decisions.md)** — decision log (accepted owner decisions, proposed defaults, open questions, and explicitly rejected options).
+- **[backlog.md](backlog.md)** — post-v1 deferred items (mobile touch UX, post-PR #5 launch-mode/build-cleanup branches, LTA video investigation).
 - **[security-audit.md](security-audit.md)** — **M4 security audit report** (auth hook/WS fuzzing, WS bridge DoS & FD fixes, `CapDrop=ALL` container hardening, dependency `npm audit`/`pip-audit` results, live container/egress E2E evidence, residual risks, optional firewall rules, and owner P40/WAN pre-merge smoke checklist).
 
 ## Current status
@@ -28,8 +29,8 @@ Related documents:
 
 Facts verified during prior sessions (local Docker + browser testing and upstream changelog reading):
 
-- Another Chance (`test-data/AnotherChance-v1.69-pc`, Ren'Py 7.4.4) builds and plays through intro on pinned SDK `7.4.11` (`series-pinned` policy, commit `795962f`) with `another-chance-ipatch-v3.6.rpy`, then later hits `RuntimeError: maximum recursion depth exceeded` in the game's own `NotificationHider.__call__` (`screens/notification_side.rpy` line 7) during `int_alarm.rpy` line 113 on `7.4.11`. Exact `7.4.4` instead crashes at `intro.rpyc` line 58 with `Creating subsurface failed. child size = (455.0, 772.0)` due to 7.4.4 `webloader` calling `renpy.display.render.free_memory()` on each progressive image download (removed in 7.4.11).
-- The game runs **natively on 7.4.4 without crashing** and already bundles `AnotherChance.sh` plus `lib/linux-x86_64/librenpython.so` — it can run on Linux natively with **zero web build step**.
+- AC (`test-data/AC-v1.69-pc`, Ren'Py 7.4.4) builds and plays through intro on pinned SDK `7.4.11` (`series-pinned` policy, commit `795962f`) with `another-chance-ipatch-v3.6.rpy`, then later hits `RuntimeError: maximum recursion depth exceeded` in the game's own `NotificationHider.__call__` (`screens/notification_side.rpy` line 7) during `int_alarm.rpy` line 113 on `7.4.11`. Exact `7.4.4` instead crashes at `intro.rpyc` line 58 with `Creating subsurface failed. child size = (455.0, 772.0)` due to 7.4.4 `webloader` calling `renpy.display.render.free_memory()` on each progressive image download (removed in 7.4.11).
+- The game runs **natively on 7.4.4 without crashing** and already bundles `AC.sh` plus `lib/linux-x86_64/librenpython.so` — it can run on Linux natively with **zero web build step**.
 - Its `renpy/*.py` files are byte-identical to stock 7.4.4; custom engine behavior lives in `game/` scripts (`engine/character.rpy` `BaseChar` hooks, monkeypatches via `ipatch` wrapping `ADVCharacter.do_display`).
 - Ren'Py official changelogs describe 7.x web as beta aimed at small games and demos, added incremental (progressive) download in 7.4, and only added web movie playback in 8.1 (`7.4` `web.rpy` strips videos during repack). Python 2.7 continued past 7.4 through **Ren'Py 7.5.3** (Sept 10, 2022), which added browser `RangeError` memory workarounds and web audio fallback.
 - Prior commits now in `main`: `001b5b5` (OpenGL runtime libs), `f59130c` (legacy `web_build` adapter), `795962f` (pinned series SDK policy, `7.4 → 7.4.11`), `ef1a71f` (legacy preview `webserver` stub + docs). Release `v1.1.0` was merged via PR #1 (`c18658e`).

@@ -3,6 +3,7 @@ import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import useAuth from '../hooks/useAuth';
 import NativePlayer from '../components/NativePlayer';
+import ConfirmModal from '../components/ConfirmModal';
 
 const supportsDirectCanvas = typeof window !== 'undefined' && typeof window.MediaStreamTrackProcessor !== 'undefined';
 
@@ -33,6 +34,7 @@ export default function NativePlayerPage() {
   const [connState, setConnState] = useState('booting');
   const [errorMsg, setErrorMsg] = useState(null);
   const [stopped, setStopped] = useState(false);
+  const [showEndConfirm, setShowEndConfirm] = useState(false);
   const [gameTitle, setGameTitle] = useState('');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [barVisible, setBarVisible] = useState(true);
@@ -132,16 +134,47 @@ export default function NativePlayerPage() {
     }
   };
 
-  const handleEndSession = async () => {
+  // If a session ends for any reason (in-game quit, container exit, admin stop, or
+  // End session), return straight to the library — never leave a dead-end card.
+  useEffect(() => {
     if (!session) return;
-    if (!window.confirm('End this native game session? Unsaved progress since your last in-game save will be lost.')) return;
-    try {
-      await api.post(`/native/sessions/${session.id}/stop`);
-      setStopped(true);
-      setSession((s) => (s ? { ...s, status: 'stopped' } : s));
-    } catch (err) {
-      setErrorMsg(err.message || 'Failed to stop session.');
+    if (stopped || session.status === 'stopped' || session.status === 'exited') {
+      navigate('/', { replace: true });
+      return;
     }
+    if (isOffline) return undefined;
+    let cancelled = false;
+    const checkStatus = async () => {
+      try {
+        const s = await api.get(`/native/sessions/${session.id}`);
+        if (cancelled) return;
+        if (s.status === 'stopped' || s.status === 'exited') navigate('/', { replace: true });
+      } catch (err) {
+        if (!cancelled && err.status === 404) navigate('/', { replace: true });
+      }
+    };
+    const timer = setInterval(checkStatus, 5000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [session?.id, session?.status, stopped, isOffline, navigate]);
+
+  const handleEndSession = () => {
+    if (!session) return;
+    setShowEndConfirm(true);
+  };
+
+  // Fire-and-forget stop in the background and go straight back to Library.
+  const confirmEndSession = () => {
+    const sid = session?.id;
+    setShowEndConfirm(false);
+    if (sid) {
+      (async () => {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try { await api.post(`/native/sessions/${sid}/stop`); return; } catch { /* retry */ }
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      })();
+    }
+    navigate('/', { replace: true });
   };
 
   const handleStartDefault = async () => {
@@ -319,6 +352,7 @@ export default function NativePlayerPage() {
             onStatsChange={setStats}
             onStateChange={setConnState}
             onError={(msg) => setErrorMsg(msg)}
+            onGameExit={() => navigate('/', { replace: true })}
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-white p-6">
@@ -374,6 +408,17 @@ export default function NativePlayerPage() {
           </div>
         )}
       </div>
+
+      {showEndConfirm && (
+        <ConfirmModal
+          title="End native session?"
+          message="Unsaved progress since your last in-game save will be lost. The game will close on the server and you will return to the library immediately."
+          confirmLabel="End session"
+          danger
+          onConfirm={confirmEndSession}
+          onCancel={() => setShowEndConfirm(false)}
+        />
+      )}
 
       {!isFullscreen && (
         <div className="bg-gray-950 text-gray-500 text-[11px] px-3 py-1.5 text-center border-t border-white/5">

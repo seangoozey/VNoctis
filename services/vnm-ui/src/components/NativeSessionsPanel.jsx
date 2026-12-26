@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import useAuth from '../hooks/useAuth';
+import ConfirmModal from './ConfirmModal';
 
 function isLive(s) {
   return s && s.status !== 'stopped' && s.status !== 'exited' && s.status !== 'error';
@@ -20,6 +21,7 @@ export default function NativeSessionsPanel({ compact = false }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
+  const [stopTarget, setStopTarget] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -68,9 +70,10 @@ export default function NativeSessionsPanel({ compact = false }) {
     return () => clearInterval(timer);
   }, [enabled, refresh]);
 
-  const handleStop = async (s) => {
-    const label = `${titles[s.gameId] || s.gameId} (${s.username || 'user'})`;
-    if (!window.confirm(`Stop native session for ${label}? Unsaved progress in the running game may be lost.`)) return;
+  const confirmStop = async () => {
+    const s = stopTarget;
+    if (!s) return;
+    setStopTarget(null);
     setBusyId(s.id);
     setError('');
     try {
@@ -143,7 +146,7 @@ export default function NativeSessionsPanel({ compact = false }) {
               <button
                 type="button"
                 disabled={busyId === s.id}
-                onClick={() => handleStop(s)}
+                onClick={() => setStopTarget(s)}
                 className="px-2.5 py-1 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-xs font-medium"
               >
                 {busyId === s.id ? 'Stopping…' : 'Stop'}
@@ -205,6 +208,16 @@ export default function NativeSessionsPanel({ compact = false }) {
           <summary className="cursor-pointer text-xs font-semibold text-gray-500 dark:text-gray-400 py-1">Recent stopped / exited sessions ({stopped.length})</summary>
           <div className="mt-2 opacity-80">{table(stopped.slice(0, 25))}</div>
         </details>
+      )}
+
+      {stopTarget && (
+        <ConfirmModal
+          title="Stop native session?"
+          message={`Stop native session for ${titles[stopTarget.gameId] || stopTarget.gameId} (${stopTarget.username || 'user'})? Unsaved progress in the running game may be lost.`}
+          confirmLabel="Stop session"
+          onConfirm={confirmStop}
+          onCancel={() => setStopTarget(null)}
+        />
       )}
     </>
   );

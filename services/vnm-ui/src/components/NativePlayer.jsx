@@ -18,6 +18,7 @@ const NativePlayer = forwardRef(function NativePlayer({
   onStatsChange,
   onStateChange,
   onError,
+  onGameExit,
 }, ref) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -35,6 +36,7 @@ const NativePlayer = forwardRef(function NativePlayer({
   const onStatsRef = useRef(onStatsChange);
   const onStateRef = useRef(onStateChange);
   const onErrorRef = useRef(onError);
+  const onGameExitRef = useRef(onGameExit);
 
   // Live handles shared with imperative/input handlers without re-binding effects.
   const liveRef = useRef({
@@ -53,6 +55,7 @@ const NativePlayer = forwardRef(function NativePlayer({
   onStatsRef.current = onStatsChange;
   onStateRef.current = onStateChange;
   onErrorRef.current = onError;
+  onGameExitRef.current = onGameExit;
 
   useImperativeHandle(ref, () => ({
     reconnect() {
@@ -447,6 +450,8 @@ const NativePlayer = forwardRef(function NativePlayer({
               handleCursorShape(msg);
             } else if (msg.type === 'link' && typeof msg.url === 'string' && /^https?:\/\//i.test(msg.url)) {
               setLinkUrl(msg.url);
+            } else if (msg.type === 'game-exit') {
+              onGameExitRef.current?.(msg.code);
             }
           } catch { /* ignore malformed signaling message */ }
         };

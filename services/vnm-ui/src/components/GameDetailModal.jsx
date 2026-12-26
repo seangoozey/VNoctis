@@ -57,6 +57,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [showPatches, setShowPatches] = useState(false);
   const [showNativeLaunch, setShowNativeLaunch] = useState(false);
   const [nativeStatus, setNativeStatus] = useState(null);
+  const [activeNativeSession, setActiveNativeSession] = useState(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showBuildOptions, setShowBuildOptions] = useState(false);
   const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, ready: false });
@@ -115,6 +116,28 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     return () => { active = false; };
   }, [gameId, game?.nativeCapable]);
 
+  // Look up the user's live native session for this game so launcher can offer direct Resume.
+  useEffect(() => {
+    if (!gameId || !nativeStatus?.enabled || nativeStatus?.nativeAllowed === false) {
+      setActiveNativeSession(null);
+      return undefined;
+    }
+    let active = true;
+    const check = async () => {
+      try {
+        const d = await api.get('/native/sessions');
+        if (!active) return;
+        const match = (d.items || []).find((s) => s.gameId === gameId && (s.status === 'running' || s.status === 'starting'));
+        setActiveNativeSession(match || null);
+      } catch {
+        if (active) setActiveNativeSession(null);
+      }
+    };
+    check();
+    const timer = setInterval(check, 10000);
+    return () => { active = false; clearInterval(timer); };
+  }, [gameId, nativeStatus?.enabled, nativeStatus?.nativeAllowed, showNativeLaunch]);
+
   // Focus trap & Escape key
   useEffect(() => {
     if (showSaveHistory || showPatches || showNativeLaunch) return;
@@ -155,6 +178,12 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const handlePlay = useCallback(() => {
     navigate(`/play/${gameId}`);
   }, [navigate, gameId]);
+
+  const handleResumeNative = useCallback(() => {
+    if (!activeNativeSession) return;
+    onClose();
+    navigate(`/play-native/${gameId}?session=${activeNativeSession.id}`);
+  }, [activeNativeSession, onClose, navigate, gameId]);
 
   const handleBuild = useCallback(() => {
     if (buildTriggered) return;
@@ -405,14 +434,16 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   >
                     {isBuilt ? '▶ Play' : '▶ Build & Play'}
                   </button>
-                  {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && game?.nativeCapable !== false && (
+                  {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && (game?.nativeCapable !== false || activeNativeSession) && (
                     <button
-                      onClick={() => setShowNativeLaunch(true)}
+                      onClick={activeNativeSession ? handleResumeNative : () => setShowNativeLaunch(true)}
                       className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
-                      title={`Stream native Linux game from server GPU (online only, uses server resources)${game.nativeStreamWarning ? ' — Windows-only plugin warning' : ''}`}
-                      data-testid="native-launch-open"
+                      title={activeNativeSession
+                        ? 'Resume your running native session'
+                        : `Stream native Linux game from server GPU (online only, uses server resources)${game.nativeStreamWarning ? ' — Windows-only plugin warning' : ''}`}
+                      data-testid={activeNativeSession ? 'native-resume-btn' : 'native-launch-open'}
                     >
-                      ▶ Native
+                      {activeNativeSession ? '▶ Resume' : '▶ Native'}
                     </button>
                   )}
                   <button onClick={() => setShowSaveHistory(true)} className="px-4 py-2.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white font-medium rounded-lg transition-colors duration-200 text-sm"><span aria-hidden="true">💾 </span>Save history</button>

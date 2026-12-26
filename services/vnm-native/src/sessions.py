@@ -858,7 +858,9 @@ class SessionManager:
                     session["containerLogTail"] = tail[-4000:]
                     lines = [l.strip() for l in tail.strip().splitlines() if l.strip()]
                     hint = f" — last: {lines[-1][:160]}" if lines else ""
-                    if session.get("gameExitCode") is None:
+                    # Container exit code 0 is a clean entry.py shutdown (e.g. game quit
+                    # where entry.py closes the stack before monitor exec can read the file).
+                    if session.get("gameExitCode") is None and exit_code != 0:
                         session["error"] = f"Game container stopped unexpectedly (code {exit_code}){hint}"
 
     async def stop_session(self, session_id: str) -> bool:

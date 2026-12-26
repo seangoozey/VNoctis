@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import api from '../hooks/useApi';
+import ConfirmModal from './ConfirmModal';
 import { runNativeBench, flushPendingBenchSync, readPendingBenchSync } from '../lib/nativeBenchRunner';
 
 const supportsDirectCanvas = typeof window !== 'undefined' && typeof window.MediaStreamTrackProcessor !== 'undefined';
@@ -27,6 +28,7 @@ async function downloadWithAuth(path, fallbackName) {
 }
 
 export default function NativeBenchPanel() {
+  const [deleteTarget, setDeleteTarget] = useState(null);
   const [games, setGames] = useState([]);
   const [gameId, setGameId] = useState('');
   const [preset, setPreset] = useState('quick');
@@ -178,7 +180,7 @@ export default function NativeBenchPanel() {
   };
 
   const handleDeleteRun = async (r) => {
-    if (!window.confirm(`Delete bench run "${r.label || r.id}" permanently?`)) return;
+    setDeleteTarget(null);
     try {
       await api.delete(`/native/admin/bench/runs/${r.id}`);
       if (selectedRun?.id === r.id) setSelectedRun(null);
@@ -476,7 +478,7 @@ export default function NativeBenchPanel() {
                         <button type="button" onClick={() => handlePinRun(r)} className="px-2 py-1 rounded bg-gray-600 hover:bg-gray-500 text-white text-xs">{r.pinned ? 'Unpin' : 'Pin'}</button>
                         <button type="button" onClick={() => downloadWithAuth(`/native/admin/bench/runs/${r.id}/export`, `vnm-bench-${r.id.slice(0, 8)}.json`).catch((e) => setError(e.message))} className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs">JSON</button>
                         <button type="button" onClick={() => downloadWithAuth(`/native/admin/bench/runs/${r.id}/export.csv`, `vnm-bench-${r.id.slice(0, 8)}.csv`).catch((e) => setError(e.message))} className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs">CSV</button>
-                        <button type="button" onClick={() => handleDeleteRun(r)} className="px-2 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs">Delete</button>
+                        <button type="button" onClick={() => setDeleteTarget(r)} className="px-2 py-1 rounded bg-red-600 hover:bg-red-500 text-white text-xs">Delete</button>
                       </div>
                     </td>
                   </tr>
@@ -486,6 +488,15 @@ export default function NativeBenchPanel() {
           </div>
         )}
       </section>
+      {deleteTarget && (
+        <ConfirmModal
+          title="Delete benchmark run?"
+          message={`Delete bench run "${deleteTarget.label || deleteTarget.id}" permanently?`}
+          confirmLabel="Delete"
+          onConfirm={() => handleDeleteRun(deleteTarget)}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
     </div>
   );
 }
