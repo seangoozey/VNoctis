@@ -18,10 +18,15 @@ import { removeScreenshots } from '../services/screenshotDownloader.js';
  */
 function parseGameJsonFields(game) {
   if (!game) return game;
+  const report = game.webPreflightJson ? safeJsonParse(game.webPreflightJson, null) : null;
+  const nativeStream = report && typeof report === 'object' ? report.nativeStream : null;
+  const hasFlag = nativeStream && typeof nativeStream.suitableForNativeStream === 'boolean';
   return {
     ...game,
     tags: safeJsonParse(game.tags, []),
     screenshots: safeJsonParse(game.screenshots, []),
+    nativeCapable: hasFlag ? nativeStream.suitableForNativeStream : null,
+    nativeStreamWarning: hasFlag ? Number(nativeStream.windowsOnlyNativePlugins || 0) > 0 : false,
   };
 }
 

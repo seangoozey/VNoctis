@@ -50,6 +50,10 @@ services:
       VNM_ADMIN_PASSWORD: ${VNM_ADMIN_PASSWORD}
       VNM_JWT_SECRET: ${VNM_JWT_SECRET:-}
       VNM_SESSION_TTL_DAYS: ${VNM_SESSION_TTL_DAYS:-30}
+      # Native GPU container streaming (optional; requires --profile native / COMPOSE_PROFILES=native)
+      VNM_NATIVE_URL: http://vnm-native:8080
+      VNM_NATIVE_ENABLED: ${VNM_NATIVE_ENABLED:-false}
+      NATIVE_INTERNAL_TOKEN: ${NATIVE_INTERNAL_TOKEN:-}
       LOG_PATH: /data/logs
       LOG_LEVEL: ${LOG_LEVEL}
       TZ: ${TZ}
@@ -143,6 +147,85 @@ services:
       retries: 3
       start_period: 10s
 
+  # ── Native GPU container streaming supervisor (opt-in profile) ──────────
+  # Enable by setting COMPOSE_PROFILES=native, VNM_NATIVE_ENABLED=true and a
+  # strong NATIVE_INTERNAL_TOKEN in .env. No host HTTP port is published; all
+  # browser traffic flows through authenticated vnm-api. Requires docker.sock
+  # access (it spawns sibling game containers directly via the Docker daemon).
+  vnm-native:
+    profiles: ["native"]
+    image: ${VNM_NATIVE_IMAGE:-ghcr.io/seangoozey/vnoctis-vnm-native:${VNM_NATIVE_IMAGE_TAG:-latest}}
+    pull_policy: ${VNM_PULL_POLICY:-missing}
+    build:
+      context: ./services/vnm-native
+      dockerfile: Dockerfile
+    container_name: vnm-native
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    expose:
+      - "8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${VNM_ROOT}/games:/library:ro
+      - native-saves:/saves
+      - native-config:/vnm-config
+    environment:
+      NATIVE_INTERNAL_TOKEN: ${NATIVE_INTERNAL_TOKEN:-}
+      VNM_NATIVE_STANDALONE_UI: "0"
+      VNM_NATIVE_LIBRARY_DIR: /library
+      # Host path passed to the Docker daemon for sibling /game bind mounts.
+      VNM_NATIVE_LIBRARY_HOST_PATH: ${VNM_NATIVE_LIBRARY_HOST_PATH:-${VNM_ROOT}/games}
+      VNM_NATIVE_NETWORK: vnm-native-games
+      VNM_NATIVE_NETWORK_INTERNAL: "false"
+      VNM_NATIVE_PROJECT: ${VNM_NATIVE_PROJECT:-vnm-native-integrated}
+      VNM_NATIVE_SAVES_VOLUME: vnm-native-saves
+      VNM_NATIVE_CONFIG_VOLUME: vnm-native-config
+      VNM_NATIVE_WEBRTC_IMAGE: ${VNM_NATIVE_WEBRTC_IMAGE:-ghcr.io/seangoozey/vnoctis-vnm-native-webrtc:${VNM_NATIVE_IMAGE_TAG:-latest}}
+      VNM_NATIVE_AUTO_PULL_RUNTIME: ${VNM_NATIVE_AUTO_PULL_RUNTIME:-true}
+      VNM_NATIVE_UDP_PORT_RANGE: ${VNM_NATIVE_UDP_PORT_RANGE:-40000-40015}
+      VNM_NATIVE_ICE_BIND_IP: ${VNM_NATIVE_ICE_BIND_IP:-0.0.0.0}
+      VNM_NATIVE_ADVERTISE_IP: ${VNM_NATIVE_ADVERTISE_IP:-}
+      VNM_NATIVE_LAN_IP: ${VNM_NATIVE_LAN_IP:-}
+      VNM_NATIVE_MAX_SESSIONS: ${VNM_NATIVE_MAX_SESSIONS:-3}
+      VNM_NATIVE_USER_MAX_SESSIONS: ${VNM_NATIVE_USER_MAX_SESSIONS:-2}
+      VNM_NATIVE_IDLE_TIMEOUT_SECONDS: ${VNM_NATIVE_IDLE_TIMEOUT_SECONDS:-900}
+      VNM_NATIVE_MEM_LIMIT: ${VNM_NATIVE_MEM_LIMIT:-4g}
+      VNM_NATIVE_CPUS: ${VNM_NATIVE_CPUS:-4}
+      VNM_NATIVE_GPU: ${VNM_NATIVE_GPU:-1}
+      VNM_NATIVE_GL_MODE: ${VNM_NATIVE_GL_MODE:-vgl}
+      VNM_VGL_COMPRESS: ${VNM_VGL_COMPRESS:-proxy}
+      VNM_VIDEO_CAPTURE: ${VNM_VIDEO_CAPTURE:-direct}
+      VNM_NATIVE_GAME_FPS: ${VNM_NATIVE_GAME_FPS:-30}
+      VNM_NATIVE_RESOLUTION: "1920x1080"
+      VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES: ${VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES:-compute,utility,graphics}
+      TZ: ${TZ}
+    networks:
+      - vnm-network
+      - native-games
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
 networks:
   vnm-network:
     driver: bridge
+  # Non-internal bridge for native game containers (needs outbound NAT for ICE).
+  # Deliberately separate from vnm-network so game containers cannot reach vnm-api.
+  native-games:
+    name: vnm-native-games
+    driver: bridge
+    internal: false
+
+volumes:
+  # Explicit volume names so sibling containers mount the exact same volumes.
+  native-saves:
+    name: vnm-native-saves
+  native-config:
+    name: vnm-native-config

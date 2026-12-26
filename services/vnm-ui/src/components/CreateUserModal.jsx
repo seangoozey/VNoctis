@@ -12,6 +12,7 @@ export default function CreateUserModal({ onClose, onCreate }) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [role, setRole] = useState('viewer');
+  const [nativeStreamAllowed, setNativeStreamAllowed] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
@@ -82,7 +83,7 @@ export default function CreateUserModal({ onClose, onCreate }) {
 
     setSaving(true);
     try {
-      await onCreate({ username: username.trim(), password, role });
+      await onCreate({ username: username.trim(), password, role, nativeStreamAllowed });
       onClose();
     } catch (err) {
       setError(err.message || 'Failed to create user');
@@ -205,6 +206,20 @@ export default function CreateUserModal({ onClose, onCreate }) {
               <option value="admin">Admin</option>
             </select>
           </div>
+
+          {/* Native container streaming */}
+          <label className="flex items-start gap-3 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={nativeStreamAllowed}
+              onChange={(e) => setNativeStreamAllowed(e.target.checked)}
+              className="mt-0.5 w-4 h-4 rounded border-gray-300 dark:border-gray-600 text-blue-600 focus:ring-blue-500 cursor-pointer"
+            />
+            <span className="text-sm">
+              <span className="font-medium text-gray-700 dark:text-gray-300 block">Allow native GPU streaming</span>
+              <span className="text-xs text-gray-500 dark:text-gray-400 block mt-0.5">Can run games in native server containers (uses significant CPU/GPU resources).</span>
+            </span>
+          </label>
 
           {/* Error */}
           {error && (

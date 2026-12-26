@@ -1,0 +1,82 @@
+# Standalone LOCAL-ONLY compose stack for the vnm-native prototype.
+# Does not touch vnm-api, vnm-builder, or vnm-ui. Published on 127.0.0.1 ONLY.
+#
+# Usage (from repo root):
+#   docker build -t vnm-native-runtime:local ./services/vnm-native/runtime
+#   docker build -t vnm-native-webrtc:local ./services/vnm-native/webrtc-runtime
+#   docker compose -f compose.native-local.yml up -d --build
+#   Open http://127.0.0.1:8310/  (token: vnm-native-local-dev unless overridden)
+
+name: vnm-native-local
+
+services:
+  vnm-native:
+    build: ./services/vnm-native
+    image: vnm-native-supervisor:local
+    container_name: vnm-native-local
+    restart: unless-stopped
+    ports:
+      - "${VNM_NATIVE_BIND:-127.0.0.1}:${VNM_NATIVE_PORT:-8310}:8080"
+    environment:
+      VNM_NATIVE_BIND: ${VNM_NATIVE_BIND:-127.0.0.1}
+      VNM_NATIVE_ICE_BIND_IP: ${VNM_NATIVE_ICE_BIND_IP:-}
+      VNM_NATIVE_ADVERTISE_IP: ${VNM_NATIVE_ADVERTISE_IP:-}
+      VNM_NATIVE_ICE_SERVERS: ${VNM_NATIVE_ICE_SERVERS:-}
+      VNM_NATIVE_LOCAL_TOKEN: ${VNM_NATIVE_LOCAL_TOKEN:-vnm-native-local-dev}
+      VNM_NATIVE_RUNTIME_IMAGE: vnm-native-runtime:local
+      VNM_NATIVE_NETWORK: vnm-native-ingress
+      VNM_NATIVE_PROJECT: vnm-native-local
+      VNM_NATIVE_SAVES_VOLUME: vnm-native-saves
+      VNM_NATIVE_CONFIG_VOLUME: vnm-native-config
+      VNM_NATIVE_GAME_FPS: ${VNM_NATIVE_GAME_FPS:-30}
+      VNM_NATIVE_AUDIO: ${VNM_NATIVE_AUDIO:-1}
+      VNM_VIDEO_CAPTURE: ${VNM_VIDEO_CAPTURE:-direct}
+      VNM_NATIVE_GL_MODE: ${VNM_NATIVE_GL_MODE:-cpu}
+      VNM_NATIVE_VGL_DISPLAY: ${VNM_NATIVE_VGL_DISPLAY:-egl0}
+      VNM_NATIVE_LP_THREADS: ${VNM_NATIVE_LP_THREADS:-4}
+      VNM_NATIVE_MAX_SESSIONS: ${VNM_NATIVE_MAX_SESSIONS:-2}
+      VNM_NATIVE_IDLE_TIMEOUT_SECONDS: ${VNM_NATIVE_IDLE_TIMEOUT_SECONDS:-900}
+      VNM_NATIVE_MEM_LIMIT: ${VNM_NATIVE_MEM_LIMIT:-4g}
+      VNM_NATIVE_CPUS: ${VNM_NATIVE_CPUS:-4}
+      VNM_NATIVE_RESOLUTION: ${VNM_NATIVE_RESOLUTION:-1280x720}
+      VNM_NATIVE_STREAM_MODE: ${VNM_NATIVE_STREAM_MODE:-webrtc}
+      VNM_NATIVE_WEBRTC_IMAGE: vnm-native-webrtc:local
+      VNM_NATIVE_GPU: ${VNM_NATIVE_GPU:-1}
+      VNM_NATIVE_WSL_GPU_LIBS: ${VNM_NATIVE_WSL_GPU_LIBS:-1}
+      VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES: ${VNM_NATIVE_NVIDIA_DRIVER_CAPABILITIES:-compute,utility,graphics}
+      VNM_NATIVE_BENCH_MAX_RUNS: ${VNM_NATIVE_BENCH_MAX_RUNS:-300}
+      VNM_NATIVE_UDP_PORT_RANGE: ${VNM_NATIVE_UDP_PORT_RANGE:-}
+    volumes:
+      # Only the supervisor ever talks to Docker; game containers never mount the socket.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Read-only source staging for the bundled AC game folder.
+      - ./test-data/AnotherChance-v1.69-pc:/library/another-chance:ro
+      # Named volumes shared with game containers (no Windows host path translation needed).
+      - game-cache-ac:/game-cache/another-chance
+      - native-saves:/saves
+      - config-cache:/vnm-config
+      - bench-data:/bench-data
+    networks:
+      - ingress
+      - native-net
+
+networks:
+  # Supervisor is reachable from the host published port on this normal bridge.
+  ingress:
+    name: vnm-native-ingress
+  # Optional isolated network. Game containers currently attach to `ingress`
+  # because WebRTC mode publishes one loopback UDP port (Docker does not apply
+  # published ports on containers attached only to an `internal` network).
+  native-net:
+    name: vnm-native-local-net
+    internal: true
+
+volumes:
+  game-cache-ac:
+    name: vnm-native-game-ac
+  native-saves:
+    name: vnm-native-saves
+  config-cache:
+    name: vnm-native-config
+  bench-data:
+    name: vnm-native-bench-local

@@ -6,6 +6,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 import Navbar from './components/Navbar';
 import Library from './pages/Library';
 import Player from './pages/Player';
+import NativePlayerPage from './pages/NativePlayerPage';
 import BuildLog from './pages/BuildLog';
 import Jobs from './pages/Jobs';
 import Gallery from './pages/Gallery';
@@ -132,7 +133,7 @@ function AppContent() {
   }, [isAdmin, location.pathname]);
 
   const isLoginPage = location.pathname === '/login';
-  const isPlayerPage = location.pathname.startsWith('/play/') || location.pathname.startsWith('/gallery/play/');
+  const isPlayerPage = location.pathname.startsWith('/play/') || location.pathname.startsWith('/gallery/play/') || location.pathname.startsWith('/play-native/');
   const isBuildLogPage = location.pathname.startsWith('/build-log/');
   const isGalleryPage = location.pathname.startsWith('/gallery');
   const isFullscreenPage = isPlayerPage || isBuildLogPage || isGalleryPage;
@@ -171,6 +172,14 @@ function AppContent() {
             element={
               <RequireAuth>
                 <Player />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/play-native/:gameId"
+            element={
+              <RequireAuth>
+                <NativePlayerPage />
               </RequireAuth>
             }
           />

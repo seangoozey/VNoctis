@@ -40,14 +40,19 @@ async function handleResponse(response) {
 
   if (!response.ok) {
     let message = `HTTP ${response.status}`;
+    let body = null;
     try {
-      const body = await response.json();
+      body = await response.json();
       if (body.error) message = body.error;
       else if (body.message) message = body.message;
     } catch {
       // ignore parse errors — use status text
     }
-    throw Object.assign(new Error(message), { status: response.status });
+    throw Object.assign(new Error(message), {
+      status: response.status,
+      code: body?.code || null,
+      existingSessionId: body?.existingSessionId || null,
+    });
   }
 
   // 204 No Content — nothing to parse

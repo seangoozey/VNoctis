@@ -49,6 +49,7 @@ export default async function usersRoutes(fastify, opts) {
         id: true,
         username: true,
         role: true,
+        nativeStreamAllowed: true,
         createdAt: true,
         _count: { select: { favorites: true } },
       },
@@ -59,6 +60,7 @@ export default async function usersRoutes(fastify, opts) {
       id: u.id,
       username: u.username,
       role: u.role,
+      nativeStreamAllowed: u.nativeStreamAllowed !== false,
       createdAt: u.createdAt,
       favoriteCount: u._count.favorites,
     }));
@@ -70,7 +72,7 @@ export default async function usersRoutes(fastify, opts) {
    * Creates a new user account with validation.
    */
   fastify.post('/users', async (request, reply) => {
-    const { username, password, role = 'viewer' } = request.body || {};
+    const { username, password, role = 'viewer', nativeStreamAllowed = true } = request.body || {};
 
     // Validate username
     if (!username || !USERNAME_REGEX.test(username)) {
@@ -99,6 +101,11 @@ export default async function usersRoutes(fastify, opts) {
       return;
     }
 
+    if (typeof nativeStreamAllowed !== 'boolean') {
+      reply.code(400).send({ code: 'INVALID_NATIVE_FLAG', message: 'nativeStreamAllowed must be a boolean.' });
+      return;
+    }
+
     // Check username uniqueness
     const existing = await fastify.prisma.user.findUnique({
       where: { username },
@@ -115,8 +122,8 @@ export default async function usersRoutes(fastify, opts) {
     const passwordHash = await bcrypt.hash(String(password), 12);
 
     const user = await fastify.prisma.user.create({
-      data: { username, passwordHash, role },
-      select: { id: true, username: true, role: true, createdAt: true },
+      data: { username, passwordHash, role, nativeStreamAllowed },
+      select: { id: true, username: true, role: true, nativeStreamAllowed: true, createdAt: true },
     });
 
     reply.code(201);
@@ -131,51 +138,45 @@ export default async function usersRoutes(fastify, opts) {
   fastify.patch('/users/:userId', async (request, reply) => {
     const { userId } = request.params;
     if (isInvalidUserId(userId, reply)) return;
-    const { role } = request.body || {};
+    const { role, nativeStreamAllowed } = request.body || {};
 
-    // Validate role
-    if (!role || !VALID_ROLES.includes(role)) {
-      reply.code(400).send({
-        code: 'INVALID_ROLE',
-        message: `Role must be one of: ${VALID_ROLES.join(', ')}`,
-      });
+    if (role === undefined && nativeStreamAllowed === undefined) {
+      reply.code(400).send({ code: 'INVALID_USER_UPDATE', message: 'Provide role and/or nativeStreamAllowed.' });
+      return;
+    }
+    if (role !== undefined && !VALID_ROLES.includes(role)) {
+      reply.code(400).send({ code: 'INVALID_ROLE', message: `Role must be one of: ${VALID_ROLES.join(', ')}` });
+      return;
+    }
+    if (nativeStreamAllowed !== undefined && typeof nativeStreamAllowed !== 'boolean') {
+      reply.code(400).send({ code: 'INVALID_NATIVE_FLAG', message: 'nativeStreamAllowed must be a boolean.' });
       return;
     }
 
-    const user = await fastify.prisma.user.findUnique({
-      where: { id: userId },
-    });
-
+    const user = await fastify.prisma.user.findUnique({ where: { id: userId } });
     if (!user) {
-      reply.code(404).send({
-        code: 'USER_NOT_FOUND',
-        message: `User with id "${userId}" not found.`,
-      });
+      reply.code(404).send({ code: 'USER_NOT_FOUND', message: `User with id "${userId}" not found.` });
       return;
     }
 
-    // Prevent demoting the last admin
-    if (user.role === 'admin' && role !== 'admin') {
-      const adminCount = await fastify.prisma.user.count({
-        where: { role: 'admin' },
-      });
-
+    if (role !== undefined && user.role === 'admin' && role !== 'admin') {
+      const adminCount = await fastify.prisma.user.count({ where: { role: 'admin' } });
       if (adminCount <= 1) {
-        reply.code(400).send({
-          code: 'LAST_ADMIN',
-          message: 'Cannot demote the last admin user.',
-        });
+        reply.code(400).send({ code: 'LAST_ADMIN', message: 'Cannot demote the last admin user.' });
         return;
       }
     }
 
+    const data = {};
+    if (role !== undefined) data.role = role;
+    if (nativeStreamAllowed !== undefined) data.nativeStreamAllowed = nativeStreamAllowed;
+
     const updated = await fastify.prisma.user.update({
       where: { id: userId },
-      data: { role },
-      select: { id: true, username: true, role: true },
+      data,
+      select: { id: true, username: true, role: true, nativeStreamAllowed: true },
     });
-
-    return updated;
+    return { ...updated, nativeStreamAllowed: updated.nativeStreamAllowed !== false };
   });
 
   /**

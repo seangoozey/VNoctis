@@ -8,6 +8,7 @@ import ScreenshotLightbox from './ScreenshotLightbox';
 import MetadataEditModal from './MetadataEditModal';
 import SaveHistoryModal from './SaveHistoryModal';
 import PatchManagerModal from './PatchManagerModal';
+import NativeLaunchModal from './NativeLaunchModal';
 import {
   formatRating,
   formatDate,
@@ -54,6 +55,8 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [showEditModal, setShowEditModal] = useState(false);
   const [showSaveHistory, setShowSaveHistory] = useState(false);
   const [showPatches, setShowPatches] = useState(false);
+  const [showNativeLaunch, setShowNativeLaunch] = useState(false);
+  const [nativeStatus, setNativeStatus] = useState(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showBuildOptions, setShowBuildOptions] = useState(false);
   const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, ready: false });
@@ -102,9 +105,19 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     };
   }, []);
 
+  // Check whether native container streaming is enabled and permitted for this user.
+  useEffect(() => {
+    if (!gameId || game?.nativeCapable === false) { setNativeStatus(null); return; }
+    let active = true;
+    api.get('/native/status')
+      .then((d) => { if (active) setNativeStatus(d); })
+      .catch(() => { if (active) setNativeStatus({ enabled: false }); });
+    return () => { active = false; };
+  }, [gameId, game?.nativeCapable]);
+
   // Focus trap & Escape key
   useEffect(() => {
-    if (showSaveHistory || showPatches) return;
+    if (showSaveHistory || showPatches || showNativeLaunch) return;
     previousFocusRef.current = document.activeElement;
     modalRef.current?.focus();
 
@@ -136,7 +149,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       window.removeEventListener('keydown', handleKey);
       previousFocusRef.current?.focus();
     };
-  }, [onClose, showSaveHistory, showPatches]);
+  }, [onClose, showSaveHistory, showPatches, showNativeLaunch]);
 
   // Action handlers
   const handlePlay = useCallback(() => {
@@ -392,6 +405,16 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   >
                     {isBuilt ? '▶ Play' : '▶ Build & Play'}
                   </button>
+                  {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && game?.nativeCapable !== false && (
+                    <button
+                      onClick={() => setShowNativeLaunch(true)}
+                      className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
+                      title={`Stream native Linux game from server GPU (online only, uses server resources)${game.nativeStreamWarning ? ' — Windows-only plugin warning' : ''}`}
+                      data-testid="native-launch-open"
+                    >
+                      ▶ Native
+                    </button>
+                  )}
                   <button onClick={() => setShowSaveHistory(true)} className="px-4 py-2.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white font-medium rounded-lg transition-colors duration-200 text-sm"><span aria-hidden="true">💾 </span>Save history</button>
                   {isAdmin && (
                     (buildTriggered || ['queued', 'building'].includes(game?.buildStatus)) && game?.buildJobId ? (
@@ -777,6 +800,12 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       {/* Metadata edit modal */}
       {showPatches && isAdmin && game && <PatchManagerModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowPatches(false)} onChanged={async () => { setGame(await api.get(`/library/${gameId}`)); window.dispatchEvent(new Event('vnm:library-refresh')); }} onBuild={handleBuild} hasBuild={Boolean(game.webBuildPath)} />}
       {showSaveHistory && game && <SaveHistoryModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowSaveHistory(false)} onPlay={handlePlay} />}
+      {showNativeLaunch && game && (
+        <NativeLaunchModal
+          game={{ id: gameId, title, nativeStreamWarning: game.nativeStreamWarning }}
+          onClose={() => setShowNativeLaunch(false)}
+        />
+      )}
       {showEditModal && game && (
         <MetadataEditModal
           game={game}
