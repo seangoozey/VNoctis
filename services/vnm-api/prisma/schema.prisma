@@ -301,6 +301,8 @@ model NativeSession {
   gameFps      Int       @default(30)
   bitrateMbps  Float     @default(12.0)
   skipSplash   Boolean   @default(true)
+  patchCount   Int       @default(0)
+  patchStageToken String?
   hostUdpPort  Int?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt

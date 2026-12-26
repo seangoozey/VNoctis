@@ -12,6 +12,7 @@ import Jobs from './pages/Jobs';
 import Gallery from './pages/Gallery';
 import Login from './pages/Login';
 import UserManagement from './pages/UserManagement';
+import AdminNative from './pages/AdminNative';
 import R2Settings from './pages/R2Settings';
 import Dashboard from './pages/Dashboard';
 import ImportGameModal from './components/ImportGameModal';
@@ -192,6 +193,7 @@ function AppContent() {
             }
           />
           <Route path="/admin/jobs" element={<RequireAdmin><Jobs /></RequireAdmin>} />
+          <Route path="/admin/native" element={<RequireAdmin><AdminNative /></RequireAdmin>} />
           <Route
             path="/admin/users"
             element={

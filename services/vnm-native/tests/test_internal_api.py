@@ -10,6 +10,7 @@ from starlette.websockets import WebSocketDisconnect
 
 import main
 from config import settings_from_env
+from bench import BenchStore
 from sessions import SessionManager, rewrite_sdp_dual_candidates, rewrite_sdp_for_loopback
 from test_sessions import base_settings, FakeDocker
 
@@ -107,6 +108,26 @@ class SessionInternalBindingTests(unittest.IsolatedAsyncioTestCase):
                 await mgr.create_session("b" * 32, "1280x720", "webrtc", 12, external_user_id="../evil", entry_override=entry)
             self.assertEqual(ctx2.exception.status_code, 400)
 
+            # Per-user cap has structured code
+            mgr2 = SessionManager(base_settings(VNM_NATIVE_USER_MAX_SESSIONS="1"), docker_client=FakeDocker())
+            with patch("sessions.Path"), patch("os.makedirs"), patch("os.chown"), patch.object(SessionManager, "_monitor_session", new=noop_monitor):
+                entry2 = dict(entry, id="c" * 32)
+                await mgr2.create_session("c" * 32, "1280x720", "webrtc", 12, external_user_id=VALID_UID, entry_override=entry2)
+                with self.assertRaises(Exception) as cap_ctx:
+                    await mgr2.create_session("d" * 32, "1280x720", "webrtc", 12, external_user_id=VALID_UID, entry_override=dict(entry, id="d" * 32))
+                self.assertEqual(cap_ctx.exception.status_code, 409)
+                self.assertEqual(getattr(cap_ctx.exception, "code", None), "USER_SESSION_LIMIT")
+
+            # Patch bundle mount maps host staging subdir to read-only /patches
+            mgr3 = SessionManager(base_settings(VNM_NATIVE_STAGING_HOST_PATH="/host/stage"), docker_client=FakeDocker())
+            with patch("sessions.Path"), patch("os.makedirs"), patch("os.chown"), patch.object(SessionManager, "_monitor_session", new=noop_monitor):
+                pe = dict(entry, patchBundleId="e" * 32, patchCount=3)
+                s_patch = await mgr3.create_session(GAME_ID, "1280x720", "webrtc", 12, external_user_id=VALID_UID, entry_override=pe)
+                kw3 = mgr3._docker().containers.last_kwargs
+                self.assertEqual(kw3["volumes"]["/host/stage/" + "e" * 32], {"bind": "/patches", "mode": "ro"})
+                self.assertEqual(kw3["environment"]["PATCH_BUNDLE_DIR"], "/patches")
+                self.assertEqual(s_patch["patchCount"], 3)
+
 
 class InternalApiTests(unittest.TestCase):
     def setUp(self):
@@ -160,9 +181,12 @@ class InternalApiTests(unittest.TestCase):
 
         main.app.state.settings = settings
         main.app.state.manager = FakeMgr()
+        self.prev_bench_store = getattr(main.app.state, "bench_store", None)
+        main.app.state.bench_store = BenchStore(Path(self.tmp.name) / "bench-store")
         self.client = TestClient(main.app)
 
     def tearDown(self):
+        main.app.state.bench_store = self.prev_bench_store
         main.app.state.settings, main.app.state.manager = self.prev
         self.client.close()
         self.tmp.cleanup()
@@ -209,8 +233,15 @@ class InternalApiTests(unittest.TestCase):
             self.assertEqual(r_host.status_code, 200, r_host.text)
             _, _, _, _, kwargs_host = self.created_calls[-1]
             self.assertEqual(kwargs_host["entry_override"]["volume"], "/host-only/root-not-in-container/My Game")
+
         finally:
             main.app.state.settings["library_host_path"] = prev_host
+
+        # patchBundleId strict 32-hex validation
+        r_bad_bundle = self.client.post("/internal/sessions", json={**body, "patchBundleId": "../evil"}, headers=hdr)
+        self.assertEqual(r_bad_bundle.status_code, 422)
+        r_bundle = self.client.post("/internal/sessions", json={**body, "patchBundleId": "c" * 32, "patchCount": 2}, headers=hdr)
+        self.assertEqual(r_bundle.status_code, 200, r_bundle.text)
 
         # Traversal & non-basename scripts rejected.
         for bad_sub in ("../outside", "a/../b", "/abs/path", "a\\b"):
@@ -241,6 +272,28 @@ class InternalApiTests(unittest.TestCase):
             with self.client.websocket_connect("/internal/sessions/does-not-exist/signal"):
                 pass
         self.assertEqual(ctx2.exception.code, 4401)
+
+    def test_internal_bench_requires_token_and_persists_cases(self):
+        good = {"X-VNM-Native-Token": "internal-secret-token-abcdef"}
+        self.assertEqual(self.client.get("/internal/bench/runs").status_code, 401)
+        self.assertEqual(self.client.get("/internal/bench/export.csv").status_code, 401)
+        run = self.client.post("/internal/bench/runs", json={"label": "m2-bench", "gameId": GAME_ID}, headers=good)
+        self.assertEqual(run.status_code, 200)
+        rid = run.json()["id"]
+        case = self.client.put(
+            f"/internal/bench/runs/{rid}/cases/c-1",
+            json={
+                "config": {"resolution": "1280x720", "renderMode": "canvas"},
+                "rawMetrics": {"wsPing": [{"ms": 1.2, "ok": True}, {"ms": 1.4, "ok": True}]},
+            },
+            headers=good,
+        )
+        self.assertEqual(case.status_code, 200, case.text)
+        self.assertEqual(case.json()["case"]["metrics"]["wsPing"]["medianOkMs"], 1.3)
+        # Standalone /api/bench/* remains 404 in integrated mode even with token
+        self.assertEqual(self.client.get("/api/bench/runs", headers={"Cookie": "x=1"}).status_code, 404)
+        self.assertEqual(self.client.delete(f"/internal/bench/runs/{rid}", headers=good).status_code, 200)
+        self.assertEqual(self.client.get(f"/internal/bench/runs/{rid}", headers=good).status_code, 404)
 
     def test_lifespan_fails_closed_when_standalone_off_without_token(self):
         env = {

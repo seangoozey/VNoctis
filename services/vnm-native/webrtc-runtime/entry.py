@@ -696,6 +696,7 @@ class NativeSession:
         self.save_dir = os.environ.get("GAME_SAVE_DIR", "/saves/default/game")
         self.game_dir = os.environ.get("GAME_DIR", "/game") or "/game"
         self.launch_script = os.path.basename(os.environ.get("GAME_LAUNCH_SCRIPT", ""))
+        self.patch_count = 0
         self.signal_token = os.environ.get("SIGNAL_TOKEN", "")
         self.game_proc: asyncio.subprocess.Process | None = None
         self.ready = False
@@ -864,7 +865,19 @@ class NativeSession:
             if self.gl_mode == "cpu":
                 self.gl_detail = "CPU OpenGL (gl_mode=cpu)"
 
-        # 5. Native game process.
+        # 5. Native game process (build per-session patch overlay if bundle mounted).
+        patch_bundle_dir = os.environ.get("PATCH_BUNDLE_DIR", "").strip()
+        if patch_bundle_dir:
+            from overlay import build_overlay_game_root
+            try:
+                self.game_dir, patch_info = build_overlay_game_root(
+                    self.game_dir, patch_dir=patch_bundle_dir,
+                )
+                self.patch_count = int(patch_info.get("count", 0))
+                logger.info("Applied ephemeral patch overlay: %s files in %s (base mount untouched)", self.patch_count, self.game_dir)
+            except Exception as exc:
+                logger.error("PATCH OVERLAY ERROR: %s", exc)
+                raise
         script_path = Path(self.game_dir) / self.launch_script
         log_file = open("/tmp/vnm-game.log", "wb")
         game_env = {
@@ -1067,6 +1080,7 @@ class NativeSession:
                         "glRenderer": self.gl_renderer,
                         "glDetail": self.gl_detail,
                         "bitrateMbps": round(VIDEO_BITRATE / 1_000_000, 2),
+                        "patchCount": self.patch_count,
                     }))
             async for msg in ws:
                 if msg.type != web.WSMsgType.TEXT:

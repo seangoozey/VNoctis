@@ -29,9 +29,10 @@ logger = logging.getLogger("vnm-native.sessions")
 class SessionError(Exception):
     """Base error mapped to HTTP 400/404/409 by routes."""
 
-    def __init__(self, message: str, status_code: int = 400):
+    def __init__(self, message: str, status_code: int = 400, code: str | None = None):
         super().__init__(message)
         self.status_code = status_code
+        self.code = code
 
 
 def basic_auth_header(vnc_password: str, username: str = "kasm_user") -> str:
@@ -414,6 +415,7 @@ class SessionManager:
             "bitrateMbps": session.get("bitrateMbps"),
             "gameFps": session.get("gameFps"),
             "skipSplash": bool(session.get("skipSplash", False)),
+            "patchCount": session.get("patchCount", 0),
             "hostUdpPort": session.get("hostUdpPort"),
             "advertiseIp": session.get("advertiseIp"),
             "containerLogTail": session.get("containerLogTail"),
@@ -550,7 +552,7 @@ class SessionManager:
                     None,
                 )
                 if same_game is not None:
-                    err = SessionError(f"Game already running in session {same_game['id']}.", status_code=409)
+                    err = SessionError(f"Game already running in session {same_game['id']}.", status_code=409, code="SESSION_ALREADY_RUNNING")
                     err.existing_session_id = same_game["id"]
                     raise err
                 user_active = sum(
@@ -560,14 +562,21 @@ class SessionManager:
                 if user_active >= int(self.settings.get("user_max_sessions", 2)):
                     raise SessionError(
                         f"Per-user active session limit ({self.settings.get('user_max_sessions', 2)}) reached.",
-                        status_code=409,
+                        status_code=409, code="USER_SESSION_LIMIT",
                     )
             active_count = sum(1 for s in self.sessions.values() if s["status"] not in ("stopped", "exited"))
             if active_count >= self.settings["max_sessions"]:
                 raise SessionError(
                     f"Maximum active sessions ({self.settings['max_sessions']}) reached. Stop a session first.",
-                    status_code=409,
+                    status_code=409, code="GLOBAL_SESSION_LIMIT",
                 )
+
+            patch_bundle_id = entry.get("patchBundleId")
+            if patch_bundle_id is not None:
+                if not isinstance(patch_bundle_id, str) or not re.fullmatch(r"[a-f0-9]{32}", patch_bundle_id):
+                    raise SessionError("Invalid patchBundleId.", status_code=400)
+                if not (self.settings.get("staging_host_path") or "").strip():
+                    raise SessionError("staging_host_path not configured on supervisor for patch overlay.", status_code=500)
 
             session_id = uuid.uuid4().hex[:16]
             vnc_pw = secrets.token_urlsafe(24)
@@ -606,6 +615,10 @@ class SessionManager:
                     self.settings["saves_volume"]: {"bind": "/saves", "mode": "rw"},
                     self.settings["config_volume"]: {"bind": "/opt/vnm-config", "mode": "rw"},
                 }
+
+            if patch_bundle_id is not None:
+                host_bundle = os.path.join(self.settings["staging_host_path"].rstrip("/"), patch_bundle_id)
+                game_volumes[host_bundle] = {"bind": "/patches", "mode": "ro"}
 
             def _create_and_run():
                 nonlocal allocated_host_port
@@ -660,6 +673,8 @@ class SessionManager:
                         container_env["NVIDIA_DRIVER_CAPABILITIES"] = self.settings.get(
                             "nvidia_driver_capabilities", "compute,utility,graphics"
                         )
+                if patch_bundle_id is not None and mode == "webrtc":
+                    container_env["PATCH_BUNDLE_DIR"] = "/patches"
                 if skip_splash:
                     # Ren'Py built-in skip for the 'splashscreen' label (logos/content warning)
                     # before main menu; game 'start' label is never skipped.
@@ -758,6 +773,7 @@ class SessionManager:
                 "bitrateMbps": round(bitrate_bps / 1_000_000, 2),
                 "gameFps": game_fps_used,
                 "skipSplash": bool(skip_splash),
+                "patchCount": int(entry.get("patchCount") or 0) if patch_bundle_id else 0,
                 "hostUdpPort": allocated_host_port,
                 "signalToken": signal_token,
             }

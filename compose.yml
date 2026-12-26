@@ -173,6 +173,7 @@ services:
       - ${VNM_ROOT}/games:/library:ro
       - native-saves:/saves
       - native-config:/vnm-config
+      - native-bench-data:/bench-data
       # Read-only source context so supervisor can auto-build the game runtime image if missing.
       - ./services/vnm-native/webrtc-runtime:/opt/webrtc-runtime-src:ro
     environment:
@@ -186,6 +187,8 @@ services:
       VNM_NATIVE_PROJECT: ${VNM_NATIVE_PROJECT:-vnm-native-integrated}
       VNM_NATIVE_SAVES_VOLUME: vnm-native-saves
       VNM_NATIVE_CONFIG_VOLUME: vnm-native-config
+      VNM_NATIVE_BENCH_DIR: /bench-data
+      VNM_NATIVE_STAGING_HOST_PATH: ${VNM_NATIVE_STAGING_HOST_PATH:-${VNM_ROOT}/web-builds/.vnm-native-stage}
       VNM_NATIVE_WEBRTC_IMAGE: ${VNM_NATIVE_WEBRTC_IMAGE:-ghcr.io/seangoozey/vnoctis-vnm-native-webrtc:${VNM_NATIVE_IMAGE_TAG:-latest}}
       VNM_NATIVE_AUTO_PULL_RUNTIME: ${VNM_NATIVE_AUTO_PULL_RUNTIME:-true}
       VNM_NATIVE_AUTO_BUILD_RUNTIME: ${VNM_NATIVE_AUTO_BUILD_RUNTIME:-true}
@@ -233,3 +236,5 @@ volumes:
     name: vnm-native-saves
   native-config:
     name: vnm-native-config
+  native-bench-data:
+    name: vnm-native-bench-data

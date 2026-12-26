@@ -3,6 +3,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import WebSocket from 'ws';
 import { createNativeClient, nativeWebSocketUpstreamUrl } from '../services/nativeClient.js';
+import { stageNativePatches, removeNativePatchStage } from '../services/nativePatches.js';
 
 const TICKET_TTL_MS = 60_000;
 const TICKET_MAP_CAP = 5000;
@@ -75,6 +76,11 @@ function publicSession(row, live) {
     gameFps: live?.gameFps ?? row.gameFps,
     bitrateMbps: live?.bitrateMbps ?? row.bitrateMbps,
     skipSplash: row.skipSplash,
+    patchCount: live?.patchCount ?? row.patchCount ?? 0,
+    hostUdpPort: live?.hostUdpPort ?? row.hostUdpPort ?? null,
+    activeStreams: live?.activeStreams ?? null,
+    error: live?.error || null,
+    advertiseIp: live?.advertiseIp || null,
     createdAt: row.createdAt,
     lastViewerAt: row.lastViewerAt,
   };
@@ -169,6 +175,7 @@ export default async function nativeRoutes(fastify) {
     for (const row of rows) {
       const live = liveById.get(row.id);
       if (isSessionLive(row) && !live) {
+        await removeNativePatchStage(row.patchStageToken).catch(() => {});
         const updated = await fastify.prisma.nativeSession.update({
           where: { id: row.id },
           data: { status: 'stopped', stoppedAt: new Date(), lastViewerAt: live?.lastViewerAt || null },
@@ -231,6 +238,7 @@ export default async function nativeRoutes(fastify) {
     let live = null;
     try { live = await getClient(fastify).getSession(row.id); } catch (err) {
       if (err.statusCode === 404) {
+        await removeNativePatchStage(row.patchStageToken).catch(() => {});
         const updated = await fastify.prisma.nativeSession.update({
           where: { id: row.id },
           data: { status: 'stopped', stoppedAt: new Date() },
@@ -310,6 +318,13 @@ export default async function nativeRoutes(fastify) {
       return reply.code(503).send({ code: 'NATIVE_UNAVAILABLE', message: 'Native supervisor is unreachable.' });
     }
 
+    let staged = { token: null, patchCount: 0 };
+    try {
+      staged = await stageNativePatches(fastify.prisma, game);
+    } catch (err) {
+      return reply.code(err.statusCode || 409).send({ code: err.code || 'PATCH_STAGE_FAILED', message: err.message });
+    }
+
     try {
       const created = await client.createSession({
         gameId,
@@ -321,6 +336,7 @@ export default async function nativeRoutes(fastify) {
         gameFps,
         bitrateMbps,
         skipSplash,
+        ...(staged.token ? { patchBundleId: staged.token, patchCount: staged.patchCount } : {}),
       });
       const row = await fastify.prisma.nativeSession.create({
         data: {
@@ -332,11 +348,14 @@ export default async function nativeRoutes(fastify) {
           gameFps: created.gameFps ?? gameFps,
           bitrateMbps: created.bitrateMbps ?? bitrateMbps,
           skipSplash: created.skipSplash ?? skipSplash,
+          patchCount: created.patchCount ?? staged.patchCount ?? 0,
+          patchStageToken: staged.token || null,
           hostUdpPort: created.hostUdpPort ?? null,
         },
       });
       return reply.code(201).send(publicSession(row, created));
     } catch (err) {
+      await removeNativePatchStage(staged.token).catch(() => {});
       return reply.code(err.statusCode || 500).send({
         code: err.existingSessionId ? 'SESSION_ALREADY_RUNNING' : (err.code || 'NATIVE_LAUNCH_FAILED'),
         message: err.message || 'Failed to start native session.',
@@ -363,6 +382,7 @@ export default async function nativeRoutes(fastify) {
           where: { id: row.id },
           data: { status: 'stopped', stoppedAt: new Date() },
         }).catch(() => {});
+        await removeNativePatchStage(row.patchStageToken).catch(() => {});
         return { status: 'stopped' };
       },
     });
@@ -475,7 +495,11 @@ export default async function nativeRoutes(fastify) {
     const rows = await fastify.prisma.nativeSession.findMany({ orderBy: { createdAt: 'desc' }, take: 100 });
     const users = await fastify.prisma.user.findMany({ select: { id: true, username: true } });
     const names = new Map(users.map(u => [u.id, u.username]));
-    return { items: rows.map(r => ({ ...publicSession(r, null), username: names.get(r.userId) || 'unknown' })) };
+    let liveItems = null;
+    try { liveItems = (await getClient(fastify).listSessions()).items || []; } catch { liveItems = null; }
+    const liveById = new Map((liveItems || []).map(s => [s.id, s]));
+    const merged = liveItems ? await reconcileRows(rows, liveItems) : rows;
+    return { items: merged.map(r => ({ ...publicSession(r, liveById.get(r.id)), username: names.get(r.userId) || 'unknown' })) };
   });
 
   fastify.post('/native/admin/sessions/:sessionId/stop', async (request, reply) => {
@@ -486,6 +510,98 @@ export default async function nativeRoutes(fastify) {
       if (err.statusCode !== 404) return reply.code(err.statusCode || 502).send({ message: err.message });
     }
     await fastify.prisma.nativeSession.update({ where: { id: row.id }, data: { status: 'stopped', stoppedAt: new Date() } }).catch(() => {});
+    await removeNativePatchStage(row.patchStageToken).catch(() => {});
     return { status: 'stopped' };
+  });
+
+  // ── Admin-only Bench store proxy (explicit allowlist; internal token never leaves server) ──
+  const SAFE_BENCH_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+  const benchProxy = async (method, upstreamPath, request, reply) => {
+    if (!isEnabled()) return disabledReply(reply);
+    if (request.user?.role !== 'admin') {
+      return reply.code(403).send({ code: 'FORBIDDEN', message: 'Administrator access required.' });
+    }
+    const base = (fastify.nativeConfig?.url || process.env.VNM_NATIVE_URL || 'http://vnm-native:8080').replace(/\/+$/, '');
+    const token = fastify.nativeConfig?.internalToken ?? process.env.NATIVE_INTERNAL_TOKEN ?? '';
+    const fetchImpl = fastify.nativeBenchFetch || globalThis.fetch;
+    const hasBody = method === 'POST' || method === 'PUT';
+    const headers = { 'X-VNM-Native-Token': token, Accept: 'application/json' };
+    if (hasBody) headers['Content-Type'] = 'application/json';
+    let res;
+    try {
+      res = await fetchImpl(`${base}${upstreamPath}`, {
+        method,
+        headers,
+        body: hasBody ? JSON.stringify(request?.body ?? {}) : undefined,
+        signal: AbortSignal.timeout(60_000),
+      });
+    } catch {
+      return reply.code(503).send({ code: 'NATIVE_UNAVAILABLE', message: 'Native supervisor is unreachable.' });
+    }
+    const cd = res.headers?.get?.('content-disposition');
+    if (cd) reply.header('Content-Disposition', cd);
+    const ct = res.headers?.get?.('content-type') || '';
+    if (ct.includes('application/json')) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok && data && typeof data.detail === 'string' && !data.message) data.message = data.detail;
+      return reply.code(res.status).send(data);
+    }
+    const text = await res.text().catch(() => '');
+    return reply.code(res.status).type(ct || 'text/plain; charset=utf-8').send(text);
+  };
+
+  const benchBodyOpts = { bodyLimit: 16 * 1024 * 1024 };
+
+  fastify.get('/native/admin/bench/runs', async (request, reply) => {
+    const q = new URLSearchParams();
+    if (request.query?.limit !== undefined) {
+      const lim = Number.parseInt(request.query.limit, 10);
+      if (!Number.isFinite(lim) || lim < 1 || lim > 2000) return reply.code(400).send({ message: 'Invalid limit.' });
+      q.set('limit', String(lim));
+    }
+    if (typeof request.query?.gameId === 'string' && SAFE_BENCH_ID.test(request.query.gameId)) q.set('gameId', request.query.gameId);
+    if (request.query?.pinned === 'true' || request.query?.pinned === 'false') q.set('pinned', request.query.pinned);
+    const qs = q.toString();
+    return benchProxy('GET', `/internal/bench/runs${qs ? '?' + qs : ''}`, request, reply);
+  });
+
+  fastify.post('/native/admin/bench/runs', benchBodyOpts, async (request, reply) =>
+    benchProxy('POST', '/internal/bench/runs', request, reply));
+  fastify.post('/native/admin/bench/runs/import', benchBodyOpts, async (request, reply) =>
+    benchProxy('POST', '/internal/bench/runs/import', request, reply));
+  fastify.get('/native/admin/bench/export/all', async (request, reply) =>
+    benchProxy('GET', '/internal/bench/export/all', request, reply));
+  fastify.get('/native/admin/bench/export.csv', async (request, reply) => {
+    const ids = typeof request.query?.ids === 'string' ? request.query.ids : null;
+    const safeIds = ids && ids.split(',').every(s => SAFE_BENCH_ID.test(s.trim())) ? `?ids=${encodeURIComponent(ids)}` : '';
+    return benchProxy('GET', `/internal/bench/export.csv${safeIds}`, request, reply);
+  });
+
+  fastify.get('/native/admin/bench/runs/:runId', async (request, reply) => {
+    if (!SAFE_BENCH_ID.test(request.params.runId || '')) return reply.code(400).send({ message: 'Invalid runId.' });
+    return benchProxy('GET', `/internal/bench/runs/${request.params.runId}`, request, reply);
+  });
+  fastify.put('/native/admin/bench/runs/:runId', benchBodyOpts, async (request, reply) => {
+    if (!SAFE_BENCH_ID.test(request.params.runId || '')) return reply.code(400).send({ message: 'Invalid runId.' });
+    return benchProxy('PUT', `/internal/bench/runs/${request.params.runId}`, request, reply);
+  });
+  fastify.delete('/native/admin/bench/runs/:runId', async (request, reply) => {
+    if (!SAFE_BENCH_ID.test(request.params.runId || '')) return reply.code(400).send({ message: 'Invalid runId.' });
+    return benchProxy('DELETE', `/internal/bench/runs/${request.params.runId}`, request, reply);
+  });
+  fastify.put('/native/admin/bench/runs/:runId/cases/:caseId', benchBodyOpts, async (request, reply) => {
+    if (!SAFE_BENCH_ID.test(request.params.runId || '') || !SAFE_BENCH_ID.test(request.params.caseId || '')) {
+      return reply.code(400).send({ message: 'Invalid runId or caseId.' });
+    }
+    return benchProxy('PUT', `/internal/bench/runs/${request.params.runId}/cases/${request.params.caseId}`, request, reply);
+  });
+  fastify.get('/native/admin/bench/runs/:runId/export', async (request, reply) => {
+    if (!SAFE_BENCH_ID.test(request.params.runId || '')) return reply.code(400).send({ message: 'Invalid runId.' });
+    return benchProxy('GET', `/internal/bench/runs/${request.params.runId}/export`, request, reply);
+  });
+  fastify.get('/native/admin/bench/runs/:runId/export.csv', async (request, reply) => {
+    if (!SAFE_BENCH_ID.test(request.params.runId || '')) return reply.code(400).send({ message: 'Invalid runId.' });
+    return benchProxy('GET', `/internal/bench/runs/${request.params.runId}/export.csv`, request, reply);
   });
 }

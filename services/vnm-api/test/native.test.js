@@ -5,8 +5,9 @@ import fastifyWebsocket from '@fastify/websocket';
 import WebSocket, { WebSocketServer } from 'ws';
 import { PrismaClient } from '@prisma/client';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import jwt from 'jsonwebtoken';
@@ -154,10 +155,16 @@ async function fixture(t, opts = {}) {
   });
 
   const prevGamesPath = process.env.GAMES_PATH;
+  const prevWebBuildsPath = process.env.WEB_BUILDS_PATH;
+  const webBuilds = join(root, 'web-builds');
   process.env.GAMES_PATH = gamesRoot;
+  process.env.WEB_BUILDS_PATH = webBuilds;
+  await mkdir(webBuilds, { recursive: true });
   t.after(() => {
     if (prevGamesPath === undefined) delete process.env.GAMES_PATH;
     else process.env.GAMES_PATH = prevGamesPath;
+    if (prevWebBuildsPath === undefined) delete process.env.WEB_BUILDS_PATH;
+    else process.env.WEB_BUILDS_PATH = prevWebBuildsPath;
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const apiPort = app.server.address().port;
@@ -170,7 +177,7 @@ async function fixture(t, opts = {}) {
     await rm(root, { recursive: true, force: true });
   });
 
-  return { app, prisma, apiPort, gameId, windowsOnlyId, sessionsLive, createdPayloads, upstreamConns, root, gameDir };
+  return { app, prisma, apiPort, gameId, windowsOnlyId, sessionsLive, createdPayloads, upstreamConns, root, gameDir, webBuilds };
 }
 
 async function mintTicket(basePort, sessionId, uid = VIEWER_ID, role = 'viewer') {
@@ -427,6 +434,138 @@ test('users.js PATCH nativeStreamAllowed and create user flag', async t => {
   assert.equal((await app.inject({ method: 'PATCH', url: `/api/v1/users/${uid}`, payload: {} })).statusCode, 400);
   // Role-only patch still works (existing callers).
   assert.equal((await app.inject({ method: 'PATCH', url: `/api/v1/users/${uid}`, payload: { role: 'viewer' } })).statusCode, 200);
+});
+
+test('M2 patch staging lifecycle: enabled-only, sha256 integrity, /games untouched, cleanup on stop', async t => {
+  const f = await fixture(t);
+  const vh = bearer(VIEWER_ID, 'viewer');
+
+  const patchId = '11111111-2222-3333-4444-555555555555';
+  const offPatchId = '22222222-3333-4444-5555-666666666666';
+  async function seedPatch(id, name, enabled, fileName, content) {
+    const data = Buffer.from(content, 'utf8');
+    const srcDir = join(f.webBuilds, '.vnm-patches', f.gameId, id, 'files', 'game');
+    await mkdir(srcDir, { recursive: true });
+    await writeFile(join(srcDir, fileName), data);
+    const manifest = { files: [{ source: `game/${fileName}`, path: `game/${fileName}`, size: data.length, hash: createHash('sha256').update(data).digest('hex') }] };
+    await f.prisma.gamePatch.create({ data: { id, gameId: f.gameId, name, enabled, position: enabled ? 1 : 9, manifest: JSON.stringify(manifest) } });
+  }
+  await seedPatch(patchId, 'EnabledPatch', true, 'm2_patch.rpy', '# enabled patch\n');
+  await seedPatch(offPatchId, 'DisabledPatch', false, 'm2_disabled.rpy', '# disabled\n');
+
+  const launch = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId, resolution: '1920x1080' }, vh);
+  assert.equal(launch.status, 201, JSON.stringify(launch.json));
+  assert.equal(launch.json.patchCount, 1);
+  assert.ok(!('patchStageToken' in launch.json), 'patchStageToken must never leak to API response');
+
+  const payload = f.createdPayloads.at(-1);
+  const token = payload.patchBundleId;
+  assert.match(token || '', /^[a-f0-9]{32}$/);
+  assert.equal(payload.patchCount, 1);
+  const bundleDir = join(f.webBuilds, '.vnm-native-stage', token);
+  assert.equal(readFileSync(join(bundleDir, 'game', 'm2_patch.rpy'), 'utf8'), '# enabled patch\n');
+  assert.equal(existsSync(join(bundleDir, 'game', 'm2_disabled.rpy')), false, 'disabled patch excluded');
+  const manifest = JSON.parse(readFileSync(join(bundleDir, '.manifest.json'), 'utf8'));
+  assert.equal(manifest.count, 1);
+  // Base game directory untouched
+  assert.equal(existsSync(join(f.gameDir, 'game', 'm2_patch.rpy')), false);
+  assert.equal(existsSync(join(f.gameDir, 'm2_patch.rpy')), false);
+
+  const stop = await appPost(f.apiPort, `/api/v1/native/sessions/${launch.json.id}/stop`, {}, vh);
+  assert.equal(stop.status, 200);
+  assert.equal(existsSync(bundleDir), false, 'staging bundle removed on stop');
+});
+
+test('M2 patch checksum mismatch blocks launch, calls supervisor zero times, leaves no orphan stage', async t => {
+  const f = await fixture(t);
+  const vh = bearer(VIEWER_ID, 'viewer');
+  const patchId = '33333333-4444-5555-6666-777777777777';
+  const srcDir = join(f.webBuilds, '.vnm-patches', f.gameId, patchId, 'files', 'game');
+  await mkdir(srcDir, { recursive: true });
+  const data = Buffer.from('original bytes', 'utf8');
+  await writeFile(join(srcDir, 'p.rpy'), data);
+  const manifest = { files: [{ source: 'game/p.rpy', path: 'game/p.rpy', size: data.length, hash: createHash('sha256').update('different').digest('hex') }] };
+  await f.prisma.gamePatch.create({ data: { id: patchId, gameId: f.gameId, name: 'Corrupt', enabled: true, position: 1, manifest: JSON.stringify(manifest) } });
+
+  const res = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId }, vh);
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'PATCH_FILE_CHANGED');
+  assert.equal(f.createdPayloads.length, 0, 'supervisor must not be called when patch integrity fails');
+  const stageRoot = join(f.webBuilds, '.vnm-native-stage');
+  assert.ok(!existsSync(stageRoot) || readdirSync(stageRoot).length === 0, 'no orphan staging dirs left behind');
+});
+
+test('M2 structured cap error passthrough cleans staged bundle', async t => {
+  const fakeClient = {
+    async health() { return { status: 'ok' }; },
+    async listSessions() { return { items: [] }; },
+    async createSession() { throw Object.assign(new Error('Per-user active session limit (2) reached.'), { statusCode: 409, code: 'USER_SESSION_LIMIT' }); },
+    async stopSession() { return { status: 'stopped' }; },
+  };
+  const f = await fixture(t, { fakeClient });
+  // Enable a tiny valid patch to verify cleanup when supervisor create fails
+  const patchId = '44444444-5555-6666-7777-888888888888';
+  const srcDir = join(f.webBuilds, '.vnm-patches', f.gameId, patchId, 'files', 'game');
+  await mkdir(srcDir, { recursive: true });
+  const data = Buffer.from('x', 'utf8');
+  await writeFile(join(srcDir, 'a.rpy'), data);
+  await f.prisma.gamePatch.create({ data: { id: patchId, gameId: f.gameId, name: 'A', enabled: true, position: 1, manifest: JSON.stringify({ files: [{ source: 'game/a.rpy', path: 'game/a.rpy', size: 1, hash: createHash('sha256').update(data).digest('hex') }] }) } });
+
+  const res = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId }, bearer(VIEWER_ID, 'viewer'));
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'USER_SESSION_LIMIT');
+  const stageRoot = join(f.webBuilds, '.vnm-native-stage');
+  assert.ok(!existsSync(stageRoot) || readdirSync(stageRoot).length === 0, 'bundle cleaned when supervisor rejects launch');
+});
+
+test('M2 admin bench proxy enforces admin, forwards internal token, maps detail & validates params', async t => {
+  const f = await fixture(t);
+  const calls = [];
+  f.app.nativeBenchFetch = async (url, init) => {
+    calls.push({ url, init });
+    if (url.endsWith('/missing-case')) return new Response(JSON.stringify({ detail: 'nope' }), { status: 404, headers: { 'content-type': 'application/json' } });
+    if (url.includes('/runs/')) return new Response(JSON.stringify({ detail: 'Bench run not found.' }), { status: 404, headers: { 'content-type': 'application/json' } });
+    if (init.method === 'POST') return new Response(JSON.stringify({ id: 'run123' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (url.includes('/export/all')) return new Response(JSON.stringify({ schemaVersion: 1, runs: [] }), { status: 200, headers: { 'content-type': 'application/json', 'content-disposition': 'attachment; filename="vnm-bench-export-test.json"' } });
+    if (url.includes('/export.csv')) return new Response('run_id,case_id\r\n', { status: 200, headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="vnm-bench-samples.csv"' } });
+    return new Response(JSON.stringify({ items: [], maxRuns: 300 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const vh = bearer(VIEWER_ID, 'viewer');
+  const ah = bearer(ADMIN_ID, 'admin');
+
+  assert.equal((await appGet(f.apiPort, '/api/v1/native/admin/bench/runs', vh)).status, 403);
+  assert.equal((await appGet(f.apiPort, '/api/v1/native/admin/bench/runs', null)).status, 401);
+  const r = await appGet(f.apiPort, '/api/v1/native/admin/bench/runs?limit=10', ah);
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.ok(calls[0].url.includes('/internal/bench/runs?limit=10'));
+  assert.equal(calls[0].init.headers['X-VNM-Native-Token'], INTERNAL_SECRET);
+  assert.ok(!JSON.stringify(r.json).includes(INTERNAL_SECRET), 'internal token never returned in response');
+
+  const notFound = await appGet(f.apiPort, '/api/v1/native/admin/bench/runs/abcd1234', ah);
+  assert.equal(notFound.status, 404);
+  assert.equal(notFound.json.message, 'Bench run not found.');
+
+  const beforeBad = calls.length;
+  assert.equal((await appGet(f.apiPort, '/api/v1/native/admin/bench/runs/..%2f..%2fetc', ah)).status, 400);
+  assert.equal(calls.length, beforeBad, 'invalid runId never forwarded upstream');
+
+  const created = await appPost(f.apiPort, '/api/v1/native/admin/bench/runs', { label: 't' }, ah);
+  assert.equal(created.status, 200);
+  assert.equal(calls.at(-1).init.headers['Content-Type'], 'application/json');
+
+  assert.equal((await appGet(f.apiPort, '/api/v1/native/admin/bench/export/all', vh)).status, 403);
+  assert.equal((await appGet(f.apiPort, '/api/v1/native/admin/bench/export.csv', vh)).status, 403);
+  const exAll = await fetch(`http://127.0.0.1:${f.apiPort}/api/v1/native/admin/bench/export/all`, { headers: ah });
+  assert.equal(exAll.status, 200);
+  assert.equal(exAll.headers.get('content-disposition'), 'attachment; filename="vnm-bench-export-test.json"');
+  assert.deepEqual(await exAll.json(), { schemaVersion: 1, runs: [] });
+  assert.ok(calls.at(-1).url.endsWith('/internal/bench/export/all'));
+  assert.equal(calls.at(-1).init.headers['X-VNM-Native-Token'], INTERNAL_SECRET);
+
+  const exCsv = await fetch(`http://127.0.0.1:${f.apiPort}/api/v1/native/admin/bench/export.csv`, { headers: ah });
+  assert.equal(exCsv.status, 200);
+  assert.ok((exCsv.headers.get('content-type') || '').includes('text/csv'));
+  assert.equal(exCsv.headers.get('content-disposition'), 'attachment; filename="vnm-bench-samples.csv"');
 });
 
 async function appPost(port, path, body, headers, method = 'POST') {

@@ -563,6 +563,8 @@ class InternalCreateSessionBody(BaseModel):
     gameFps: int | None = 30
     bitrateMbps: float | None = 12.0
     skipSplash: bool | None = True
+    patchBundleId: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    patchCount: int = Field(default=0, ge=0, le=500)
 
 
 def _validate_subdir(value: str) -> str:
@@ -623,7 +625,10 @@ async def internal_create_session(body: InternalCreateSessionBody):
         "launchScript": script,
         "gameDir": "/game",
         "volume": host_dir,
+        "patchCount": body.patchCount,
     }
+    if body.patchBundleId is not None:
+        entry_override["patchBundleId"] = body.patchBundleId
     try:
         session = await app.state.manager.create_session(
             body.gameId, body.resolution, "webrtc", body.bitrateMbps,
@@ -632,6 +637,8 @@ async def internal_create_session(body: InternalCreateSessionBody):
         )
     except SessionError as exc:
         payload = {"detail": str(exc)}
+        if getattr(exc, "code", None):
+            payload["code"] = exc.code
         existing_id = getattr(exc, "existing_session_id", None)
         if existing_id:
             payload["existingSessionId"] = existing_id
@@ -671,6 +678,121 @@ async def internal_game_log(session_id: str):
 
 
 app.include_router(internal_router)
+
+
+# ── Internal bench store API (admin-only via vnm-api; token-gated here) ──
+
+internal_bench_router = APIRouter(prefix="/internal/bench", dependencies=[Depends(require_internal_token)])
+
+
+@internal_bench_router.get("/runs")
+async def ibench_list_runs(limit: int = 200, gameId: str | None = None, pinned: bool | None = None):
+    store = _get_bench_store()
+    return {"items": store.list_summaries(limit=limit, game_id=gameId, pinned=pinned), "maxRuns": store.max_runs}
+
+
+@internal_bench_router.post("/runs")
+async def ibench_create_run(body: dict | None = Body(None)):
+    return _get_bench_store().create_run(body or {})
+
+
+@internal_bench_router.post("/runs/import")
+async def ibench_import_runs(body=Body(...)):
+    result = _get_bench_store().import_payload(body)
+    if result.get("error"):
+        raise HTTPException(status_code=400, detail=result["error"])
+    return result
+
+
+@internal_bench_router.get("/export/all")
+async def ibench_export_all():
+    bundle = _get_bench_store().export_bundle()
+    fname = f"vnm-bench-export-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    return Response(
+        content=json.dumps(bundle, ensure_ascii=False),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@internal_bench_router.get("/export.csv")
+async def ibench_export_csv_all(ids: str | None = None):
+    store = _get_bench_store()
+    runs = list(store.export_bundle()["runs"])
+    if ids:
+        wanted = {x.strip() for x in ids.split(",") if x.strip()}
+        runs = [r for r in runs if r.get("id") in wanted]
+    return Response(
+        content=runs_to_csv(runs),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="vnm-bench-samples.csv"'},
+    )
+
+
+@internal_bench_router.get("/runs/{run_id}")
+async def ibench_get_run(run_id: str):
+    run = _get_bench_store().get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return run
+
+
+@internal_bench_router.put("/runs/{run_id}")
+async def ibench_update_run(run_id: str, body: dict = Body(...)):
+    run = _get_bench_store().update_run(run_id, body)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return run
+
+
+@internal_bench_router.delete("/runs/{run_id}")
+async def ibench_delete_run(run_id: str):
+    if not _get_bench_store().delete_run(run_id):
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return {"status": "deleted"}
+
+
+@internal_bench_router.put("/runs/{run_id}/cases/{case_id}")
+async def ibench_save_case(run_id: str, case_id: str, body: dict = Body(...)):
+    store = _get_bench_store()
+    if store.get_run(run_id) is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    if not isinstance(body.get("caseId") if "caseId" in body else case_id, str):
+        raise HTTPException(status_code=400, detail="Invalid caseId.")
+    session_info = body.get("sessionInfo") if isinstance(body.get("sessionInfo"), dict) else {}
+    sid = session_info.get("sessionId")
+    health_extra, other_sessions = await _collect_case_host_meta(sid)
+    saved = store.save_case(run_id, case_id, body, health_extra=health_extra, other_sessions=other_sessions)
+    if saved is None:
+        raise HTTPException(status_code=400, detail="Invalid case payload.")
+    return {"case": saved, "caseCount": len(store.get_run(run_id)["cases"])}
+
+
+@internal_bench_router.get("/runs/{run_id}/export")
+async def ibench_export_run(run_id: str):
+    run = _get_bench_store().get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return Response(
+        content=json.dumps(run, ensure_ascii=False, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="vnm-bench-{run_id[:8]}.json"'},
+    )
+
+
+@internal_bench_router.get("/runs/{run_id}/export.csv")
+async def ibench_export_run_csv(run_id: str):
+    run = _get_bench_store().get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Bench run not found.")
+    return Response(
+        content=runs_to_csv([run]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="vnm-bench-{run_id[:8]}.csv"'},
+    )
+
+
+app.include_router(internal_bench_router)
 
 
 @app.websocket("/internal/sessions/{session_id}/signal")
