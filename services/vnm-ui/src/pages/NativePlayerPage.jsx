@@ -62,15 +62,28 @@ export default function NativePlayerPage() {
     let active = true;
     setLoadingSession(true);
     (async () => {
+      // Retry transient gateway/network failures so an API container restart
+      // doesn't dump a running session into the "No running native session" card.
+      const getWithRetry = async (path) => {
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            return await api.get(path);
+          } catch (err) {
+            const transient = !err.status || err.status === 502 || err.status === 503 || err.status === 504;
+            if (!transient || attempt >= 8 || !active) throw err;
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+          }
+        }
+      };
       try {
         if (sidParam) {
-          const s = await api.get(`/native/sessions/${sidParam}`);
+          const s = await getWithRetry(`/native/sessions/${sidParam}`);
           if (!active) return;
           setSession(s);
           setGameFps(s.gameFps || 30);
           if (s.status === 'stopped' || s.status === 'exited') setStopped(true);
         } else {
-          const { items } = await api.get('/native/sessions');
+          const { items } = await getWithRetry('/native/sessions');
           if (!active) return;
           const match = (items || []).find((s) => s.gameId === gameId && s.status !== 'stopped' && s.status !== 'exited');
           if (match) {
@@ -153,13 +166,33 @@ export default function NativePlayerPage() {
     }
   };
 
+  // Native streaming cannot run from the offline web shell. If useAuth fell back
+  // to cached offline credentials because the API was unreachable during mount,
+  // keep probing server health and reload once it responds (re-authenticating).
+  useEffect(() => {
+    if (!isOffline) return undefined;
+    let cancelled = false;
+    const probe = async () => {
+      try {
+        const res = await fetch('/api/v1/health', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+        if (res.ok && !cancelled) window.location.reload();
+      } catch { /* server still unreachable */ }
+    };
+    probe();
+    const t = setInterval(probe, 3000);
+    return () => { cancelled = true; clearInterval(t); };
+  }, [isOffline]);
+
   if (isOffline) {
     return (
       <div className="fixed inset-0 z-40 bg-gray-950 text-white flex items-center justify-center p-6">
         <div className="max-w-md text-center space-y-4">
           <h2 className="text-xl font-bold">Native streaming requires a server connection</h2>
-          <p className="text-sm text-gray-400">You are currently in offline mode. Reconnect to this server to stream native games.</p>
-          <button onClick={() => navigate('/')} className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-sm font-semibold">Back to Library</button>
+          <p className="text-sm text-gray-400">Server is currently unreachable (it may be restarting). Reconnecting automatically…</p>
+          <div className="flex justify-center gap-3">
+            <button onClick={() => window.location.reload()} className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-semibold">Retry now</button>
+            <button onClick={() => navigate('/')} className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-sm font-semibold">Back to Library</button>
+          </div>
         </div>
       </div>
     );

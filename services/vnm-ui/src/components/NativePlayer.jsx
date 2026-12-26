@@ -334,8 +334,19 @@ const NativePlayer = forwardRef(function NativePlayer({
         debugHandle.state = 'connecting';
         onStateRef.current?.('connecting');
 
-        const { ticket, path } = await api.post(`/native/sessions/${sessionId}/signal-ticket`, {});
+        let ticketData = null;
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            ticketData = await api.post(`/native/sessions/${sessionId}/signal-ticket`, {});
+            break;
+          } catch (err) {
+            const transient = !err.status || err.status === 502 || err.status === 503 || err.status === 504;
+            if (!transient || attempt >= 4 || dead) throw err;
+            await new Promise((resolve) => { pollTimer = setTimeout(resolve, 2000); });
+          }
+        }
         if (dead) return;
+        const { ticket, path } = ticketData;
 
         pc = new RTCPeerConnection({ iceServers: [] });
         liveRef.current.pc = pc;
