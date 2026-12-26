@@ -28,7 +28,7 @@ RUN curl -fsSL "https://github.com/VirtualGL/virtualgl/releases/download/${VIRTU
   && rm -rf /var/lib/apt/lists/* \
   && test -x /opt/VirtualGL/bin/vglrun
 
-RUN pip install --no-cache-dir aiortc==1.18.0 numpy==2.2.1 aiohttp==3.11.11
+RUN pip install --no-cache-dir aiortc==1.18.0 numpy==2.2.1 aiohttp==3.14.5
 
 RUN useradd -m -u 1000 gameuser \
   && mkdir -p /tmp/.X11-unix /saves \
@@ -44,4 +44,7 @@ USER gameuser
 
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/bin/tini", "--", "python3", "/opt/vnm-webrtc/entry.py"]
+# -s (subreaper) keeps tini happy when Docker also injects its own PID 1 init
+# (`init: true` in supervisor session containers) and still reaps directly when
+# the runtime image is launched without an external init.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "python3", "/opt/vnm-webrtc/entry.py"]

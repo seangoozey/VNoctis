@@ -341,7 +341,9 @@ Scope:
 
 ### M4 — Post-integration Security Audit (required by D35 before production/`main` merge for WAN)
 
-Sequenced **after M1 (+M2 if included in initial release)** once integrated and gated by `vnm-api` + VNoctis auth. Scope is **application & container security audit** (not a full home-network pentest). Checklist:
+**Status: application & container audit implemented and locally verified on stacked branch `feature/native-security-audit`** (full report: [`security-audit.md`](./security-audit.md), decision D42). Fixed WS pre-connect memory DoS, upstream socket-abort/FD linger, local admin handler role checks, `/api/login` standalone guard, ≥32-char token fail-closed on both services, `CapDrop=ALL`/`init`/swap cap hardening, FQDN candidate fallback, WS rate limit & 4 MiB caps, `exited`-state patch staging leak, and dependency advisories (`npm` + `pip-audit`). Remaining before merge: **owner P40 GPU/VirtualGL `CapDrop=ALL` smoke + WAN auth smoke + explicit owner approval** (see `security-audit.md` §6).
+
+Sequenced **after M1 (+M2 if included in initial release)** once integrated and gated by `vnm-api` + VNoctis auth. Scope is **application & container security audit** (not a full home-network pentest). Original checklist:
 
 1. **Auth boundary & global hook audit:**
    - Exhaustive `vnm-api` route-table audit of every path added to global skip list (`/native/.../signal` exact regex) and `isAdminRoute` (`/api/v1/native/admin`). Fuzz tests for encoded characters (`%2e%2e`, `%2f`, double-encoded `%252f`, backslashes, trailing `.`/`/`, duplicate slashes `//api/v1/native/...`, mixed case) verifying Fastify/router URL normalization cannot bypass Bearer JWT or admin check. Confirm `request.user` in WS handler never trusts client input.

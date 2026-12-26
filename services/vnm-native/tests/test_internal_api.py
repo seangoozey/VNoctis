@@ -11,7 +11,7 @@ from starlette.websockets import WebSocketDisconnect
 import main
 from config import settings_from_env
 from bench import BenchStore
-from sessions import SessionManager, rewrite_sdp_dual_candidates, rewrite_sdp_for_loopback
+from sessions import SessionManager, rewrite_sdp_dual_candidates, rewrite_sdp_for_loopback, valid_ipv4_literal
 from test_sessions import base_settings, FakeDocker
 
 
@@ -74,6 +74,42 @@ class DualCandidateSdpTests(unittest.TestCase):
         out = rewrite_sdp_for_loopback(self.SAMPLE, 55555, advertise_ip="127.0.0.1")
         self.assertIn(" 127.0.0.1 55555 typ host", out)
 
+    def test_fallback_rewrite_never_writes_fqdn_into_candidates(self):
+        for bad_ip in ("vnoctis.example.com", "", None, "999.999.999.999", "0.0.0.0", "224.0.0.1"):
+            out = rewrite_sdp_for_loopback(self.SAMPLE, 40009, advertise_ip=bad_ip or "")
+            self.assertNotIn("typ host", out)
+            self.assertFalse(any("example.com" in l for l in out.splitlines() if l.startswith("a=candidate:")))
+        self.assertIsNone(valid_ipv4_literal("vnoctis.example.com"))
+        self.assertIsNone(valid_ipv4_literal("127.0.0.1"))
+        self.assertEqual(valid_ipv4_literal("127.0.0.1", allow_loopback=True), "127.0.0.1")
+
+    def test_public_ip_discovery_failure_and_non_global_rejected(self):
+        from types import SimpleNamespace
+        import httpx
+        prev_settings = getattr(main.app.state, "settings", None)
+        prev_cache = getattr(main.app.state, "public_ip_cache", None)
+        main.app.state.settings = {"advertise_ip": "", "public_ip_url": "https://example.invalid/trace"}
+        try:
+            async def run():
+                with patch("httpx.AsyncClient.get", side_effect=httpx.ConnectError("offline")):
+                    main.app.state.public_ip_cache = None
+                    self.assertIsNone(await main._get_public_ip())
+                # Cached failure is reused for 60s (no per-request lookup storm).
+                self.assertIsNotNone(main.app.state.public_ip_cache)
+
+                for private_text in ("ip=192.168.50.5\n", "ip=127.0.0.1\n", "ip=10.0.0.2\n", "not-an-ip\n"):
+                    with patch("httpx.AsyncClient.get", return_value=SimpleNamespace(status_code=200, text=private_text)):
+                        main.app.state.public_ip_cache = None
+                        self.assertIsNone(await main._get_public_ip())
+
+                with patch("httpx.AsyncClient.get", return_value=SimpleNamespace(status_code=200, text="ip=8.8.4.4\n")):
+                    main.app.state.public_ip_cache = None
+                    self.assertEqual(await main._get_public_ip(), "8.8.4.4")
+            asyncio.run(run())
+        finally:
+            main.app.state.settings = prev_settings
+            main.app.state.public_ip_cache = prev_cache
+
 
 class SessionInternalBindingTests(unittest.IsolatedAsyncioTestCase):
     async def test_internal_user_binding_caps_and_pids_limit(self):
@@ -92,6 +128,10 @@ class SessionInternalBindingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s1["userId"], VALID_UID)
             kw = mgr._docker().containers.last_kwargs
             self.assertEqual(kw["pids_limit"], 512)
+            self.assertEqual(kw["cap_drop"], ["ALL"])
+            self.assertEqual(kw["memswap_limit"], kw["mem_limit"])
+            self.assertIs(kw["init"], True)
+            self.assertIn("no-new-privileges:true", kw["security_opt"])
             self.assertEqual(kw["labels"]["vnm.native.user"], VALID_UID)
             self.assertEqual(kw["labels"]["vnm.native.vnmGame"], GAME_ID)
             self.assertEqual(kw["volumes"]["/host/games/MyGame"], {"bind": "/game", "mode": "ro"})
@@ -143,7 +183,7 @@ class InternalApiTests(unittest.TestCase):
 
         settings = settings_from_env({
             "VNM_NATIVE_LOCAL_TOKEN": "standalone-token-123",
-            "NATIVE_INTERNAL_TOKEN": "internal-secret-token-abcdef",
+            "NATIVE_INTERNAL_TOKEN": "internal-secret-token-0123456789abcdef",
             "VNM_NATIVE_STANDALONE_UI": "0",
             "VNM_NATIVE_LIBRARY_HOST_PATH": str(host_root),
         })
@@ -195,7 +235,7 @@ class InternalApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/internal/sessions").status_code, 401)
         self.assertEqual(self.client.get("/internal/health").headers.get("x", "ok"), "ok")
         self.assertEqual(self.client.get("/internal/health", headers={"X-VNM-Native-Token": "wrong"}).status_code, 401)
-        ok = self.client.get("/internal/health", headers={"X-VNM-Native-Token": "internal-secret-token-abcdef"})
+        ok = self.client.get("/internal/health", headers={"X-VNM-Native-Token": "internal-secret-token-0123456789abcdef"})
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.json()["userMaxSessions"], 2)
 
@@ -204,13 +244,19 @@ class InternalApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/bench.js").status_code, 404)
         self.assertEqual(self.client.get("/api/health").status_code, 404)
         self.assertEqual(self.client.get("/api/sessions").status_code, 404)
+        self.assertEqual(self.client.post("/api/login", json={"token": "vnm-native-local-dev"}).status_code, 404)
+        self.assertEqual(self.client.post("/api/login", json={"token": "standalone-token-123"}).status_code, 404)
+        self.assertEqual(self.client.get("/audio-worklet.js").status_code, 404)
+        self.assertEqual(self.client.get("/s/whatever/").status_code, 401)
+        self.assertEqual(self.client.get("/api/sessions/x/audio.pcm").status_code, 404)
         self.assertEqual(self.client.get("/healthz").status_code, 200)
+        self.assertEqual(self.client.get("/healthz").json(), {"ok": True})
         with self.assertRaises(WebSocketDisconnect):
             with self.client.websocket_connect("/api/sessions/running-1/webrtc"):
                 pass
 
     def test_create_session_validation_and_user_binding(self):
-        hdr = {"X-VNM-Native-Token": "internal-secret-token-abcdef"}
+        hdr = {"X-VNM-Native-Token": "internal-secret-token-0123456789abcdef"}
         body = {
             "gameId": GAME_ID, "userId": VALID_UID, "title": "My Game",
             "librarySubdir": "My Game", "launchScript": "My Game.sh",
@@ -258,8 +304,25 @@ class InternalApiTests(unittest.TestCase):
         self.assertEqual(self.client.post("/internal/sessions", json={**body, "userId": "admin"}, headers=hdr).status_code, 422)
         self.assertEqual(self.client.post("/internal/sessions", json={**body, "gameId": "../x"}, headers=hdr).status_code, 422)
 
+        # Strict field bounds and format checks (422 on out-of-range or malformed values).
+        bad_overrides = [
+            {"resolution": "3840x2160"}, {"resolution": "1x1"}, {"resolution": "1920x1080\n"},
+            {"gameFps": 14}, {"gameFps": 61}, {"gameFps": -100}, {"gameFps": 10**9},
+            {"bitrateMbps": 0.5}, {"bitrateMbps": 41}, {"bitrateMbps": -5},
+            {"patchCount": -1}, {"patchCount": 501},
+            {"title": ""}, {"title": "x" * 201},
+            {"userId": VALID_UID + " "}, {"userId": "../" + VALID_UID},
+            {"launchScript": "evil.sh\r\n"}, {"librarySubdir": "My Game\x00"},
+        ]
+        for extra in bad_overrides:
+            res_bad = self.client.post("/internal/sessions", json={**body, **extra}, headers=hdr)
+            self.assertIn(res_bad.status_code, (400, 422), (extra, res_bad.status_code))
+        for ok_extra in ({"gameFps": 15, "bitrateMbps": 1}, {"gameFps": 60, "bitrateMbps": 40}, {"resolution": "1280x720"}):
+            res_ok = self.client.post("/internal/sessions", json={**body, **ok_extra}, headers=hdr)
+            self.assertEqual(res_ok.status_code, 200, (ok_extra, res_ok.text))
+
     def test_stop_session_and_ws_auth_order(self):
-        hdr = {"X-VNM-Native-Token": "internal-secret-token-abcdef"}
+        hdr = {"X-VNM-Native-Token": "internal-secret-token-0123456789abcdef"}
         self.assertEqual(self.client.post("/internal/sessions/running-1/stop", headers=hdr).status_code, 200)
         self.assertEqual(self.client.post("/internal/sessions/unknown/stop", headers=hdr).status_code, 404)
 
@@ -274,7 +337,7 @@ class InternalApiTests(unittest.TestCase):
         self.assertEqual(ctx2.exception.code, 4401)
 
     def test_internal_bench_requires_token_and_persists_cases(self):
-        good = {"X-VNM-Native-Token": "internal-secret-token-abcdef"}
+        good = {"X-VNM-Native-Token": "internal-secret-token-0123456789abcdef"}
         self.assertEqual(self.client.get("/internal/bench/runs").status_code, 401)
         self.assertEqual(self.client.get("/internal/bench/export.csv").status_code, 401)
         run = self.client.post("/internal/bench/runs", json={"label": "m2-bench", "gameId": GAME_ID}, headers=good)
@@ -306,6 +369,14 @@ class InternalApiTests(unittest.TestCase):
                     pass
             with self.assertRaises(RuntimeError):
                 asyncio.run(run_ls())
+
+        # 20 chars passes legacy >=16 rule but must fail hardened >=32 rule.
+        with patch.dict(os.environ, {**env, "NATIVE_INTERNAL_TOKEN": "x" * 20}, clear=True):
+            async def run_ls_short():
+                async with main.lifespan(main.app):
+                    pass
+            with self.assertRaises(RuntimeError):
+                asyncio.run(run_ls_short())
 
 
 if __name__ == "__main__":

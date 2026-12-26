@@ -218,6 +218,7 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "idle_timeout_seconds": max(30, int(source.get("VNM_NATIVE_IDLE_TIMEOUT_SECONDS", "900"))
             if str(source.get("VNM_NATIVE_IDLE_TIMEOUT_SECONDS", "900")).isdigit() else 900),
         "mem_limit": source.get("VNM_NATIVE_MEM_LIMIT", "4g"),
+        "cap_drop": [c.strip().upper() for c in source.get("VNM_NATIVE_CAP_DROP", "ALL").split(",") if c.strip()],
         "cpus": float(source.get("VNM_NATIVE_CPUS", "4"))
             if str(source.get("VNM_NATIVE_CPUS", "4")).replace(".", "", 1).isdigit() else 4.0,
         "default_resolution": source.get("VNM_NATIVE_RESOLUTION", "1280x720"),

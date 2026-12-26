@@ -3,7 +3,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import WebSocket from 'ws';
 import { createNativeClient, nativeWebSocketUpstreamUrl } from '../services/nativeClient.js';
-import { stageNativePatches, removeNativePatchStage } from '../services/nativePatches.js';
+import { stageNativePatches, removeNativePatchStage, cleanOrphanedNativeStages } from '../services/nativePatches.js';
 
 const TICKET_TTL_MS = 60_000;
 const TICKET_MAP_CAP = 5000;
@@ -11,6 +11,8 @@ const TICKET_MAP_CAP = 5000;
 // WeakMaps avoid mutating Fastify instance after server start (FST_ERR_DEC_AFTER_START).
 const clientsByApp = new WeakMap();
 const ticketsByApp = new WeakMap();
+const lastOrphanCleanByApp = new WeakMap();
+const TERMINAL_SESSION_STATUSES = new Set(['stopped', 'exited', 'error']);
 
 function getClient(fastify) {
   if (fastify.nativeClient) return fastify.nativeClient;
@@ -170,16 +172,31 @@ export default async function nativeRoutes(fastify) {
   };
 
   const reconcileRows = async (rows, liveItems) => {
+    // Periodically sweep unreferenced staging dirs (>15 min old) without needing an API restart.
+    const nowMs = Date.now();
+    if (nowMs - (lastOrphanCleanByApp.get(fastify) || 0) > 10 * 60_000) {
+      lastOrphanCleanByApp.set(fastify, nowMs);
+      cleanOrphanedNativeStages(fastify.prisma).catch(() => {});
+    }
+
     const liveById = new Map((liveItems || []).map(s => [s.id, s]));
     const out = [];
     for (const row of rows) {
       const live = liveById.get(row.id);
-      if (isSessionLive(row) && !live) {
-        await removeNativePatchStage(row.patchStageToken).catch(() => {});
+      const deadTransition = (!live && isSessionLive(row)) || (live && TERMINAL_SESSION_STATUSES.has(live.status) && isSessionLive(row));
+      const orphanTokenOnDeadRow = !isSessionLive(row) && Boolean(row.patchStageToken);
+      if (deadTransition || orphanTokenOnDeadRow) {
+        if (row.patchStageToken) await removeNativePatchStage(row.patchStageToken).catch(() => {});
+        const nextStatus = !live && isSessionLive(row) ? 'stopped' : (live ? live.status : row.status);
         const updated = await fastify.prisma.nativeSession.update({
           where: { id: row.id },
-          data: { status: 'stopped', stoppedAt: new Date(), lastViewerAt: live?.lastViewerAt || null },
-        }).catch(() => row);
+          data: {
+            status: nextStatus,
+            patchStageToken: null,
+            ...(nextStatus !== row.status ? { stoppedAt: new Date() } : {}),
+            ...(live?.lastViewerAt ? { lastViewerAt: new Date(live.lastViewerAt * 1000) } : {}),
+          },
+        }).catch(() => ({ ...row, status: nextStatus, patchStageToken: null }));
         out.push(updated);
       } else if (live && live.status !== row.status) {
         const updated = await fastify.prisma.nativeSession.update({
@@ -241,7 +258,7 @@ export default async function nativeRoutes(fastify) {
         await removeNativePatchStage(row.patchStageToken).catch(() => {});
         const updated = await fastify.prisma.nativeSession.update({
           where: { id: row.id },
-          data: { status: 'stopped', stoppedAt: new Date() },
+          data: { status: 'stopped', stoppedAt: new Date(), patchStageToken: null },
         }).catch(() => ({ ...row, status: 'stopped' }));
         return publicSession(updated, null);
       }
@@ -301,9 +318,10 @@ export default async function nativeRoutes(fastify) {
       const liveIds = new Set(liveItems.map(s => s.id));
       for (const r of myGameRows) {
         if (!liveIds.has(r.id)) {
+          await removeNativePatchStage(r.patchStageToken).catch(() => {});
           await fastify.prisma.nativeSession.update({
             where: { id: r.id },
-            data: { status: 'stopped', stoppedAt: new Date() },
+            data: { status: 'stopped', stoppedAt: new Date(), patchStageToken: null },
           }).catch(() => {});
         }
       }
@@ -380,7 +398,7 @@ export default async function nativeRoutes(fastify) {
         }
         await fastify.prisma.nativeSession.update({
           where: { id: row.id },
-          data: { status: 'stopped', stoppedAt: new Date() },
+          data: { status: 'stopped', stoppedAt: new Date(), patchStageToken: null },
         }).catch(() => {});
         await removeNativePatchStage(row.patchStageToken).catch(() => {});
         return { status: 'stopped' };
@@ -430,7 +448,11 @@ export default async function nativeRoutes(fastify) {
     request.nativeValidatedRow = row;
   };
 
-  fastify.get('/native/sessions/:sessionId/signal', { websocket: true, preHandler: signalPreHandler }, async (socket, request) => {
+  fastify.get('/native/sessions/:sessionId/signal', {
+    websocket: true,
+    preHandler: signalPreHandler,
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+  }, async (socket, request) => {
     const row = request.nativeValidatedRow;
     if (!row) { try { socket.close(4401); } catch {} return; }
 
@@ -455,42 +477,97 @@ export default async function nativeRoutes(fastify) {
         up.send(m.data, { binary: m.isBinary });
       }
     };
-    const closeBoth = (code = 1000, reason = '') => {
-      try { if (up.readyState === WebSocket.OPEN || up.readyState === WebSocket.CONNECTING) up.close(code === 1000 ? 1000 : 1011, reason || 'closed'); } catch {}
-      try { if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close(code === 1000 ? 1000 : 1011, reason || 'closed'); } catch {}
+    // Bound both message count and aggregate bytes queued while upstream connects so
+    // a client cannot buffer up to maxPayload * queueLimit of memory per socket.
+    const MAX_QUEUED_BYTES = 2 * 1024 * 1024;
+    let queuedBytes = 0;
+    let closed = false;
+    let forceCloseTimer = null;
+    // Hard TCP reset on an in-flight handshake: ws.terminate() alone calls req.abort(),
+    // which can leave the underlying socket half-open indefinitely against a non-reading
+    // peer. Grabbing and resetting the raw socket BEFORE terminate() releases both FDs at once.
+    const abortUpstreamHard = () => {
+      const sock = up._socket || up._req?.socket;
+      try {
+        if (sock && typeof sock.resetAndDestroy === 'function') sock.resetAndDestroy();
+        else if (sock) sock.destroy();
+      } catch {}
+      try { up.terminate(); } catch {}
     };
+    const clearTimers = () => { clearTimeout(connectGuard); if (forceCloseTimer) clearTimeout(forceCloseTimer); };
+    const closeBoth = (code = 1000, reason = '') => {
+      if (closed) return;
+      closed = true;
+      clearTimers();
+      queued.length = 0;
+      queuedBytes = 0;
+      try {
+        if (up.readyState === WebSocket.CONNECTING) abortUpstreamHard();
+        else if (up.readyState === WebSocket.OPEN) {
+          up.close(code === 1000 ? 1000 : 1011, reason || 'closed');
+          // Never let graceful close linger past 3s if peer never echoes the close frame.
+          forceCloseTimer = setTimeout(() => { try { up.terminate(); } catch {} }, 3000);
+          forceCloseTimer.unref?.();
+        }
+      } catch {}
+      try {
+        if (socket.readyState === WebSocket.CONNECTING) socket.terminate();
+        else if (socket.readyState === WebSocket.OPEN) socket.close(code === 1000 ? 1000 : 1011, reason || 'closed');
+      } catch {}
+    };
+    const connectGuard = setTimeout(() => {
+      if (!upOpen) closeBoth(1011, 'Upstream connect timeout');
+    }, 20_000);
+    connectGuard.unref?.();
 
     socket.on('message', (data, isBinary) => {
+      if (closed) return;
       const payload = isBinary ? data : data.toString('utf8');
+      const byteLen = isBinary ? payload.byteLength : Buffer.byteLength(payload, 'utf8');
       if (upOpen && up.readyState === WebSocket.OPEN) {
-        up.send(payload, { binary: isBinary });
-      } else if (queued.length < 64) {
+        try { up.send(payload, { binary: isBinary }); } catch { closeBoth(1011, 'upstream send failed'); }
+      } else if (!upOpen && !closed && queued.length < 32 && queuedBytes + byteLen <= MAX_QUEUED_BYTES) {
         queued.push({ data: payload, isBinary });
+        queuedBytes += byteLen;
+      } else if (!upOpen) {
+        closeBoth(1009, 'Pre-connect message queue exceeded');
       }
     });
     up.on('open', () => {
+      clearTimeout(connectGuard);
+      if (closed) { abortUpstreamHard(); return; }
       upOpen = true;
-      flushQueue();
+      try { flushQueue(); } catch { closeBoth(1011, 'upstream flush failed'); }
+      queuedBytes = 0;
     });
     up.on('message', (data, isBinary) => {
+      if (closed) return;
       const payload = isBinary ? data : data.toString('utf8');
-      if (socket.readyState === WebSocket.OPEN) socket.send(payload, { binary: isBinary });
+      if (socket.readyState === WebSocket.OPEN) {
+        try { socket.send(payload, { binary: isBinary }); } catch { closeBoth(1011, 'client send failed'); }
+      }
     });
     socket.on('close', (code, reason) => {
       closeBoth(code || 1000, String(reason || ''));
     });
     socket.on('error', () => closeBoth(1011, 'client error'));
     up.on('close', (code, reason) => {
+      clearTimers();
+      closed = true;
       try { if (socket.readyState === WebSocket.OPEN) socket.close(code === 1006 ? 1000 : (code || 1000), String(reason || '').slice(0, 120)); } catch {}
     });
     up.on('error', () => closeBoth(1011, 'upstream error'));
     up.on('unexpected-response', (_req, res) => {
       const code = res?.statusCode === 401 ? 4401 : (res?.statusCode === 404 ? 4404 : 1011);
       try { if (socket.readyState === WebSocket.OPEN) socket.close(code, 'Upstream rejected'); } catch {}
+      closeBoth(1011, 'upstream unexpected response');
     });
   });
 
   fastify.get('/native/admin/sessions', async (request, reply) => {
+    if (request.user?.role !== 'admin') {
+      return reply.code(403).send({ code: 'FORBIDDEN', message: 'Administrator access required.' });
+    }
     if (!isEnabled()) return disabledReply(reply);
     const rows = await fastify.prisma.nativeSession.findMany({ orderBy: { createdAt: 'desc' }, take: 100 });
     const users = await fastify.prisma.user.findMany({ select: { id: true, username: true } });
@@ -503,13 +580,16 @@ export default async function nativeRoutes(fastify) {
   });
 
   fastify.post('/native/admin/sessions/:sessionId/stop', async (request, reply) => {
+    if (request.user?.role !== 'admin') {
+      return reply.code(403).send({ code: 'FORBIDDEN', message: 'Administrator access required.' });
+    }
     if (!isEnabled()) return disabledReply(reply);
     const row = await fastify.prisma.nativeSession.findUnique({ where: { id: request.params.sessionId } });
     if (!row) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found.' });
     try { await getClient(fastify).stopSession(row.id); } catch (err) {
       if (err.statusCode !== 404) return reply.code(err.statusCode || 502).send({ message: err.message });
     }
-    await fastify.prisma.nativeSession.update({ where: { id: row.id }, data: { status: 'stopped', stoppedAt: new Date() } }).catch(() => {});
+    await fastify.prisma.nativeSession.update({ where: { id: row.id }, data: { status: 'stopped', stoppedAt: new Date(), patchStageToken: null } }).catch(() => {});
     await removeNativePatchStage(row.patchStageToken).catch(() => {});
     return { status: 'stopped' };
   });
