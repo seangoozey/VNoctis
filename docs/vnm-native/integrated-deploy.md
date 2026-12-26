@@ -4,6 +4,12 @@ This describes the **integrated** native streaming mode implemented on `feature/
 
 It complements `web_build` (WASM in browser): native streaming requires a **live online connection** to the server, needs **no web build**, works for games whose web build breaks, and stores saves **per user on the server**.
 
+> **Two separate images — build both when building from source:**
+> - `VNM_NATIVE_IMAGE` / `vnm-native` service image (`vnoctis-vnm-native`) is the **Python supervisor** — it never runs a game.
+> - `VNM_NATIVE_WEBRTC_IMAGE` (`vnm-native-webrtc:local` or `ghcr.io/seangoozey/vnoctis-vnm-native-webrtc:<tag>`) is the **per-session game runtime image** (Xvfb, PulseAudio, VirtualGL, NVENC/x264 encoder, `entry.py`), built from `services/vnm-native/webrtc-runtime`. **It must be built or pulled onto the server host itself.** Pointing `VNM_NATIVE_WEBRTC_IMAGE` at the supervisor image will fail to start games; pointing it at a tag that doesn't exist locally makes Docker attempt a Docker Hub pull that fails with `pull access denied`.
+>
+> Also note M1 runs the **unpatched game files** — VNoctis `GamePatch` overlays arrive in **M2** (patches installed into web build staging are not applied to `/game`, which is a read-only bind of the base game folder).
+
 ## Architecture at a glance
 
 ```
