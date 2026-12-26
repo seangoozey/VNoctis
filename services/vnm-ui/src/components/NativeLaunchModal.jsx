@@ -28,6 +28,36 @@ export default function NativeLaunchModal({ game, onClose }) {
   const [renderMode, setRenderMode] = useState(initialRenderMode);
   const [skipSplash, setSkipSplash] = useState(true);
   const [starting, setStarting] = useState(false);
+  const [startProgressNote, setStartProgressNote] = useState('');
+
+  useEffect(() => {
+    if (!starting) { setStartProgressNote(''); return undefined; }
+    let active = true;
+    const startedAt = Date.now();
+    const check = async () => {
+      try {
+        const st = await api.get('/native/status');
+        if (!active) return;
+        const ri = st?.runtimeImage?.status;
+        if (ri === 'building' || ri === 'pulling') {
+          setStartProgressNote(
+            ri === 'pulling'
+              ? 'Downloading native game runtime image on server… This one-time step can take a few minutes; keep this window open.'
+              : 'Building native game runtime image on server… First build after setup or updates can take several minutes. Keep this window open — this is normal.'
+          );
+          return;
+        }
+      } catch { /* status poll best-effort */ }
+      if (active) {
+        setStartProgressNote(Date.now() - startedAt > 8000
+          ? 'Starting native game container (large runtime build may be finishing)… keep this window open.'
+          : '');
+      }
+    };
+    check();
+    const timer = setInterval(check, 4000);
+    return () => { active = false; clearInterval(timer); };
+  }, [starting]);
   const [error, setError] = useState(null);
   const [conflictId, setConflictId] = useState(null);
   const [capPanel, setCapPanel] = useState(null);
@@ -326,6 +356,12 @@ export default function NativeLaunchModal({ game, onClose }) {
           <div className="rounded-lg bg-red-500/10 border border-red-500/25 px-3.5 py-2.5 text-sm text-red-700 dark:text-red-400">
             {error}
           </div>
+        )}
+
+        {starting && startProgressNote && (
+          <p className="text-xs text-emerald-300 bg-emerald-950/40 border border-emerald-500/30 rounded-lg px-3 py-2" data-testid="native-start-progress">
+            {startProgressNote}
+          </p>
         )}
 
         <div className="flex justify-end gap-3 pt-1">

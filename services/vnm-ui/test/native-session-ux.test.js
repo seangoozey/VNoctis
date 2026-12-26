@@ -47,3 +47,16 @@ test('GameDetailModal offers direct Resume when a running native session exists'
   assert.match(modal, /\{activeNativeSession \? '▶ Resume' : '▶ Native'\}/);
   assert.match(modal, /navigate\(`\/play-native\/\$\{gameId\}\?session=\$\{activeNativeSession\.id\}`\)/);
 });
+
+test('launch modal and player surface runtime build progress and allow long cold builds', () => {
+  const launch = source('src/components/NativeLaunchModal.jsx');
+  assert.match(launch, /data-testid="native-start-progress"/);
+  assert.match(launch, /ri === 'building' \|\| ri === 'pulling'/);
+  assert.match(launch, /st\?\.runtimeImage\?\.status/);
+  const player = source('src/components/NativePlayer.jsx');
+  assert.match(player, /Date\.now\(\) \+ 900_000/);
+  assert.match(player, /s\.status === 'stopped' \|\| s\.status === 'exited' \|\| s\.status === 'error'/);
+  const page = source('src/pages/NativePlayerPage.jsx');
+  assert.match(page, /runtimeImageStatus === 'building'/);
+  assert.match(page, /Building native game runtime image on server/);
+});

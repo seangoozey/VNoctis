@@ -290,7 +290,10 @@ class SessionManager:
                     return "rebuilt"
 
                 pull_err = None
-                if auto_pull:
+                # In source-managed mode (auto_rebuild + build context present) build directly
+                # from checkout instead of pulling a registry image that lacks our source label.
+                source_managed = bool(auto_rebuild and auto_build and src_hash)
+                if auto_pull and not source_managed:
                     self.runtime_image_state = {"status": "pulling", "error": None}
                     try:
                         await asyncio.to_thread(client.images.pull, image)

@@ -312,12 +312,14 @@ const NativePlayer = forwardRef(function NativePlayer({
     window.__vnmNativePlayer = debugHandle;
 
     async function pollUntilRunning() {
-      const deadline = Date.now() + 180_000;
+      // Cold runtime image builds can take several minutes; session row already
+      // exists once create returns, so wait patiently and fail on real errors.
+      const deadline = Date.now() + 900_000;
       while (!dead && Date.now() < deadline) {
         try {
           const s = await api.get(`/native/sessions/${sessionId}`);
           if (dead) return;
-          if (s.status === 'stopped' || s.status === 'exited') {
+          if (s.status === 'stopped' || s.status === 'exited' || s.status === 'error') {
             throw new Error(s.error || 'Native session stopped before the stream could connect.');
           }
           if (s.status === 'running') return;

@@ -232,6 +232,11 @@ export default async function nativeRoutes(fastify) {
       supervisor,
       maxSessions: info?.maxSessions ?? null,
       userMaxSessions: info?.userMaxSessions ?? null,
+      // Sanitized runtime image build state so launch UI can show real progress
+      // during cold runtime image builds instead of an opaque Starting spinner.
+      runtimeImage: info?.runtimeImageState
+        ? { status: info.runtimeImageState.status || null, result: info.runtimeImageState.result || null }
+        : null,
     };
   });
 

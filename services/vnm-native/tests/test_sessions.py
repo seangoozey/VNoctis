@@ -203,6 +203,7 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 VNM_NATIVE_MAX_SESSIONS="5",
                 VNM_NATIVE_AUTO_PULL_RUNTIME="1",
                 VNM_NATIVE_AUTO_BUILD_RUNTIME="1",
+                VNM_NATIVE_RUNTIME_AUTO_REBUILD="0",
                 VNM_NATIVE_RUNTIME_BUILD_CONTEXT=tmp,
             )
             image = mgr.settings["webrtc_runtime_image"]
@@ -244,18 +245,39 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(again, "present")
             self.assertEqual(len(mgr._docker_client.images.build_calls), 1)
 
-    async def test_runtime_auto_rebuild_default_off_ignores_source_hash(self):
+    async def test_runtime_auto_rebuild_explicit_off_ignores_source_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
             mgr = self.make_manager(
                 VNM_NATIVE_AUTO_PULL_RUNTIME="0",
                 VNM_NATIVE_AUTO_BUILD_RUNTIME="1",
+                VNM_NATIVE_RUNTIME_AUTO_REBUILD="0",
                 VNM_NATIVE_RUNTIME_BUILD_CONTEXT=tmp,
             )
             mgr._docker_client.images.labels[mgr.settings["webrtc_runtime_image"]] = {}
             result = await mgr.ensure_runtime_image()
             self.assertEqual(result, "present")
             self.assertEqual(mgr._docker_client.images.build_calls, [])
+
+    async def test_runtime_auto_rebuild_default_on_source_managed_skips_pull(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            mgr = self.make_manager(
+                VNM_NATIVE_AUTO_PULL_RUNTIME="1",
+                VNM_NATIVE_AUTO_BUILD_RUNTIME="1",
+                VNM_NATIVE_RUNTIME_BUILD_CONTEXT=tmp,
+            )
+            image = mgr.settings["webrtc_runtime_image"]
+            mgr._docker_client.images.missing.add(image)
+            result = await mgr.ensure_runtime_image()
+            self.assertEqual(result, "built")
+            self.assertEqual(mgr._docker_client.images.pulled_calls, [], "source-managed initial build skips registry pull")
+            self.assertEqual(
+                mgr._docker_client.images.labels[image]["vnm.native.runtime-src-sha256"],
+                mgr._runtime_source_hash(tmp),
+            )
+            again = await mgr.ensure_runtime_image()
+            self.assertEqual(again, "present")
 
     async def test_runtime_auto_rebuild_tracks_source_hash_and_coalesces(self):
         with tempfile.TemporaryDirectory() as tmp:

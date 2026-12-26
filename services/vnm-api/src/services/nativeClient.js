@@ -23,9 +23,16 @@ export function createNativeClient({ baseUrl, internalToken, fetchImpl, timeoutM
         signal: AbortSignal.timeout(timeoutMsOverride || timeoutMs),
       });
     } catch (err) {
-      const wrapped = new Error('Native supervisor is unreachable.');
-      wrapped.statusCode = 503;
-      wrapped.code = 'NATIVE_UNAVAILABLE';
+      // AbortSignal.timeout raises TimeoutError (and caller abort raises AbortError):
+      // a slow build is NOT an unreachable supervisor — report timeout honestly.
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+      const wrapped = new Error(
+        isTimeout
+          ? 'Native supervisor request timed out while preparing the session (runtime build may still be running).'
+          : 'Native supervisor is unreachable.',
+      );
+      wrapped.statusCode = isTimeout ? 504 : 503;
+      wrapped.code = isTimeout ? 'NATIVE_TIMEOUT' : 'NATIVE_UNAVAILABLE';
       wrapped.causeMessage = err?.message || String(err);
       throw wrapped;
     }
@@ -62,9 +69,11 @@ export function createNativeClient({ baseUrl, internalToken, fetchImpl, timeoutM
       return call('GET', `/internal/sessions/${encodeURIComponent(id)}`);
     },
     createSession(payload) {
-      // Session creation can include a runtime image pull on a cold server; give it
-      // more headroom than simple status/stop calls (still bounded so requests never hang).
-      return call('POST', '/internal/sessions', payload, Math.max(timeoutMs, 120_000));
+      // First launch / post-update launch may build the WebRTC runtime image from
+      // source (apt + pip layers can take several minutes cold). Give it headroom
+      // comparable to Docker build timeout so the UI never aborts a healthy build
+      // at 2 minutes and misreports it as "supervisor unreachable".
+      return call('POST', '/internal/sessions', payload, Math.max(timeoutMs, 900_000));
     },
     stopSession(id) {
       return call('POST', `/internal/sessions/${encodeURIComponent(id)}/stop`, {});

@@ -190,7 +190,7 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
             if str(source.get("VNM_NATIVE_USER_MAX_SESSIONS", "2")).lstrip("-").isdigit() else 2),
         "auto_pull_runtime": source.get("VNM_NATIVE_AUTO_PULL_RUNTIME", "1").lower() not in ("0", "false", "no"),
         "auto_build_runtime": source.get("VNM_NATIVE_AUTO_BUILD_RUNTIME", "1").lower() not in ("0", "false", "no"),
-        "runtime_auto_rebuild": source.get("VNM_NATIVE_RUNTIME_AUTO_REBUILD", "0").lower() in ("1", "true", "yes"),
+        "runtime_auto_rebuild": source.get("VNM_NATIVE_RUNTIME_AUTO_REBUILD", "1").lower() not in ("0", "false", "no"),
         "runtime_build_context": (source.get("VNM_NATIVE_RUNTIME_BUILD_CONTEXT") or "/opt/webrtc-runtime-src").strip(),
         "public_ip_url": (source.get("VNM_NATIVE_PUBLIC_IP_URL") or "https://1.1.1.1/cdn-cgi/trace").strip(),
         "ice_servers": ice_servers,

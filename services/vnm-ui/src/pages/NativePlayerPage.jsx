@@ -32,6 +32,7 @@ export default function NativePlayerPage() {
   const [statsVisible, setStatsVisible] = useState(false);
   const [stats, setStats] = useState(null);
   const [connState, setConnState] = useState('booting');
+  const [runtimeImageStatus, setRuntimeImageStatus] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const [stopped, setStopped] = useState(false);
   const [showEndConfirm, setShowEndConfirm] = useState(false);
@@ -113,6 +114,22 @@ export default function NativePlayerPage() {
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
+
+  // Surface live runtime image build/pull status during boot so slow first builds
+  // show a clear reason instead of an opaque Starting spinner.
+  useEffect(() => {
+    if (connState !== 'booting') { setRuntimeImageStatus(null); return undefined; }
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const st = await api.get('/native/status');
+        if (!cancelled) setRuntimeImageStatus(st.runtimeImage?.status || null);
+      } catch { /* best-effort */ }
+    };
+    check();
+    const timer = setInterval(check, 4000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [connState]);
 
   const pokeBar = useCallback(() => {
     setBarVisible(true);
@@ -381,7 +398,12 @@ export default function NativePlayerPage() {
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/60">
             <div className="text-center text-white space-y-3">
               <div className="mx-auto w-8 h-8 rounded-full border-2 border-emerald-500 border-t-transparent animate-spin" />
-              <p className="text-sm text-gray-200">{connState === 'booting' ? 'Starting native container on server…' : 'Negotiating WebRTC stream…'}</p>
+              <p className="text-sm text-gray-200">
+                {connState !== 'booting' ? 'Negotiating WebRTC stream…'
+                  : runtimeImageStatus === 'building' ? 'Building native game runtime image on server (first build after setup/updates — can take several minutes)…'
+                    : runtimeImageStatus === 'pulling' ? 'Downloading native game runtime image on server…'
+                      : 'Starting native container on server…'}
+              </p>
             </div>
           </div>
         )}
