@@ -196,7 +196,7 @@
     <main>
       <div id="bnPageNew">
         <div class="bn-card">
-          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.4</span>
+          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.5</span>
           <div style="margin-top:10px; display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:10px 20px;">
             <div>
               <label style="display:flex; flex-direction:column; align-items:flex-start; gap:4px;">Environment preset
@@ -824,6 +824,35 @@
     };
   }
 
+  async function collectIceDiagnostics(pc) {
+    if (!pc) return null;
+    try {
+      const stats = await pc.getStats();
+      const byId = {};
+      stats.forEach(s => { byId[s.id] = s; });
+      const candidates = [];
+      const pairs = [];
+      stats.forEach(s => {
+        if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
+          candidates.push({ kind: s.type === 'local-candidate' ? 'local' : 'remote', type: s.candidateType, protocol: s.protocol, address: s.address || s.ip || null, port: s.port });
+        }
+        if (s.type === 'candidate-pair') {
+          const l = byId[s.localCandidateId] || {}, r = byId[s.remoteCandidateId] || {};
+          pairs.push({
+            state: s.state, nominated: !!s.nominated,
+            local: `${l.address || l.ip || '?'}:${l.port ?? '?'}`,
+            remote: `${r.address || r.ip || '?'}:${r.port ?? '?'}`,
+            requestsSent: s.requestsSent, responsesReceived: s.responsesReceived,
+          });
+        }
+      });
+      return {
+        connectionState: pc.connectionState, iceConnectionState: pc.iceConnectionState, iceGatheringState: pc.iceGatheringState,
+        remoteDescriptionSet: !!pc.remoteDescription, candidates, pairs,
+      };
+    } catch (e) { return { error: String(e) }; }
+  }
+
   async function snapshotStats(pc) {
     try { return readIceAndStats(await pc.getStats()); } catch { return { v: null, rttMs: null, locType: null, remType: null }; }
   }
@@ -1097,11 +1126,17 @@
             await connectBenchStream(session.id, renderMode);
           } catch (err) {
             const caseId = `c-${++runner.caseCounter}-${Math.random().toString(36).slice(2, 6)}`;
+            const diag = await collectIceDiagnostics(runner.pc);
+            let errPub = null;
+            try { errPub = await getPublicSession(session.id); } catch {}
+            document.getElementById('bnLiveDetail').textContent = `Connect failed (${session.id}, hostUdpPort ${errPub && errPub.hostUdpPort}): ${err.message || err}`;
             await saveCaseSafe(runRecord.id, caseId, {
               caseKey: `${group.resolution}|${renderMode}|fps${group.gameFps}|br${group.bitrateMbps}|scenario:${scenarioKeyPart(groupScenario)}`,
               orderIndex: runner.orderCounter++, scenarioLabel: groupScenario, status: 'error',
               error: 'Stream connection failed: ' + String(err.message || err),
               config: { resolution: group.resolution, renderMode, gameFps: group.gameFps, bitrateMbps: group.bitrateMbps },
+              sessionInfo: { sessionId: session.id, hostUdpPort: errPub ? errPub.hostUdpPort : null, advertiseIp: errPub ? errPub.advertiseIp : null },
+              network: { iceDiagnostics: diag },
               rawMetrics: {},
             });
             runner.doneCases++; updateProgress();
