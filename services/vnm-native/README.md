@@ -422,3 +422,17 @@ Setting `VNM_BENCH_TEST_LAG_MS` and/or `VNM_BENCH_TEST_DROP_PCT` on the supervis
 - Live battery smoke (720p, 30 fps, 12 Mbps, 1 game launch for video+canvas): video `wsPing` median 1.9 ms (10/10), `xTail` 35.5 ms (12/12, `xToVideoCallback`); canvas `wsPing` 1.9 ms (10/10), `xTail` 49.9 ms (12/12, `xToCanvasDraw`). Second video battery produced a clean matching `caseKey` and rendered the Compare table. Subjective feel PUT persisted. CSV/JSON export 200; self-export re-import returned `{"imported":0,"skippedDuplicates":7}`.
 - Fault injection: +150 ms lag → `wsPing` median **153.1 ms** (20/20 ok); +150 ms & 40% drop → median **153.0 ms**, **13/20 ok / 7 timeouts**, `p95AllCapMs` **1000 ms** vs median 153 ms. Clean defaults restored afterwards and **0** game containers left running.
 - **Not tested here:** server Tesla P40 deployment and remote-WAN browser runs — run B1 on the server via `scripts/vnm-native-server.sh up` to collect those baselines.
+
+## R&D verdict & pause status (2026-12-25, D34 — paused by owner, unmerged)
+
+Full record is in `docs/vnm-native/decisions.md` D34. Short version:
+
+- **Technically proven:** per-game native Ren'Py containers on Tesla P40 (VirtualGL OpenGL + NVENC, direct X11 capture) streamed to browser over WebRTC UDP work on desktop and Android phone, over LAN and over cellular WAN. Milestone B1 bench suite measured clean baselines: on real animated main menu over LAN, `720p60 canvas` = **30.1 ms median stream tail** (60 fps delivered) and `1080p30 canvas` = **49.4 ms** (canvas beats `<video>` mainly by avoiding Chrome's `<video>` jitter-buffer inflation of 24–49 ms). On cellular WAN, 12 Mbps caused loss/PLI storms on radio dips while **4 Mbps** ran **0 timeouts / 0 PLIs / 0 drops** — but median stream tail stayed **~181–214 ms** due to fixed costs (~55 ms RTT, ~14–20 ms phone decode/frame, ~50–100 ms jitter buffer / 30 fps frame quantization).
+- **Owner's return-on-effort verdict:** very doable, if not legitimately smart — barely beats the "can we / should we" barrier. Against owner's real alternative at fixed locations (**native local installs with Syncthing-synced save folders**; not realistic on phone), personal long-run value was judged **middling at best, probably**.
+- **Decision:** R&D **paused**. Everything stays on `feature/vnm-native` (PR #4 left open and **unmerged**; `main` does not contain `vnm-native` and is unaffected). Forward-looking plans deferred to a later owner discussion.
+
+### Server teardown / hygiene before switching server git branch
+
+- Clean shutdown (from `feature/vnm-native` checkout on server): `bash scripts/vnm-native-server.sh down` — removes `vnm-native` supervisor and all labeled native game containers. Named volumes (`vnm-native-server-saves`, `-bench`, `-config`) are **kept** (saves + bench history preserved); do not delete volumes unless you intentionally want that data gone.
+- Run that teardown **before** checking out `main` (or any branch without `vnm-native` files) on the server repo — the compose file and teardown script only exist on `feature/vnm-native`.
+- When not actively testing WAN, remove the temporary **UDP 40000–40007 port forwards on both NAT devices**. If you leave `vnm-native` running for casual use, keep a strong `VNM_NATIVE_LOCAL_TOKEN` (supervisor holds `/var/run/docker.sock`).

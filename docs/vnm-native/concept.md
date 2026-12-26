@@ -1,5 +1,7 @@
 # vnm-native Concept
 
+> **Status (2026-12-25, D34 — R&D pause by owner):** Technical feasibility is proven end-to-end on the Tesla P40 server over LAN and cellular WAN (direct non-relayed WebRTC UDP, NVENC, VirtualGL GPU OpenGL, audio, saves, deterministic latency benchmark suite). Owner's return-on-effort verdict: **middling at best — technically "very doable, if not legitimately smart", but only barely clears the "can we do it / should we do it" bar.** Owner's personal alternative on fixed locations is native local installs with Syncthing-synced save folders (impractical on phone). Everything stays unmerged on `feature/vnm-native` (PR #4 open, do **not** merge without explicit owner approval). Forward-looking plans deliberately deferred to a later conversation. See `decisions.md` D34 and `services/vnm-native/README.md` for full measured findings and teardown instructions.
+
 ## Problem
 
 Ren'Py `web_build` is a great distribution format when a game supports it: it produces static web assets that run on desktop, mobile, or tablet browsers and can be cached for offline play with save resync to VNoctis when reconnected.
