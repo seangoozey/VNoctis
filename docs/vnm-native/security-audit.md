@@ -130,10 +130,8 @@ Notes:
 
 M4 application/container audit and local external-proxy E2E are complete. Before merging PR #5 to `main`, run this final owner-supervised smoke on the P40 server:
 
-1. Pull `feature/native-security-audit` (or after PR to `feature/native-integration` merges, `feature/native-integration`). Rebuild **all four** images (`vnm-api`, `vnm-ui`, supervisor `vnm-native`, runtime `webrtc-runtime`) — supervisor requirements, runtime `aiohttp`, and both Dockerfiles changed. Ensure `NATIVE_INTERNAL_TOKEN` is ≥32 chars (`openssl rand -hex 32`).
-2. Verify GPU path with default `CapDrop=ALL` (P40 container startup under `CapDrop=ALL` already confirmed on server: VirtualGL `Tesla P40/PCIe/SSE2`, `h264_nvenc`, and patch overlay all succeeded):
-   - Update to the latest `feature/native-security-audit` commit so you get the `vnm-ui` nginx upstream DNS fix (fixes the `502` / `no live upstreams` / `[fdd0:...]` connection-refused errors seen after recreating `vnm-api` while `vnm-ui` stayed up) and the runtime `tini -s` warning cleanup. Rebuild **`vnm-ui` and `vnm-native-webrtc` runtime** (plus pull `vnm-native`/`vnm-api` only if behind `36af89f`).
-   - From Game details → `▶ Native`, launch AC and a second game at 1080p 30fps on **canvas** and confirm interactive play (not just container boot).
+1. ~~Pull branch and rebuild images~~ **Done on P40 server** — owner switched to `feature/native-integration` with local image tags (`vnm-native:local` supervisor, `vnm-native-webrtc:local` runtime, source-managed auto-rebuild default on) and confirmed supervisor panel, benchmarks, Resume button, idle-timeout expiry (Resume disappears and starts a new session cleanly), and End session app modal all work (2026-12-26).
+2. Verify GPU path with default `CapDrop=ALL` — **PASSED on P40 server**: VirtualGL (`Tesla P40/PCIe/SSE2`), NVENC (`h264_nvenc`), patch overlay, interactive play across multiple games, and egress isolation checks all confirmed.
    - ~~Run `bash scripts/native-egress-check.sh vnm-native-integrated` on the server during an active session → expect `0 failed`.~~ **Done on P40 server — all checks PASS (2026-12-26).**
 3. Auth & session boundary smoke from another LAN device (or authenticated browser):
    - `curl -i https://<domain>/api/v1/native/admin/sessions` without token → `401` (or `403` for viewer).

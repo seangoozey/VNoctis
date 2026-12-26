@@ -44,7 +44,9 @@ test('GameDetailModal offers direct Resume when a running native session exists'
   const modal = source('src/components/GameDetailModal.jsx');
   assert.match(modal, /s\.gameId === gameId && \(s\.status === 'running' \|\| s\.status === 'starting'\)/);
   assert.match(modal, /data-testid=\{activeNativeSession \? 'native-resume-btn' : 'native-launch-open'\}/);
-  assert.match(modal, /\{activeNativeSession \? '▶ Resume' : '▶ Native'\}/);
+  assert.match(modal, /\{activeNativeSession \? 'Resume' : 'Native'\}/);
+  assert.match(modal, /data-testid=\{activeNativeSession \? 'native-resume-btn' : 'native-launch-open'\}[\s\S]{0,450}<svg className="w-4 h-4"/);
+  assert.match(source('src/components/NativeLaunchModal.jsx'), /inline-flex items-center gap-2/);
   assert.match(modal, /navigate\(`\/play-native\/\$\{gameId\}\?session=\$\{activeNativeSession\.id\}`\)/);
 });
 
