@@ -525,6 +525,20 @@ class SessionManager:
             def _create_and_run():
                 nonlocal allocated_host_port
                 client = self._docker()
+                images_api = getattr(client, "images", None)
+                if images_api is not None:
+                    try:
+                        images_api.get(image)
+                    except Exception:
+                        env_name = "VNM_NATIVE_WEBRTC_IMAGE" if mode == "webrtc" else "VNM_NATIVE_RUNTIME_IMAGE"
+                        build_dir = "services/vnm-native/webrtc-runtime" if mode == "webrtc" else "services/vnm-native/runtime"
+                        raise SessionError(
+                            f"Game runtime image '{image}' is not built/present on this server. "
+                            f"Build it with: docker build -t {image} ./{build_dir} "
+                            f"(or set {env_name} in .env to an existing local runtime image tag). "
+                            "Note: VNM_NATIVE_IMAGE / the supervisor image is NOT the game runtime image.",
+                            status_code=500,
+                        ) from None
                 if mode == "vnc":
                     container_env = {
                         "VNC_PW": vnc_pw,
@@ -635,6 +649,8 @@ class SessionManager:
 
             try:
                 container = await asyncio.to_thread(_create_and_run)
+            except SessionError:
+                raise
             except Exception as exc:
                 raise SessionError(f"Could not start game container: {exc}", status_code=500) from exc
 
