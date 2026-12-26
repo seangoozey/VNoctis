@@ -36,6 +36,12 @@ jobs:
           - service: vnm-ui
             context: ./services/vnm-ui
             dockerfile: ./services/vnm-ui/Dockerfile
+          - service: vnm-native
+            context: ./services/vnm-native
+            dockerfile: ./services/vnm-native/Dockerfile
+          - service: vnm-native-webrtc
+            context: ./services/vnm-native/webrtc-runtime
+            dockerfile: ./services/vnm-native/webrtc-runtime/Dockerfile
 
     steps:
       - name: Check out repository

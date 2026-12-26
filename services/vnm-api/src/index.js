@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
+import fastifyWebsocket from '@fastify/websocket';
 import { PrismaClient } from '@prisma/client';
 import { execSync } from 'node:child_process';
 import { mkdirSync, accessSync, constants, readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs';
@@ -28,6 +29,8 @@ import publishRoutes from './routes/publish.js';
 import jobsRoutes from './routes/jobs.js';
 import sdkRoutes from './routes/sdk.js';
 import preflightRoutes from './routes/preflight.js';
+import nativeRoutes from './routes/native.js';
+import { cleanOrphanedNativeStages } from './services/nativePatches.js';
 import { createJobRunner } from './services/jobRunner.js';
 import { registerBuildJobs } from './services/buildJobs.js';
 import { registerSdkJobs } from './services/sdkJobs.js';
@@ -93,6 +96,7 @@ const fastify = Fastify({
   logger: {
     level: process.env.LOG_LEVEL || 'info',
     stream: pino.multistream(logStreams),
+    redact: ['req.headers.authorization', 'req.headers["sec-websocket-protocol"]', 'req.headers["x-vnm-native-token"]'],
   },
 });
 
@@ -196,6 +200,22 @@ await fastify.register(multipart, {
   },
 });
 
+await fastify.register(fastifyWebsocket, {
+  options: {
+    maxPayload: 4 * 1024 * 1024,
+    handleProtocols: (protocols) => {
+      const set = protocols instanceof Set ? protocols : new Set(protocols);
+      return set.has('vnm-native') ? 'vnm-native' : false;
+    },
+  },
+});
+
+fastify.decorate('nativeConfig', {
+  enabled: process.env.VNM_NATIVE_ENABLED === 'true',
+  url: process.env.VNM_NATIVE_URL || 'http://vnm-native:8080',
+  internalToken: process.env.NATIVE_INTERNAL_TOKEN || '',
+});
+
 // ── API routes (all prefixed under /api/v1) ───────────────
 fastify.decorate('jobRunner', createJobRunner(fastify, {
   storage: process.env.JOB_STORAGE_PATH || '/data/import-jobs',
@@ -211,6 +231,7 @@ await fastify.register(libraryRoutes, { prefix: '/api/v1' });
 await fastify.register(buildRoutes, { prefix: '/api/v1' });
 await fastify.register(sdkRoutes, { prefix: '/api/v1' });
 await fastify.register(preflightRoutes, { prefix: '/api/v1' });
+await fastify.register(nativeRoutes, { prefix: '/api/v1' });
 await fastify.register(patchRoutes, { prefix: '/api/v1' });
 await fastify.register(metadataRoutes, { prefix: '/api/v1' });
 await fastify.register(coversRoutes, { prefix: '/api/v1' });
@@ -242,6 +263,7 @@ if (R2_MODE) {
 // (EventSource SSE and <img> tags cannot attach Authorization headers)
 fastify.addHook('onRequest', async (request, reply) => {
   const url = request.url;
+  const pathname = url.split('?')[0];
 
   // Skip auth for these paths
   if (
@@ -251,6 +273,8 @@ fastify.addHook('onRequest', async (request, reply) => {
     url.startsWith('/api/v1/covers/') ||
     (request.method === 'GET' && /^\/api\/v1\/save-backups\/download\/[a-f0-9]{64}$/.test(url)) ||
     (request.method === 'GET' && /^\/api\/v1\/games\/[a-f0-9]{32}\/cache-build(?:\?|$)/.test(url)) ||
+    // Native WebSocket signaling authenticates via single-use Sec-WebSocket-Protocol ticket inside route handler.
+    (request.method === 'GET' && /^\/api\/v1\/native\/sessions\/[A-Za-z0-9]{8,64}\/signal$/.test(pathname)) ||
     /^\/api\/v1\/publish\/[^/]+\/progress/.test(url)
   ) {
     return;
@@ -272,7 +296,7 @@ fastify.addHook('onRequest', async (request, reply) => {
     // waiting for token expiry. (Resolves Security Finding #13)
     const dbUser = await fastify.prisma.user.findUnique({
       where: { id: decoded.userId },
-      select: { id: true, role: true },
+      select: { id: true, role: true, nativeStreamAllowed: true },
     });
 
     if (!dbUser) {
@@ -281,7 +305,7 @@ fastify.addHook('onRequest', async (request, reply) => {
     }
 
     // Use the database role (authoritative) instead of the JWT role (stale)
-    request.user = { ...decoded, role: dbUser.role };
+    request.user = { ...decoded, role: dbUser.role, nativeStreamAllowed: dbUser.nativeStreamAllowed !== false };
 
     // Admin-only routes
     const isAdminRoute =
@@ -289,6 +313,7 @@ fastify.addHook('onRequest', async (request, reply) => {
       url.startsWith('/api/v1/sdk') ||
       /^\/api\/v1\/build\/[^/]+\/log/.test(url) ||
       url.startsWith('/api/v1/users') ||
+      pathname.startsWith('/api/v1/native/admin') ||
       url.startsWith('/api/v1/library/scan') ||
       url.startsWith('/api/v1/library/import') ||
       url === '/api/v1/library/unhide-all' ||
@@ -449,6 +474,35 @@ const start = async () => {
     for (const [name, definition] of [['publishStatus', "TEXT NOT NULL DEFAULT 'not_published'"], ['publishedAt', 'DATETIME'], ['publishedVersion', 'TEXT'], ['sdkTargetRelease', 'TEXT'], ['webPreflightJson', 'TEXT'], ['webPreflightAt', 'DATETIME'], ['webLintJson', 'TEXT'], ['webLintAt', 'DATETIME']]) {
       if (!gameColumns.some(column => column.name === name)) await prisma.$executeRawUnsafe('ALTER TABLE "Game" ADD COLUMN "' + name + '" ' + definition);
     }
+
+    const userColumns = await prisma.$queryRawUnsafe('PRAGMA table_info("User")');
+    if (!userColumns.some(column => column.name === 'nativeStreamAllowed')) {
+      await prisma.$executeRawUnsafe('ALTER TABLE "User" ADD COLUMN "nativeStreamAllowed" BOOLEAN NOT NULL DEFAULT true');
+    }
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "NativeSession" (
+      "id" TEXT NOT NULL PRIMARY KEY,
+      "userId" TEXT NOT NULL,
+      "gameId" TEXT NOT NULL,
+      "status" TEXT NOT NULL DEFAULT 'starting',
+      "resolution" TEXT NOT NULL DEFAULT '1920x1080',
+      "gameFps" INTEGER NOT NULL DEFAULT 30,
+      "bitrateMbps" REAL NOT NULL DEFAULT 12.0,
+      "skipSplash" BOOLEAN NOT NULL DEFAULT true,
+      "hostUdpPort" INTEGER,
+      "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "lastViewerAt" DATETIME,
+      "stoppedAt" DATETIME
+    )`);
+    await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "NativeSession_userId_createdAt_idx" ON "NativeSession"("userId", "createdAt")');
+    await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "NativeSession_userId_gameId_status_idx" ON "NativeSession"("userId", "gameId", "status")');
+    const nativeSessionColumns = await prisma.$queryRawUnsafe('PRAGMA table_info("NativeSession")');
+    for (const [name, definition] of [['patchCount', 'INTEGER NOT NULL DEFAULT 0'], ['patchStageToken', 'TEXT']]) {
+      if (!nativeSessionColumns.some(column => column.name === name)) {
+        await prisma.$executeRawUnsafe('ALTER TABLE "NativeSession" ADD COLUMN "' + name + '" ' + definition);
+      }
+    }
+    await cleanOrphanedNativeStages(prisma).catch((err) => fastify.log.warn({ err: err.message }, 'Native patch stage cleanup failed'));
 
     // ── Admin user seed & favorite migration ────────────────
     // Runs once on first startup after the multi-user migration.

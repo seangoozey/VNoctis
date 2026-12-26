@@ -1,0 +1,77 @@
+/**
+ * Internal HTTP client for the vnm-native supervisor.
+ * Attaches X-VNM-Native-Token on every request. Never exposes internal token or
+ * Docker details in thrown error messages.
+ */
+export function createNativeClient({ baseUrl, internalToken, fetchImpl, timeoutMs = 20000 }) {
+  const root = String(baseUrl || 'http://vnm-native:8080').replace(/\/+$/, '');
+  const doFetch = fetchImpl || globalThis.fetch;
+
+  async function call(method, path, body) {
+    const headers = {
+      'X-VNM-Native-Token': internalToken || '',
+      Accept: 'application/json',
+    };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+    let res;
+    try {
+      res = await doFetch(`${root}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const wrapped = new Error('Native supervisor is unreachable.');
+      wrapped.statusCode = 503;
+      wrapped.code = 'NATIVE_UNAVAILABLE';
+      wrapped.causeMessage = err?.message || String(err);
+      throw wrapped;
+    }
+
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+
+    if (!res.ok) {
+      const detail = typeof data?.detail === 'string' ? data.detail : (data?.message || `Native supervisor HTTP ${res.status}`);
+      const err = new Error(detail);
+      err.statusCode = res.status;
+      err.code = data?.code || 'NATIVE_SUPERVISOR_ERROR';
+      if (data?.existingSessionId) err.existingSessionId = data.existingSessionId;
+      throw err;
+    }
+    return data;
+  }
+
+  return {
+    isConfigured() {
+      return Boolean(root && internalToken);
+    },
+    health() {
+      return call('GET', '/internal/health');
+    },
+    listSessions() {
+      return call('GET', '/internal/sessions');
+    },
+    getSession(id) {
+      return call('GET', `/internal/sessions/${encodeURIComponent(id)}`);
+    },
+    createSession(payload) {
+      return call('POST', '/internal/sessions', payload);
+    },
+    stopSession(id) {
+      return call('POST', `/internal/sessions/${encodeURIComponent(id)}/stop`, {});
+    },
+  };
+}
+
+export function nativeWebSocketUpstreamUrl(baseUrl, sessionId) {
+  const u = new URL(baseUrl || 'http://vnm-native:8080');
+  const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${wsProto}//${u.host}/internal/sessions/${encodeURIComponent(sessionId)}/signal`;
+}

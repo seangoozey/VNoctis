@@ -18,10 +18,15 @@ import { removeScreenshots } from '../services/screenshotDownloader.js';
  */
 function parseGameJsonFields(game) {
   if (!game) return game;
+  const report = game.webPreflightJson ? safeJsonParse(game.webPreflightJson, null) : null;
+  const nativeStream = report && typeof report === 'object' ? report.nativeStream : null;
+  const hasFlag = nativeStream && typeof nativeStream.suitableForNativeStream === 'boolean';
   return {
     ...game,
     tags: safeJsonParse(game.tags, []),
     screenshots: safeJsonParse(game.screenshots, []),
+    nativeCapable: hasFlag ? nativeStream.suitableForNativeStream : null,
+    nativeStreamWarning: hasFlag ? Number(nativeStream.windowsOnlyNativePlugins || 0) > 0 : false,
   };
 }
 
@@ -201,9 +206,15 @@ export default async function libraryRoutes(fastify) {
       isFavorite = !!fav;
     }
 
+    let enabledPatchCount = 0;
+    if (typeof fastify.prisma.gamePatch?.count === 'function') {
+      enabledPatchCount = await fastify.prisma.gamePatch.count({ where: { gameId, enabled: true } }).catch(() => 0);
+    }
+
     return {
       ...parseGameJsonFields(game),
       favorite: isFavorite,
+      enabledPatchCount,
     };
   });
 

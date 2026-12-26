@@ -6,11 +6,13 @@ import ErrorBoundary from './components/ErrorBoundary';
 import Navbar from './components/Navbar';
 import Library from './pages/Library';
 import Player from './pages/Player';
+import NativePlayerPage from './pages/NativePlayerPage';
 import BuildLog from './pages/BuildLog';
 import Jobs from './pages/Jobs';
 import Gallery from './pages/Gallery';
 import Login from './pages/Login';
 import UserManagement from './pages/UserManagement';
+import AdminNative from './pages/AdminNative';
 import R2Settings from './pages/R2Settings';
 import Dashboard from './pages/Dashboard';
 import ImportGameModal from './components/ImportGameModal';
@@ -132,7 +134,7 @@ function AppContent() {
   }, [isAdmin, location.pathname]);
 
   const isLoginPage = location.pathname === '/login';
-  const isPlayerPage = location.pathname.startsWith('/play/') || location.pathname.startsWith('/gallery/play/');
+  const isPlayerPage = location.pathname.startsWith('/play/') || location.pathname.startsWith('/gallery/play/') || location.pathname.startsWith('/play-native/');
   const isBuildLogPage = location.pathname.startsWith('/build-log/');
   const isGalleryPage = location.pathname.startsWith('/gallery');
   const isFullscreenPage = isPlayerPage || isBuildLogPage || isGalleryPage;
@@ -175,6 +177,14 @@ function AppContent() {
             }
           />
           <Route
+            path="/play-native/:gameId"
+            element={
+              <RequireAuth>
+                <NativePlayerPage />
+              </RequireAuth>
+            }
+          />
+          <Route
             path="/build-log/:jobId"
             element={
               <RequireAdmin>
@@ -183,6 +193,7 @@ function AppContent() {
             }
           />
           <Route path="/admin/jobs" element={<RequireAdmin><Jobs /></RequireAdmin>} />
+          <Route path="/admin/native" element={<RequireAdmin><AdminNative /></RequireAdmin>} />
           <Route
             path="/admin/users"
             element={
