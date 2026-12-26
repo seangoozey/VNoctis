@@ -795,3 +795,79 @@ test('M4 exited/terminal session reconciliation removes patch staging bundles an
   // Public payload never leaks patchStageToken even when null/non-null.
   assert.ok(res.json.items.every(s => !('patchStageToken' in s)));
 });
+
+test('Admin supervisor status & runtime rebuild routes enforce admin and proxy status', async t => {
+  let rebuildCalls = 0;
+  let healthShouldFail = false;
+  const fakeClient = {
+    async health() {
+      if (healthShouldFail) throw Object.assign(new Error('unreachable'), { code: 'NATIVE_UNAVAILABLE', statusCode: 503 });
+      return {
+        status: 'ok', activeSessions: 2, maxSessions: 5, userMaxSessions: 3,
+        runtimeImage: 'vnm-native-webrtc:local', runtimeImageState: { status: 'ready', result: 'built', error: null },
+        runtimeAutoRebuild: true, gpuEnabled: true, glMode: 'vgl', idleTimeoutSeconds: 900, udpPortRange: '40000-40015',
+      };
+    },
+    async runtimeRebuild() { rebuildCalls += 1; return { result: 'rebuilt' }; },
+    async listSessions() { return { items: [] }; },
+    async getSession() { throw Object.assign(new Error('nf'), { statusCode: 404 }); },
+    async stopSession() { return { status: 'stopped' }; },
+  };
+  const f = await fixture(t, { fakeClient });
+  const ah = bearer(ADMIN_ID, 'admin');
+  const vh = bearer(VIEWER_ID, 'viewer');
+
+  assert.equal((await appGet(f.apiPort, '/api/v1/native/admin/supervisor', vh)).status, 403);
+  assert.equal((await appPost(f.apiPort, '/api/v1/native/admin/runtime/rebuild', {}, vh)).status, 403);
+
+  const st = await appGet(f.apiPort, '/api/v1/native/admin/supervisor', ah);
+  assert.equal(st.status, 200);
+  const body = st.json;
+  assert.equal(body.supervisor, 'ok');
+  assert.equal(body.activeSessions, 2);
+  assert.equal(body.runtimeImageState.result, 'built');
+  assert.equal(body.gpuEnabled, true);
+  assert.equal(body.idleTimeoutSeconds, 900);
+
+  const rb = await appPost(f.apiPort, '/api/v1/native/admin/runtime/rebuild', {}, ah);
+  assert.equal(rb.status, 200);
+  assert.equal(rb.json.result, 'rebuilt');
+  assert.equal(rebuildCalls, 1);
+
+  healthShouldFail = true;
+  const down = await appGet(f.apiPort, '/api/v1/native/admin/supervisor', ah);
+  assert.equal(down.status, 200);
+  assert.equal(down.json.supervisor, 'unreachable');
+});
+
+test('Young starting rows keep patch bundle during reconcile; old unregistered rows cleaned', async t => {
+  const f = await fixture(t);
+  const tok = 'c'.repeat(32);
+  const dir = join(f.webBuilds, '.vnm-native-stage', tok);
+  await mkdir(dir, { recursive: true });
+  const { writeFile, access } = await import('node:fs/promises');
+  await writeFile(join(dir, '.manifest.json'), '{"version":1}');
+  const row = await f.prisma.nativeSession.create({
+    data: {
+      id: 'youngsession1', userId: VIEWER_ID, gameId: f.gameId, status: 'starting',
+      resolution: '1280x720', gameFps: 30, bitrateMbps: 12, skipSplash: true,
+      patchCount: 1, patchStageToken: tok, hostUdpPort: 40009,
+    },
+  });
+  const vh = bearer(VIEWER_ID, 'viewer');
+
+  // 1. Young starting row not yet visible in supervisor liveItems -> must NOT be reaped.
+  await appGet(f.apiPort, '/api/v1/native/sessions', vh);
+  let fresh = await f.prisma.nativeSession.findUnique({ where: { id: row.id } });
+  assert.equal(fresh.status, 'starting');
+  assert.equal(fresh.patchStageToken, tok);
+  await access(dir); // staging bundle still on disk
+
+  // 2. Aged starting row (>15 min) still missing from supervisor -> cleaned and bundle removed.
+  await f.prisma.nativeSession.update({ where: { id: row.id }, data: { createdAt: new Date(Date.now() - 20 * 60_000) } });
+  await appGet(f.apiPort, '/api/v1/native/sessions', vh);
+  fresh = await f.prisma.nativeSession.findUnique({ where: { id: row.id } });
+  assert.equal(fresh.status, 'stopped');
+  assert.equal(fresh.patchStageToken, null);
+  await assert.rejects(() => access(dir));
+});

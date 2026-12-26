@@ -157,13 +157,18 @@ export async function stageNativePatches(prisma, game) {
  * Remove staging dirs not referenced by any active NativeSession row, older than 15 min
  * (age guard prevents racing an in-flight launch between staging and DB row insert).
  */
-export async function cleanOrphanedNativeStages(prisma) {
+export async function cleanOrphanedNativeStages(prisma, extraKeepTokens = []) {
   const stageRoot = nativePatchStageRoot();
   const active = await prisma.nativeSession.findMany({
     where: { status: { in: ['starting', 'running'] } },
     select: { patchStageToken: true },
   }).catch(() => []);
   const keep = new Set(active.map(r => r.patchStageToken).filter(Boolean));
+  // Also keep bundles currently mounted/used by live supervisor sessions, even if
+  // their DB row was never recorded (e.g. earlier client timeout before insert).
+  for (const t of extraKeepTokens || []) {
+    if (t) keep.add(t);
+  }
   const entries = await readdir(stageRoot, { withFileTypes: true }).catch(() => []);
   let removed = 0;
   for (const entry of entries) {

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import NativeSessionsPanel from '../components/NativeSessionsPanel';
 import NativeBenchPanel from '../components/NativeBenchPanel';
+import NativeSupervisorPanel from '../components/NativeSupervisorPanel';
 
 export default function AdminNative() {
   const [tab, setTab] = useState('sessions');
@@ -33,6 +34,8 @@ export default function AdminNative() {
           </button>
         </div>
       </div>
+
+      <NativeSupervisorPanel />
 
       {tab === 'sessions' ? <NativeSessionsPanel /> : <NativeBenchPanel />}
     </div>

@@ -204,6 +204,39 @@ class SessionManager:
         ):
             asyncio.create_task(self.ensure_runtime_image(background=True))
 
+    async def rebuild_runtime_image(self) -> str:
+        """Admin-triggered forced source rebuild of WebRTC runtime image (lock-coalesced)."""
+        build_ctx = (self.settings.get("runtime_build_context") or "/opt/webrtc-runtime-src").rstrip("/")
+        if not Path(build_ctx, "Dockerfile").is_file():
+            raise SessionError(f"Runtime build context Dockerfile not found at {build_ctx}/Dockerfile.", status_code=400)
+        lock = getattr(self, "_runtime_image_lock", None)
+        if lock is None:
+            self._runtime_image_lock = asyncio.Lock()
+            lock = self._runtime_image_lock
+        if lock.locked():
+            return "already-building"
+        async with lock:
+            image = self.settings.get("webrtc_runtime_image", "vnm-native-webrtc:local")
+            src_hash = self._runtime_source_hash(build_ctx)
+            labels = {"vnm.native.runtime": "webrtc"}
+            if src_hash:
+                labels["vnm.native.runtime-src-sha256"] = src_hash
+
+            def _build(client):
+                return client.images.build(
+                    path=build_ctx, tag=image, rm=True, pull=False, timeout=1800, labels=labels,
+                )
+
+            self.runtime_image_state = {"status": "building", "error": None}
+            try:
+                await asyncio.to_thread(_build, self._docker())
+            except Exception as exc:
+                self.runtime_image_state = {"status": "error", "error": str(exc)[:400]}
+                raise SessionError(f"Runtime rebuild failed: {str(exc)[:300]}", status_code=500) from exc
+            self.runtime_image_state = {"status": "ready", "error": None, "result": "rebuilt"}
+            logger.info("Admin-triggered runtime rebuild completed: %s", image)
+            return "rebuilt"
+
     def _runtime_source_hash(self, build_ctx: str) -> str | None:
         """SHA-256 over Dockerfile + top-level .py files in runtime build context."""
         ctx = Path(build_ctx)
@@ -464,6 +497,7 @@ class SessionManager:
             "gameFps": session.get("gameFps"),
             "skipSplash": bool(session.get("skipSplash", False)),
             "patchCount": session.get("patchCount", 0),
+            "patchBundleId": session.get("patchBundleId"),
             "hostUdpPort": session.get("hostUdpPort"),
             "advertiseIp": session.get("advertiseIp"),
             "containerLogTail": session.get("containerLogTail"),
@@ -825,6 +859,7 @@ class SessionManager:
                 "gameFps": game_fps_used,
                 "skipSplash": bool(skip_splash),
                 "patchCount": int(entry.get("patchCount") or 0) if patch_bundle_id else 0,
+                "patchBundleId": patch_bundle_id if patch_bundle_id else None,
                 "hostUdpPort": allocated_host_port,
                 "signalToken": signal_token,
             }
@@ -911,6 +946,33 @@ class SessionManager:
                     if session.get("gameExitCode") is None and exit_code != 0:
                         session["error"] = f"Game container stopped unexpectedly (code {exit_code}){hint}"
 
+        # Game container exited on its own (normal quit or failed startup such as
+        # overlay refusal): capture logs then remove dead container so stopped
+        # containers do not accumulate on the host.
+        if session["status"] == "exited":
+            await self._finalize_exited_container(session)
+
+    def _sync_remove_container_if_stopped(self, container_id: str) -> None:
+        if not container_id:
+            return
+        try:
+            container = self._docker().containers.get(container_id)
+            container.reload()
+            if container.attrs.get("State", {}).get("Status") != "running":
+                container.remove(force=True)
+                logger.info("Removed exited game container %s", container_id[:12])
+        except Exception as exc:
+            logger.warning("Could not remove exited container %s: %s", container_id[:12], exc)
+
+    async def _finalize_exited_container(self, session: dict) -> None:
+        if session.get("_containerRemoved"):
+            return
+        cid = session.get("containerId")
+        if cid:
+            session["gameLogText"] = await asyncio.to_thread(self._read_game_log, cid)
+            await asyncio.to_thread(self._sync_remove_container_if_stopped, cid)
+        session["_containerRemoved"] = True
+
     async def stop_session(self, session_id: str) -> bool:
         session = self.sessions.get(session_id)
         if not session:
@@ -935,7 +997,9 @@ class SessionManager:
         session = self.sessions.get(session_id)
         if not session or session["status"] == "stopped":
             raise SessionError("Session not found.", status_code=404)
-        return await asyncio.to_thread(self._read_game_log, session["containerId"])
+        if session.get("gameLogText"):
+            return session["gameLogText"]
+        return await asyncio.to_thread(self._read_game_log, session.get("containerId"))
 
     async def reap_idle_once(self, now: float | None = None) -> list[str]:
         current = now if now is not None else time.time()

@@ -78,6 +78,9 @@ export function createNativeClient({ baseUrl, internalToken, fetchImpl, timeoutM
     stopSession(id) {
       return call('POST', `/internal/sessions/${encodeURIComponent(id)}/stop`, {});
     },
+    runtimeRebuild() {
+      return call('POST', '/internal/runtime/rebuild', {}, Math.max(timeoutMs, 900_000));
+    },
   };
 }
 

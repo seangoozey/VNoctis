@@ -653,11 +653,11 @@ test('invalid expanded delta retries once as its preserved full snapshot', async
 
 test('runtime directory reporting is independent of saves and retries after offline startup', async () => {
   const server = new Map();
-  const a = browser(server, new Map(), { savedir: `${root}/LTA` });
+  const a = browser(server, new Map(), { savedir: `${root}/ExampleSaveFolder` });
   a.offline(true); await a.start();
   assert.equal(server.directories, undefined);
   a.offline(false); await a.retry();
-  assert.equal(server.directories.get('A:X'), 'LTA');
+  assert.equal(server.directories.get('A:X'), 'ExampleSaveFolder');
   assert.equal(server.has('A:X'), false); assert.equal(server.uploads.length, 0);
   for (const savedir of ['/game/saves', `${root}/../Other`, `${root}/tokens`, `${root}/Game//saves`]) {
     const b = browser(server, new Map(), { user: 'B', savedir }); await b.start();
@@ -736,7 +736,7 @@ test('declining legacy import leaves original saves untouched', async () => {
 });
 
 test('legacy migration skips unrelated, unknown, and stale-build directories', async () => {
-  for (const [directory, buildVersion] of [['LTA', null], [null, null], ['Abnormal-1686524459', 'new-build']]) {
+  for (const [directory, buildVersion] of [['ExampleSaveFolder', null], [null, null], ['Abnormal-1686524459', 'new-build']]) {
     const server = new Map(); server.directories = new Map([['A:X', directory]]); server.buildVersion = buildVersion;
     const databases = new Map([[root, { files: new Map([
       [`${root}/Abnormal-1686524459/1.save`, { bytes: Buffer.from('other game'), mtime: 1 }],
@@ -752,7 +752,7 @@ test('legacy migration matches nested directory paths exactly', async () => {
   const databases = new Map([[root, { files: new Map([
     [`${root}/Games/Abnormal/1.save`, { bytes: Buffer.from('matching'), mtime: 1 }],
     [`${root}/Games/Abnormal-other/1.save`, { bytes: Buffer.from('unrelated'), mtime: 1 }],
-    [`${root}/Games/LTA/persistent`, { bytes: Buffer.from('unrelated'), mtime: 1 }],
+    [`${root}/Games/OtherFolder/persistent`, { bytes: Buffer.from('unrelated'), mtime: 1 }],
   ]) }]]);
   const a = browser(server, databases, { choices: [1] }); await a.start();
   assert.deepEqual(a.prompts, [['Start without importing', 'Import Games/Abnormal']]);

@@ -176,14 +176,19 @@ export default async function nativeRoutes(fastify) {
     const nowMs = Date.now();
     if (nowMs - (lastOrphanCleanByApp.get(fastify) || 0) > 10 * 60_000) {
       lastOrphanCleanByApp.set(fastify, nowMs);
-      cleanOrphanedNativeStages(fastify.prisma).catch(() => {});
+      cleanOrphanedNativeStages(fastify.prisma, (liveItems || []).map(s => s.patchBundleId).filter(Boolean)).catch(() => {});
     }
 
     const liveById = new Map((liveItems || []).map(s => [s.id, s]));
+    const now = Date.now();
     const out = [];
     for (const row of rows) {
       const live = liveById.get(row.id);
-      const deadTransition = (!live && isSessionLive(row)) || (live && TERMINAL_SESSION_STATUSES.has(live.status) && isSessionLive(row));
+      // Grace window for freshly created 'starting' rows: supervisor may still be
+      // building/pulling runtime image before registering session. Never sweep
+      // their patch stage out from under an in-flight create.
+      const youngStarting = row.status === 'starting' && (now - new Date(row.createdAt).getTime() < 15 * 60_000);
+      const deadTransition = (!live && isSessionLive(row) && !youngStarting) || (live && TERMINAL_SESSION_STATUSES.has(live.status) && isSessionLive(row));
       const orphanTokenOnDeadRow = !isSessionLive(row) && Boolean(row.patchStageToken);
       if (deadTransition || orphanTokenOnDeadRow) {
         if (row.patchStageToken) await removeNativePatchStage(row.patchStageToken).catch(() => {});
@@ -322,7 +327,8 @@ export default async function nativeRoutes(fastify) {
       });
       const liveIds = new Set(liveItems.map(s => s.id));
       for (const r of myGameRows) {
-        if (!liveIds.has(r.id)) {
+        const youngStarting = r.status === 'starting' && (Date.now() - new Date(r.createdAt).getTime() < 15 * 60_000);
+        if (!liveIds.has(r.id) && !youngStarting) {
           await removeNativePatchStage(r.patchStageToken).catch(() => {});
           await fastify.prisma.nativeSession.update({
             where: { id: r.id },
@@ -378,7 +384,11 @@ export default async function nativeRoutes(fastify) {
       });
       return reply.code(201).send(publicSession(row, created));
     } catch (err) {
-      await removeNativePatchStage(staged.token).catch(() => {});
+      // On client timeout supervisor may still be creating the container using this
+      // bundle — leave it for live-aware orphan sweep instead of deleting underneath it.
+      if (err.code !== 'NATIVE_TIMEOUT') {
+        await removeNativePatchStage(staged.token).catch(() => {});
+      }
       return reply.code(err.statusCode || 500).send({
         code: err.existingSessionId ? 'SESSION_ALREADY_RUNNING' : (err.code || 'NATIVE_LAUNCH_FAILED'),
         message: err.message || 'Failed to start native session.',
@@ -597,6 +607,32 @@ export default async function nativeRoutes(fastify) {
     await fastify.prisma.nativeSession.update({ where: { id: row.id }, data: { status: 'stopped', stoppedAt: new Date(), patchStageToken: null } }).catch(() => {});
     await removeNativePatchStage(row.patchStageToken).catch(() => {});
     return { status: 'stopped' };
+  });
+
+  fastify.get('/native/admin/supervisor', async (request, reply) => {
+    if (request.user?.role !== 'admin') {
+      return reply.code(403).send({ code: 'FORBIDDEN', message: 'Administrator access required.' });
+    }
+    if (!isEnabled()) return { enabled: false };
+    try {
+      const info = await getClient(fastify).health();
+      return { ...info, enabled: true, supervisor: info?.status === 'ok' ? 'ok' : 'degraded' };
+    } catch {
+      return { enabled: true, supervisor: 'unreachable' };
+    }
+  });
+
+  fastify.post('/native/admin/runtime/rebuild', async (request, reply) => {
+    if (request.user?.role !== 'admin') {
+      return reply.code(403).send({ code: 'FORBIDDEN', message: 'Administrator access required.' });
+    }
+    if (!isEnabled()) return disabledReply(reply);
+    try {
+      const r = await getClient(fastify).runtimeRebuild();
+      return { ok: true, result: r?.result || 'rebuilt' };
+    } catch (err) {
+      return reply.code(err.statusCode || 502).send({ code: err.code || 'RUNTIME_REBUILD_FAILED', message: err.message || 'Runtime rebuild failed.' });
+    }
   });
 
   // ── Admin-only Bench store proxy (explicit allowlist; internal token never leaves server) ──

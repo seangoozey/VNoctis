@@ -653,3 +653,67 @@ class SessionFpsAndPortPoolTests(unittest.IsolatedAsyncioTestCase):
             env_on = mgr._docker().containers.last_kwargs["environment"]
             self.assertTrue(s_on["skipSplash"])
             self.assertEqual(env_on["RENPY_SKIP_SPLASHSCREEN"], "1")
+
+
+class RebuildAndExitCleanupTests(unittest.IsolatedAsyncioTestCase):
+    def make_mgr(self, tmp=None, **overrides):
+        env = {"VNM_NATIVE_RUNTIME_BUILD_CONTEXT": tmp or "/nonexistent-ctx"}
+        env.update(overrides)
+        return SessionManager(base_settings(**env), docker_client=FakeDocker())
+
+    async def test_rebuild_runtime_image_requires_dockerfile_and_stamps_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = self.make_mgr(tmp)
+            with self.assertRaises(SessionError) as ctx:
+                await mgr.rebuild_runtime_image()
+            self.assertEqual(ctx.exception.status_code, 400)
+
+            Path(tmp, "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            r = await mgr.rebuild_runtime_image()
+            self.assertEqual(r, "rebuilt")
+            self.assertEqual(mgr.runtime_image_state["result"], "rebuilt")
+            image = mgr.settings["webrtc_runtime_image"]
+            self.assertEqual(
+                mgr._docker_client.images.labels[image]["vnm.native.runtime-src-sha256"],
+                mgr._runtime_source_hash(tmp),
+            )
+
+    async def test_finalize_exited_container_removes_stopped_and_caches_logs(self):
+        from unittest.mock import MagicMock
+        mgr = self.make_mgr()
+        cid = "deadbeef1234567890"
+
+        class ExitedContainer:
+            attrs = {"State": {"Status": "exited", "ExitCode": 1}}
+
+            def __init__(self):
+                self.removed = False
+
+            def reload(self):
+                return None
+
+            def logs(self, tail=300):
+                return b"overlay failure traceback\n"
+
+            def remove(self, force=True):
+                self.removed = True
+
+        cont = ExitedContainer()
+        mgr._docker_client.containers.by_id[cid] = cont
+        session = {"id": "ex1", "status": "exited", "containerId": cid}
+        mgr.sessions["ex1"] = session
+
+        await mgr._finalize_exited_container(session)
+        self.assertTrue(cont.removed, "exited container removed after log capture")
+        self.assertIn("overlay failure traceback", session.get("gameLogText", ""))
+        # Remove from fake docker registry: game_log still serves cached text.
+        del mgr._docker_client.containers.by_id[cid]
+        log_text = await mgr.game_log("ex1")
+        self.assertIn("overlay failure traceback", log_text)
+
+        # Running container must never be removed by helper.
+        running = MagicMock()
+        running.attrs = {"State": {"Status": "running"}}
+        mgr._docker_client.containers.by_id["livecid"] = running
+        mgr._sync_remove_container_if_stopped("livecid")
+        running.remove.assert_not_called()

@@ -625,6 +625,10 @@ async def internal_health():
         "udpPortRange": settings.get("udp_port_range") or None,
         "runtimeImage": settings.get("webrtc_runtime_image"),
         "runtimeImageState": manager.runtime_image_state,
+        "runtimeAutoRebuild": bool(settings.get("runtime_auto_rebuild")),
+        "gpuEnabled": bool(settings.get("gpu_enabled")),
+        "glMode": settings.get("gl_mode"),
+        "idleTimeoutSeconds": settings.get("idle_timeout_seconds"),
         "standaloneUi": bool(settings.get("standalone_ui", True)),
     }
 
@@ -673,6 +677,15 @@ async def internal_create_session(body: InternalCreateSessionBody):
             payload["existingSessionId"] = existing_id
         return JSONResponse(payload, status_code=exc.status_code)
     return session
+
+
+@internal_router.post("/runtime/rebuild")
+async def internal_rebuild_runtime():
+    try:
+        result = await app.state.manager.rebuild_runtime_image()
+        return {"result": result, "runtimeImageState": app.state.manager.runtime_image_state}
+    except SessionError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
 
 
 @internal_router.get("/sessions")
