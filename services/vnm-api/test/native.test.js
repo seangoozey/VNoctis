@@ -19,7 +19,7 @@ const ADMIN_ID = '11111111-1111-4111-8111-111111111111';
 const VIEWER_ID = '22222222-2222-4222-8222-222222222222';
 const VIEWER2_ID = '33333333-3333-4333-8333-333333333333';
 const SECRET = 'native-test-jwt-secret';
-const INTERNAL_SECRET = 'native-test-internal-secret-123456';
+const INTERNAL_SECRET = 'native-test-internal-secret-0123456789abcdef';
 
 function bearer(uid, role) {
   return { authorization: `Bearer ${jwt.sign({ userId: uid, username: uid.slice(0, 4), role }, SECRET)}` };
@@ -177,7 +177,7 @@ async function fixture(t, opts = {}) {
     await rm(root, { recursive: true, force: true });
   });
 
-  return { app, prisma, apiPort, gameId, windowsOnlyId, sessionsLive, createdPayloads, upstreamConns, root, gameDir, webBuilds };
+  return { app, prisma, apiPort, gameId, windowsOnlyId, sessionsLive, createdPayloads, upstreamConns, upstreamServer, root, gameDir, webBuilds };
 }
 
 async function mintTicket(basePort, sessionId, uid = VIEWER_ID, role = 'viewer') {
@@ -581,3 +581,217 @@ async function appGet(port, path, headers) {
   const res = await fetch(`http://127.0.0.1:${port}${path}`, { headers: headers || {} });
   return { status: res.status, json: await res.json().catch(() => ({})) };
 }
+
+
+test('M4 raw HTTP auth skip-path and admin path fuzzing never bypasses auth', async t => {
+  const http = (await import('node:http')).default;
+  const f = await fixture(t);
+  const vh = bearer(VIEWER_ID, 'viewer');
+  const raw = (method, rawPath, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: f.apiPort, method, path: rawPath, headers }, (res) => {
+      let body = '';
+      res.on('data', (c) => { if (body.length < 65536) body += c.toString('utf8'); });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.setTimeout(5000, () => req.destroy(new Error('raw request timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+
+  const created = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId }, vh);
+  const sid = created.json.id;
+
+  const nonSkipPaths = [
+    `/api/v1/native/sessions/${sid}/signal/`,
+    `/api/v1/native/sessions/${sid}/signal/extra`,
+    `/api/v1/native/sessions/${sid}/signal%2f`,
+    `/api/v1/native/sessions/${sid}/signal%2F`,
+    `/api/v1/native/sessions/${sid}/signal%252f`,
+    `/api/v1/native/sessions/${sid}%2fsignal`,
+    `/api/v1/native/sessions//${sid}/signal`,
+    `//api/v1/native/sessions/${sid}/signal`,
+    `/api/v1//native/sessions/${sid}/signal`,
+    `/api/v1/native/sessions/./${sid}/signal`,
+    `/api/v1/native/sessions/../sessions/${sid}/signal`,
+    `/api/v1/native/sessions/%2e%2e/sessions/${sid}/signal`,
+    `/api/v1/native/sessions/%252e%252e/sessions/${sid}/signal`,
+    `/api/v1/native/sessions/${sid}/./signal`,
+    `/api/v1/native/sessions/${sid}/SIGNAL`,
+    `/api/v1/native/sessions/${sid}/Signal`,
+    `/API/v1/native/sessions/${sid}/signal`,
+    `/api/v1/NATIVE/sessions/${sid}/signal`,
+    `/api/v1/native/sessions/${sid}/signal.`,
+    `/api/v1/native/sessions/${sid}/signal%5c`,
+    `/api/v1/native/sessions/abc/signal`,
+    `/api/v1/native/sessions/${sid}-extra-id-too-long-123456789012345678901234567890123456789012345678901234567890/signal`,
+    '/api/v1/native/sessions',
+    '/api/v1/native/status',
+    '/api/v1/native/admin/sessions',
+  ];
+  for (const p of nonSkipPaths) {
+    const r = await raw('GET', p);
+    assert.ok(![101, 200, 201, 403].includes(r.status), `Unauthenticated GET ${p} must not bypass Bearer: got ${r.status}`);
+    for (const m of ['POST', 'DELETE', 'OPTIONS']) {
+      const rm = await raw(m, p);
+      assert.ok(![101, 200, 201].includes(rm.status), `Unauthenticated ${m} ${p} must not bypass auth: got ${rm.status}`);
+    }
+  }
+
+  // Exact valid signal path without ticket or with ticket only in query string must be 401 (no upgrade).
+  assert.equal((await raw('GET', `/api/v1/native/sessions/${sid}/signal`)).status, 401);
+  const mint = await mintTicket(f.apiPort, sid);
+  assert.equal(mint.status, 200);
+  const viaQuery = await raw('GET', `/api/v1/native/sessions/${sid}/signal?ticket=${mint.data.ticket}`, {
+    'Sec-WebSocket-Protocol': 'vnm-native',
+  });
+  assert.equal(viaQuery.status, 401, 'Ticket in query string (no subprotocol ticket) must be rejected');
+
+  // Viewer attempts on admin routes with tricky encodings/slashes must never get 200/201.
+  const adminPaths = [
+    '/api/v1/native/admin/sessions',
+    '/api/v1/native/admin/sessions/',
+    '/api/v1/native/admin/sessions?all=true',
+    '/api/v1/native/admin/bench/runs',
+    '/api/v1/native/admin/bench/export/all',
+    '/api/v1/native/admin/bench/export.csv',
+    '/api/v1/native/%61dmin/sessions',
+    '/api/v1/native/admin%2fsessions',
+    '/api/v1/native/admin//sessions',
+    '/api/v1/native/admin/./sessions',
+    '/api/v1/native/ADMIN/sessions',
+    '/api/v1/NATIVE/admin/sessions',
+    `//api/v1/native/admin/sessions`,
+  ];
+  for (const p of adminPaths) {
+    for (const m of ['GET', 'POST']) {
+      const r = await raw(m, p, { Authorization: vh.authorization, 'Content-Type': 'application/json' });
+      assert.ok(![101, 200, 201].includes(r.status), `Viewer ${m} ${p} must not reach admin handler: got ${r.status}`);
+    }
+  }
+});
+
+test('M4 WS oversized message, pre-connect queue byte cap, and connect/disconnect churn clean up', async t => {
+  const net = (await import('node:net')).default;
+  const f = await fixture(t);
+  const vh = bearer(VIEWER_ID, 'viewer');
+
+  // 1. Oversized WS frame (>4 MiB maxPayload) closed with 1009 and bridge survives.
+  const c1 = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId }, vh);
+  const sid1 = c1.json.id;
+  const m1 = await mintTicket(f.apiPort, sid1);
+  const s1 = await wsConnect(f.apiPort, sid1, m1.data.ticket);
+  assert.equal(s1.result.opened, true);
+  const closedP = new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(-1), 8000);
+    s1.ws.once('close', (code) => { clearTimeout(timer); resolve(code); });
+  });
+  s1.ws.send('x'.repeat(5 * 1024 * 1024));
+  const closeCode = await closedP;
+  assert.ok(closeCode === 1009 || closeCode === 1006, `Expected oversized WS frame to be closed (1009/1006), got ${closeCode}`);
+  assert.ok(f.upstreamConns.every(c => c.received.every(m => m.length < 4_000_000)), 'Oversized message must never be forwarded upstream');
+  assert.equal((await appGet(f.apiPort, '/api/v1/native/sessions', vh)).status, 200, 'API healthy after oversized frame');
+
+  // 2. Pre-connect queue byte cap: blackhole TCP server accepts connections but never answers HTTP 101.
+  const blackholeConns = new Set();
+  const blackhole = net.createServer((sock) => {
+    blackholeConns.add(sock);
+    sock.on('close', () => blackholeConns.delete(sock));
+    sock.on('error', () => {});
+  });
+  await new Promise((resolve) => blackhole.listen(0, '127.0.0.1', resolve));
+  const bhPort = blackhole.address().port;
+  const prevUrl = f.app.nativeConfig.url;
+  f.app.nativeConfig.url = `http://127.0.0.1:${bhPort}`;
+  try {
+    const sid2 = sid1;
+    const m2 = await mintTicket(f.apiPort, sid2);
+    const s2 = await wsConnect(f.apiPort, sid2, m2.data.ticket);
+    assert.equal(s2.result.opened, true);
+    const close2P = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(-1), 8000);
+      s2.ws.once('close', (code) => { clearTimeout(timer); resolve(code); });
+    });
+    // Send >2 MiB aggregate before upstream finishes WS handshake -> bridge must close and abort up.
+    for (let i = 0; i < 8; i++) {
+      try { s2.ws.send('q'.repeat(400 * 1024)); } catch {}
+    }
+    const code2 = await close2P;
+    assert.ok(code2 === 1009 || code2 === 1011 || code2 === 1000, `Expected queue-limit close, got ${code2}`);
+    await new Promise(r => setTimeout(r, 500));
+    assert.equal(blackholeConns.size, 0, 'Upstream TCP sockets aborted when pre-connect queue cap trips');
+    try { s2.ws.terminate(); } catch {}
+  } finally {
+    f.app.nativeConfig.url = prevUrl;
+    for (const s of blackholeConns) { try { s.destroy(); } catch {} }
+    await new Promise(r => blackhole.close(r));
+  }
+
+  // 3. 100 rapid WS connect/disconnect cycles leave zero open upstream sockets.
+  const sid3 = sid1;
+  for (let i = 0; i < 100; i++) {
+    const m = await mintTicket(f.apiPort, sid3);
+    const ws = new WebSocket(`ws://127.0.0.1:${f.apiPort}/api/v1/native/sessions/${sid3}/signal`, ['vnm-native', `ticket.${m.data.ticket}`]);
+    await new Promise((resolve) => {
+      const done = () => { try { ws.close(); } catch {} resolve(); };
+      const t = setTimeout(() => { try { ws.terminate(); } catch {} resolve(); }, 2000);
+      ws.on('open', () => { clearTimeout(t); done(); });
+      ws.on('error', () => { clearTimeout(t); resolve(); });
+    });
+  }
+  await new Promise(r => setTimeout(r, 1200));
+  assert.equal(f.upstreamServer.clients.size, 0, 'No lingering upstream WebSocket connections after 100 connect/disconnect cycles');
+});
+
+test('M4 vnm-api startup fails closed when NATIVE_INTERNAL_TOKEN is missing or <32 chars with native enabled', async () => {
+  const { spawnSync } = await import('node:child_process');
+  for (const tok of ['', 'too-short-1234567890']) {
+    const r = spawnSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `process.env.VNM_NATIVE_ENABLED = 'true'; process.env.NATIVE_INTERNAL_TOKEN = ${JSON.stringify(tok)}; await import('./src/index.js');`,
+    ], { cwd: process.cwd(), env: { ...process.env, LOG_PATH: '', VNM_ADMIN_PASSWORD: 'm4-test-admin-password-123' }, timeout: 20000, encoding: 'utf8' });
+    assert.notEqual(r.status, 0, `Import with token "${tok}" should fail startup`);
+    assert.match((r.stderr || '') + (r.stdout || ''), /NATIVE_INTERNAL_TOKEN must be set to at least 32 characters/);
+  }
+});
+
+
+test('M4 exited/terminal session reconciliation removes patch staging bundles and clears tokens', async t => {
+  const { mkdirSync, writeFileSync, existsSync } = await import('node:fs');
+  const f = await fixture(t);
+  const vh = bearer(VIEWER_ID, 'viewer');
+  const mkStage = (tok) => {
+    const d = join(f.webBuilds, '.vnm-native-stage', tok);
+    mkdirSync(join(d, 'game'), { recursive: true });
+    writeFileSync(join(d, 'game', 'x.rpy'), 'x');
+    writeFileSync(join(d, '.manifest.json'), '{}');
+    return d;
+  };
+  const tok1 = 'd'.repeat(32);
+  const tok2 = 'e'.repeat(32);
+  const dir1 = mkStage(tok1);
+  const dir2 = mkStage(tok2);
+
+  // Row 1: DB says running, supervisor says exited -> transition must clean stage and null token.
+  await f.prisma.nativeSession.create({
+    data: { id: 'exited-live-row1', userId: VIEWER_ID, gameId: f.gameId, status: 'running', resolution: '1920x1080', gameFps: 30, bitrateMbps: 12, patchCount: 1, patchStageToken: tok1 },
+  });
+  f.sessionsLive.push({ id: 'exited-live-row1', userId: VIEWER_ID, gameId: f.gameId, status: 'exited' });
+
+  // Row 2: already exited in DB (e.g. from older code), leftover stage dir still on disk -> must clean too.
+  await f.prisma.nativeSession.create({
+    data: { id: 'exited-stale-row2', userId: VIEWER_ID, gameId: f.gameId, status: 'exited', resolution: '1920x1080', gameFps: 30, bitrateMbps: 12, patchCount: 1, patchStageToken: tok2 },
+  });
+
+  const res = await appGet(f.apiPort, '/api/v1/native/sessions', vh);
+  assert.equal(res.status, 200);
+  assert.equal(existsSync(dir1), false, 'staging dir for exited-transition row removed');
+  assert.equal(existsSync(dir2), false, 'leftover staging dir on already-exited row removed');
+  const r1 = await f.prisma.nativeSession.findUnique({ where: { id: 'exited-live-row1' } });
+  const r2 = await f.prisma.nativeSession.findUnique({ where: { id: 'exited-stale-row2' } });
+  assert.equal(r1.patchStageToken, null);
+  assert.equal(r2.patchStageToken, null);
+  assert.equal(r1.status, 'exited');
+  // Public payload never leaks patchStageToken even when null/non-null.
+  assert.ok(res.json.items.every(s => !('patchStageToken' in s)));
+});

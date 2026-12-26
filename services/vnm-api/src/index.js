@@ -5,7 +5,7 @@ import rateLimit from '@fastify/rate-limit';
 import fastifyWebsocket from '@fastify/websocket';
 import { PrismaClient } from '@prisma/client';
 import { execSync } from 'node:child_process';
-import { mkdirSync, accessSync, constants, readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs';
+import { mkdirSync, accessSync, constants, readFileSync, writeFileSync, existsSync, copyFileSync, chmodSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import pino from 'pino';
@@ -96,7 +96,13 @@ const fastify = Fastify({
   logger: {
     level: process.env.LOG_LEVEL || 'info',
     stream: pino.multistream(logStreams),
-    redact: ['req.headers.authorization', 'req.headers["sec-websocket-protocol"]', 'req.headers["x-vnm-native-token"]'],
+    redact: [
+      'req.headers.authorization',
+      'req.headers["sec-websocket-protocol"]',
+      'req.headers["x-vnm-native-token"]',
+      'req.headers.cookie',
+      'res.headers["set-cookie"]',
+    ],
   },
 });
 
@@ -123,6 +129,7 @@ let jwtSecret = process.env.VNM_JWT_SECRET;
 if (!jwtSecret) {
   if (existsSync(jwtSecretPath)) {
     jwtSecret = readFileSync(jwtSecretPath, 'utf-8').trim();
+    try { chmodSync(jwtSecretPath, 0o600); } catch { /* best effort on non-POSIX mounts */ }
   } else {
     jwtSecret = randomBytes(64).toString('hex');
     try {
@@ -215,6 +222,9 @@ fastify.decorate('nativeConfig', {
   url: process.env.VNM_NATIVE_URL || 'http://vnm-native:8080',
   internalToken: process.env.NATIVE_INTERNAL_TOKEN || '',
 });
+if (process.env.VNM_NATIVE_ENABLED === 'true' && (fastify.nativeConfig.internalToken || '').length < 32) {
+  throw new Error('NATIVE_INTERNAL_TOKEN must be set to at least 32 characters when VNM_NATIVE_ENABLED=true. Generate with: openssl rand -hex 32');
+}
 
 // ── API routes (all prefixed under /api/v1) ───────────────
 fastify.decorate('jobRunner', createJobRunner(fastify, {

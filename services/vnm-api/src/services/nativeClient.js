@@ -7,7 +7,7 @@ export function createNativeClient({ baseUrl, internalToken, fetchImpl, timeoutM
   const root = String(baseUrl || 'http://vnm-native:8080').replace(/\/+$/, '');
   const doFetch = fetchImpl || globalThis.fetch;
 
-  async function call(method, path, body) {
+  async function call(method, path, body, timeoutMsOverride) {
     const headers = {
       'X-VNM-Native-Token': internalToken || '',
       Accept: 'application/json',
@@ -20,7 +20,7 @@ export function createNativeClient({ baseUrl, internalToken, fetchImpl, timeoutM
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(timeoutMsOverride || timeoutMs),
       });
     } catch (err) {
       const wrapped = new Error('Native supervisor is unreachable.');
@@ -62,7 +62,9 @@ export function createNativeClient({ baseUrl, internalToken, fetchImpl, timeoutM
       return call('GET', `/internal/sessions/${encodeURIComponent(id)}`);
     },
     createSession(payload) {
-      return call('POST', '/internal/sessions', payload);
+      // Session creation can include a runtime image pull on a cold server; give it
+      // more headroom than simple status/stop calls (still bounded so requests never hang).
+      return call('POST', '/internal/sessions', payload, Math.max(timeoutMs, 120_000));
     },
     stopSession(id) {
       return call('POST', `/internal/sessions/${encodeURIComponent(id)}/stop`, {});
