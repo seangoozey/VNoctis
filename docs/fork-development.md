@@ -104,12 +104,13 @@ Before changing that checkout:
    directory-derived game identities and browser origin/account namespaces
    still determine automatic save/cache reuse. Renamed games need explicit
    mapping during save-backup restore. See [portable backups](save-sync.md#portable-save-backups).
-4. Update to this fork's tested `main` commit. Keep the existing deployment
-   invocation until its overrides have been compared. In the current server
-   setup that means continuing to use **both** `-f compose.yml` and
-   `-f compose.save-sync.yml`. Do not drop the latter just because its name is
-   historical. The unified build/image configuration replaces only the old
-   build overlay; retain any other local settings separately.
+4. Update to this fork's tested `main` commit. Standard deployments run from
+   `compose.yml` with settings in `.env` (`docker compose up -d`).
+   `compose.save-sync.yml` is a deprecated leftover from work that was already
+   merged — do not pass `-f compose.save-sync.yml` (delete the local file once
+   you are satisfied nothing references it). If the server still has other
+   deliberate local overrides, review and keep passing only those override
+   files via `-f`, retaining any custom volume, port, or permission settings.
 5. Build/pull the chosen images, recreate the services and verify users, library,
    save ownership/history, imports, animations, Jobs and storage behavior before
    treating the transition as complete. Keep the pre-transition data backup for
