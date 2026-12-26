@@ -88,7 +88,9 @@ VNM_NATIVE_IDLE_TIMEOUT_SECONDS=900
 
 ### Option A — published CI images (`main` / tags / manual dispatch)
 
-The Docker Images workflow builds `vnoctis-vnm-native` and `vnoctis-vnm-native-webrtc` alongside `vnm-api`/`vnm-builder`/`vnm-ui`:
+> **Repo CI status (verified 2026-12-25):** GitHub Actions is currently **disabled** on `seangoozey/VNoctis` (opening PR #5 triggered no workflow runs), so CI will not build or publish images unless Actions is enabled. Use Option B (source build on server) until then.
+
+The Docker Images workflow builds `vnoctis-vnm-native` and `vnoctis-vnm-native-webrtc` alongside `vnm-api`/`vnm-builder`/`vnm-ui` **when Actions is enabled**:
 - On **pull requests** targeting `main` it **builds but does not push** (`push: ${{ github.event_name != 'pull_request' }}`) — so `pr-<N>` tags are **not** published on GHCR. PR runs only verify that all five images compile.
 - On **`main` pushes** it publishes `latest` and `sha-<commit>`; on **version tags** `vX.Y.Z`; on **manual `workflow_dispatch` runs** on a branch it pushes `sha-<commit>` (not `latest`).
 - If you trigger a manual `workflow_dispatch` run on `feature/native-integration` and let it publish `sha-<commit>` images for all five services, you can point `.env` at that commit tag:
