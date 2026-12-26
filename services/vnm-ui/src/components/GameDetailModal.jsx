@@ -437,14 +437,13 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && (game?.nativeCapable !== false || activeNativeSession) && (
                     <button
                       onClick={activeNativeSession ? handleResumeNative : () => setShowNativeLaunch(true)}
-                      className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg transition-colors duration-200 text-sm inline-flex items-center gap-1.5"
+                      className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
                       title={activeNativeSession
                         ? 'Resume your running native session'
                         : `Stream native Linux game from server GPU (online only, uses server resources)${game.nativeStreamWarning ? ' — Windows-only plugin warning' : ''}`}
                       data-testid={activeNativeSession ? 'native-resume-btn' : 'native-launch-open'}
                     >
-                      <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="2.75" y="3.5" width="18.5" height="12.5" rx="2" /><path d="M8 20h8M12 16v4" strokeLinecap="round" /></svg>
-                      {activeNativeSession ? 'Resume' : 'Native'}
+                      {activeNativeSession ? '▶ Resume' : '▶ Native'}
                     </button>
                   )}
                   <button onClick={() => setShowSaveHistory(true)} className="px-4 py-2.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white font-medium rounded-lg transition-colors duration-200 text-sm"><span aria-hidden="true">💾 </span>Save history</button>

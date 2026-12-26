@@ -162,10 +162,7 @@ export default function NativeLaunchModal({ game, onClose }) {
       >
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h3 className="text-xl font-bold text-gray-900 dark:text-white inline-flex items-center gap-2">
-              <svg className="w-5 h-5 text-emerald-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="2.75" y="3.5" width="18.5" height="12.5" rx="2" /><path d="M8 20h8M12 16v4" strokeLinecap="round" /></svg>
-              Native Stream
-            </h3>
+            <h3 className="text-xl font-bold text-gray-900 dark:text-white">Native Stream</h3>
             <p className="text-sm text-gray-600 dark:text-gray-300 mt-0.5">Runs the Linux build on the server GPU and streams it to your browser.</p>
           </div>
           <button
