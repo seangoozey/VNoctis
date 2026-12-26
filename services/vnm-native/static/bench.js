@@ -196,7 +196,7 @@
     <main>
       <div id="bnPageNew">
         <div class="bn-card">
-          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.2</span>
+          <strong>New benchmark run</strong> <span class="bn-muted" style="font-size:11px;">bench UI b1.3</span>
           <div style="margin-top:10px; display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:10px 20px;">
             <div>
               <label style="display:flex; flex-direction:column; align-items:flex-start; gap:4px;">Environment preset
@@ -220,7 +220,8 @@
               <label style="display:flex; flex-direction:column; align-items:flex-start; gap:4px;">Scenario label
                 <input id="bnScenarioLabel" type="text" value="menu" style="width:100%;">
               </label>
-              <label><input type="checkbox" id="bnPauseScene" checked> Pause per session group to choose game scene</label>
+              <label><input type="checkbox" id="bnPauseScene" checked> Pause per session group to choose game scene</label><br>
+              <label title="Uses Ren'Py's built-in RENPY_SKIP_SPLASHSCREEN=1 to bypass splashscreen labels (e.g. AC content warning) straight to main menu. Never skips game 'start'."><input type="checkbox" id="bnSkipSplash" checked> Skip splash/content warning (straight to main menu)</label>
             </div>
             <div>
               <div style="font-size:12px; margin-bottom:4px;">Battery preset</div>
@@ -976,6 +977,7 @@
 
     const gameId = opts.gameId || document.getElementById('bnGameSelect').value;
     const pauseScene = opts.pauseScene !== undefined ? opts.pauseScene : document.getElementById('bnPauseScene').checked;
+    const skipSplash = opts.skipSplash !== undefined ? opts.skipSplash : document.getElementById('bnSkipSplash').checked;
     const baseScenario = opts.scenarioLabel || document.getElementById('bnScenarioLabel').value || 'scene';
     const wsPingCount = opts.wsPingCount || 20;
     const xTailCount = opts.xTailCount || 24;
@@ -1002,7 +1004,7 @@
           const tCreate = performance.now();
           session = await benchApi('/api/sessions', {
             method: 'POST',
-            body: JSON.stringify({ gameId, mode: 'webrtc', resolution: group.resolution, bitrateMbps: group.bitrateMbps, gameFps: group.gameFps }),
+            body: JSON.stringify({ gameId, mode: 'webrtc', resolution: group.resolution, bitrateMbps: group.bitrateMbps, gameFps: group.gameFps, skipSplash }),
           });
           runner.sessionId = session.id;
           setLiveStatus(`Waiting for game boot (group ${gi + 1}/${groups.length}, session ${session.id})…`, 'booting');
@@ -1124,7 +1126,7 @@
             status: caseStatus,
             error: caseErr,
             skipReason: null,
-            config: { resolution: group.resolution, renderMode, gameFps: group.gameFps, bitrateMbps: group.bitrateMbps },
+            config: { resolution: group.resolution, renderMode, gameFps: group.gameFps, bitrateMbps: group.bitrateMbps, skipSplash },
             probeConfig: { wsPingCount, wsPingTimeoutMs, xTailCount, xTailTimeoutMs, warmupSamples: 2 },
             metricMeta: { xTail: { metricKind }, wsPing: {} },
             rawMetrics: { wsPing: pingSamples, xTail: xtSamples },

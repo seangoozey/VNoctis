@@ -460,3 +460,24 @@ class SessionFpsAndPortPoolTests(unittest.IsolatedAsyncioTestCase):
                 env = mgr._docker().containers.last_kwargs["environment"]
                 self.assertEqual(env["VNM_BENCH_TEST_LAG_MS"], "150")
                 self.assertEqual(env["VNM_BENCH_TEST_DROP_PCT"], "40")
+
+    async def test_skip_splash_sets_renpy_env_only_when_requested(self):
+        mgr = SessionManager(base_settings(), docker_client=FakeDocker())
+        mgr.seed_status["ac"] = {"status": "ready", "detail": "ok"}
+
+        async def noop_monitor(self, sid):
+            return None
+
+        with patch("sessions.Path") as mock_path, patch("os.makedirs"), patch("os.chown"), patch.object(
+            SessionManager, "_monitor_session", new=noop_monitor
+        ):
+            mock_path.return_value.__truediv__.return_value = mock_path.return_value
+            s_off = await mgr.create_session("ac")
+            env_off = mgr._docker().containers.last_kwargs["environment"]
+            self.assertFalse(s_off["skipSplash"])
+            self.assertNotIn("RENPY_SKIP_SPLASHSCREEN", env_off)
+
+            s_on = await mgr.create_session("ac", skip_splash=True)
+            env_on = mgr._docker().containers.last_kwargs["environment"]
+            self.assertTrue(s_on["skipSplash"])
+            self.assertEqual(env_on["RENPY_SKIP_SPLASHSCREEN"], "1")

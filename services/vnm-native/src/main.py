@@ -108,6 +108,7 @@ class CreateSessionBody(BaseModel):
     mode: str | None = None
     bitrateMbps: float | None = None
     gameFps: int | None = None
+    skipSplash: bool | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -182,7 +183,8 @@ async def sessions(_=Depends(require_auth)):
 async def create_session(body: CreateSessionBody, _=Depends(require_auth)):
     try:
         session = await app.state.manager.create_session(
-            body.gameId, body.resolution, body.mode, body.bitrateMbps, game_fps=body.gameFps
+            body.gameId, body.resolution, body.mode, body.bitrateMbps, game_fps=body.gameFps,
+            skip_splash=body.skipSplash,
         )
     except SessionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

@@ -309,6 +309,7 @@ class SessionManager:
             "mode": session.get("mode", "vnc"),
             "bitrateMbps": session.get("bitrateMbps"),
             "gameFps": session.get("gameFps"),
+            "skipSplash": bool(session.get("skipSplash", False)),
             "hostUdpPort": session.get("hostUdpPort"),
             "advertiseIp": session.get("advertiseIp"),
             "containerLogTail": session.get("containerLogTail"),
@@ -401,6 +402,7 @@ class SessionManager:
         mode: str | None = None,
         bitrate_mbps: float | None = None,
         game_fps: int | float | None = None,
+        skip_splash: bool | None = None,
     ) -> dict:
         entry = next((g for g in self.catalog if g["id"] == game_id), None)
         if entry is None:
@@ -511,6 +513,10 @@ class SessionManager:
                         container_env["NVIDIA_DRIVER_CAPABILITIES"] = self.settings.get(
                             "nvidia_driver_capabilities", "compute,utility,graphics"
                         )
+                if skip_splash:
+                    # Ren'Py built-in skip for the 'splashscreen' label (logos/content warning)
+                    # before main menu; game 'start' label is never skipped.
+                    container_env["RENPY_SKIP_SPLASHSCREEN"] = "1"
                 run_kwargs = dict(
                     image=image,
                     detach=True,
@@ -599,6 +605,7 @@ class SessionManager:
                 "mode": mode,
                 "bitrateMbps": round(bitrate_bps / 1_000_000, 2),
                 "gameFps": game_fps_used,
+                "skipSplash": bool(skip_splash),
                 "hostUdpPort": allocated_host_port,
                 "signalToken": signal_token,
             }
