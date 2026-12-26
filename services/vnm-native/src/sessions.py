@@ -60,6 +60,7 @@ class SessionManager:
         self._lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self.runtime_image_state = {"status": "unknown", "error": None}
+        self._runtime_image_lock = asyncio.Lock()
 
     # ── Docker sync helpers (always called via asyncio.to_thread) ──
 
@@ -196,27 +197,106 @@ class SessionManager:
             self.seed_status[entry["id"]] = {"status": "pending", "detail": "Queued for staging"}
         for entry in self.catalog:
             asyncio.create_task(self._seed_game(entry))
-        if self.settings.get("auto_pull_runtime") and self.settings.get("default_mode", "webrtc") == "webrtc":
-            asyncio.create_task(self._pull_runtime_image_bg())
+        if self.settings.get("default_mode", "webrtc") == "webrtc" and (
+            self.settings.get("auto_pull_runtime") or self.settings.get("auto_build_runtime")
+        ):
+            asyncio.create_task(self.ensure_runtime_image(background=True))
 
-    async def _pull_runtime_image_bg(self) -> None:
+    async def ensure_runtime_image(self, background: bool = False) -> str:
+        """Ensure WebRTC game runtime image exists locally: present -> pull -> source build.
+
+        Shared asyncio.Lock coalesces concurrent callers (startup task + user launches)
+        so only one pull/build runs at a time. Never raises when background=True; records
+        runtime_image_state instead. Returns 'present' | 'pulled' | 'built' | 'disabled' | 'error'.
+        """
         image = self.settings.get("webrtc_runtime_image", "vnm-native-webrtc:local")
-        self.runtime_image_state = {"status": "pulling", "error": None}
-        def _pull():
-            client = self._docker()
+        auto_pull = bool(self.settings.get("auto_pull_runtime"))
+        auto_build = bool(self.settings.get("auto_build_runtime", True))
+        build_ctx = (self.settings.get("runtime_build_context") or "/opt/webrtc-runtime-src").rstrip("/")
+        lock = getattr(self, "_runtime_image_lock", None)
+        if lock is None:
+            self._runtime_image_lock = asyncio.Lock()
+            lock = self._runtime_image_lock
+
+        def _present(client) -> bool:
             try:
                 client.images.get(image)
-                return "present"
+                return True
             except Exception:
-                client.images.pull(image)
-                return "pulled"
+                return False
+
+        def _build(client):
+            return client.images.build(
+                path=build_ctx, tag=image, rm=True, pull=False, timeout=1800,
+                labels={"vnm.native.runtime": "webrtc"},
+            )
+
         try:
-            result = await asyncio.to_thread(_pull)
-            self.runtime_image_state = {"status": "ready", "error": None, "result": result}
-            logger.info("WebRTC runtime image ready (%s): %s", image, result)
+            client = self._docker()
+            if await asyncio.to_thread(_present, client):
+                self.runtime_image_state = {"status": "ready", "error": None, "result": "present"}
+                return "present"
+            if background and not (auto_pull or auto_build):
+                return "disabled"
+            async with lock:
+                if await asyncio.to_thread(_present, client):
+                    self.runtime_image_state = {"status": "ready", "error": None, "result": "present"}
+                    return "present"
+
+                pull_err = None
+                if auto_pull:
+                    self.runtime_image_state = {"status": "pulling", "error": None}
+                    try:
+                        await asyncio.to_thread(client.images.pull, image)
+                        self.runtime_image_state = {"status": "ready", "error": None, "result": "pulled"}
+                        logger.info("WebRTC runtime image pulled: %s", image)
+                        return "pulled"
+                    except Exception as exc:
+                        pull_err = str(exc)[:240]
+                        logger.info("Runtime image pull failed for %s (%s); trying source build if available.", image, pull_err)
+
+                if auto_build:
+                    has_dockerfile = Path(build_ctx, "Dockerfile").is_file()
+                    if has_dockerfile:
+                        self.runtime_image_state = {"status": "building", "error": None}
+                        logger.info("Building WebRTC runtime image %s from %s ...", image, build_ctx)
+                        await asyncio.to_thread(_build, client)
+                        if not await asyncio.to_thread(_present, client):
+                            raise RuntimeError(f"Build finished but Docker does not list image {image}.")
+                        self.runtime_image_state = {"status": "ready", "error": None, "result": "built"}
+                        logger.info("WebRTC runtime image built locally: %s", image)
+                        return "built"
+                    logger.info("Runtime build context Dockerfile not found at %s/Dockerfile; skipping auto-build.", build_ctx)
+
+                reasons = []
+                if pull_err:
+                    reasons.append(f"pull failed: {pull_err}")
+                if auto_build and not Path(build_ctx, "Dockerfile").is_file():
+                    reasons.append(f"no Dockerfile at {build_ctx}/Dockerfile (mount ./services/vnm-native/webrtc-runtime into supervisor or build manually)")
+                if not auto_pull and not auto_build:
+                    reasons.append("auto-pull and auto-build are disabled")
+                detail = (" (" + "; ".join(reasons) + ") ") if reasons else " "
+                raise SessionError(
+                    f"Game runtime image '{image}' is not built/present on this server and automatic provisioning did not succeed{detail}"
+                    f"Build it on the server checkout with: docker build -t {image} ./services/vnm-native/webrtc-runtime "
+                    "or set VNM_NATIVE_WEBRTC_IMAGE in .env to an existing local runtime image tag. "
+                    "Note: VNM_NATIVE_IMAGE / the supervisor image is NOT the game runtime image.",
+                    status_code=500,
+                )
+        except SessionError as exc:
+            self.runtime_image_state = {"status": "error", "error": str(exc)[:400]}
+            raise
         except Exception as exc:
             self.runtime_image_state = {"status": "error", "error": str(exc)[:400]}
-            logger.warning("Could not pre-pull runtime image %s: %s", image, exc)
+            logger.warning("Could not provision runtime image %s: %s", image, exc)
+            if background:
+                return "error"
+            raise SessionError(
+                f"Automatic provisioning (pull/build) of game runtime image '{image}' failed: {str(exc)[:300]}. "
+                f"You can build it manually on the server checkout with: docker build -t {image} ./services/vnm-native/webrtc-runtime "
+                "(or set VNM_NATIVE_WEBRTC_IMAGE in .env to an existing local runtime image tag).",
+                status_code=500,
+            ) from exc
 
     def _build_catalog(self) -> None:
         entries: list[dict] = []
@@ -455,6 +535,11 @@ class SessionManager:
         except (TypeError, ValueError):
             fps_raw = int(self.settings.get("game_fps", 30))
         game_fps_used = max(15, min(60, fps_raw))
+
+        if mode == "webrtc":
+            # Runs BEFORE self._lock so a multi-minute runtime build/pull never blocks
+            # session listing or stop. ensure_runtime_image coalesces via its own lock.
+            await self.ensure_runtime_image(background=False)
 
         async with self._lock:
             user_id_check = external_user_id or "local-user"

@@ -110,11 +110,30 @@ class FakeContainers:
 class FakeImages:
     def __init__(self):
         self.missing = set()
+        self.pull_fails = set()
+        self.pulled_calls = []
+        self.build_calls = []
+        self.build_delay_s = 0.0
 
     def get(self, name):
         if name in self.missing:
             raise RuntimeError("image not found")
         return {"id": f"sha256:{name}"}
+
+    def pull(self, image):
+        self.pulled_calls.append(image)
+        if image in self.pull_fails:
+            raise RuntimeError("pull access denied (simulated)")
+        self.missing.discard(image)
+        return {"status": "pulled"}
+
+    def build(self, path=None, tag=None, **kwargs):
+        import time
+        if self.build_delay_s:
+            time.sleep(self.build_delay_s)
+        self.build_calls.append((path, tag, kwargs.get("timeout")))
+        self.missing.discard(tag)
+        return ({"id": f"sha256:{tag}"}, iter([{"stream": "Successfully built"}]))
 
 
 class FakeDocker:
@@ -150,8 +169,11 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ctx.exception.status_code, 409)
 
     async def test_missing_runtime_image_gives_actionable_error(self):
-        mgr = self.make_manager(VNM_NATIVE_MAX_SESSIONS="5")
-        mgr.docker_client = mgr._docker_client
+        mgr = self.make_manager(
+            VNM_NATIVE_MAX_SESSIONS="5",
+            VNM_NATIVE_AUTO_PULL_RUNTIME="0",
+            VNM_NATIVE_AUTO_BUILD_RUNTIME="0",
+        )
         mgr._docker_client.images.missing.add(mgr.settings["webrtc_runtime_image"])
 
         async def noop_monitor(self, sid):
@@ -169,6 +191,54 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("VNM_NATIVE_WEBRTC_IMAGE", str(ctx.exception))
             # Container must NOT be created or pushed to daemon when image missing.
             self.assertIsNone(getattr(mgr._docker_client.containers, "last_kwargs", None))
+
+    async def test_missing_runtime_image_pull_fail_falls_back_to_source_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            mgr = self.make_manager(
+                VNM_NATIVE_MAX_SESSIONS="5",
+                VNM_NATIVE_AUTO_PULL_RUNTIME="1",
+                VNM_NATIVE_AUTO_BUILD_RUNTIME="1",
+                VNM_NATIVE_RUNTIME_BUILD_CONTEXT=tmp,
+            )
+            image = mgr.settings["webrtc_runtime_image"]
+            mgr._docker_client.images.missing.add(image)
+            mgr._docker_client.images.pull_fails.add(image)
+
+            async def noop_monitor(self, sid):
+                return None
+
+            with patch("os.makedirs"), patch("os.chown"), patch.object(
+                SessionManager, "_monitor_session", new=noop_monitor
+            ):
+                s = await mgr.create_session("ac", mode="webrtc")
+            self.assertEqual(s["status"], "starting")
+            self.assertEqual(mgr._docker_client.images.pulled_calls, [image])
+            self.assertEqual(len(mgr._docker_client.images.build_calls), 1)
+            self.assertEqual(mgr._docker_client.images.build_calls[0][0], tmp)
+            self.assertEqual(mgr._docker_client.images.build_calls[0][2], 1800)
+            self.assertEqual(mgr.runtime_image_state["result"], "built")
+
+    async def test_ensure_runtime_image_concurrent_builds_coalesce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            mgr = self.make_manager(
+                VNM_NATIVE_AUTO_PULL_RUNTIME="0",
+                VNM_NATIVE_AUTO_BUILD_RUNTIME="1",
+                VNM_NATIVE_RUNTIME_BUILD_CONTEXT=tmp,
+            )
+            image = mgr.settings["webrtc_runtime_image"]
+            mgr._docker_client.images.missing.add(image)
+            mgr._docker_client.images.build_delay_s = 0.05
+
+            results = await asyncio.gather(*(mgr.ensure_runtime_image() for _ in range(6)))
+            self.assertEqual(results.count("built"), 1, results)
+            self.assertTrue(all(r in ("built", "present") for r in results), results)
+            self.assertEqual(len(mgr._docker_client.images.build_calls), 1)
+            # Subsequent calls after image exists do zero extra work.
+            again = await mgr.ensure_runtime_image()
+            self.assertEqual(again, "present")
+            self.assertEqual(len(mgr._docker_client.images.build_calls), 1)
 
     async def test_bitrate_applies_per_session_env(self):
         mgr = self.make_manager(VNM_NATIVE_MAX_SESSIONS="5")
