@@ -23,6 +23,7 @@ import time
 
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.websockets import WebSocketState
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 import websockets
@@ -380,7 +381,7 @@ async def bench_export_run_csv(run_id: str, _=Depends(require_auth)):
 @app.post("/api/sessions/{session_id}/stop")
 @app.delete("/api/sessions/{session_id}")
 async def stop_session(session_id: str, _=Depends(require_auth)):
-    stopped = await app.state.manager.stop_session(session_id)
+    stopped = await app.state.manager.stop_session(session_id, reason="user")
     if not stopped:
         raise HTTPException(status_code=404, detail="Session not found.")
     return {"status": "stopped"}
@@ -438,6 +439,32 @@ async def _get_public_ip() -> str | None:
     return valid
 
 
+_WS_REASONS = {
+    "takeover": (4420, "Session opened on another device"),
+    "admin": (4423, "Session ended by an administrator"),
+    "idle": (4424, "Session ended after inactivity"),
+    "user": (4425, "Session ended"),
+}
+
+
+def _safe_ws_close_code(code: int | None, fallback: int = 1000) -> int:
+    """Only allow wire-valid close codes (never reserved 1005/1006/1015)."""
+    if code in (1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011):
+        return int(code)
+    if isinstance(code, int) and 3000 <= code <= 4999:
+        return code
+    return fallback
+
+
+def _upstream_close_info(upstream) -> tuple[int, str]:
+    proto = getattr(upstream, "protocol", None)
+    code = getattr(upstream, "close_code", None) or getattr(proto, "close_code", None) or 1000
+    reason = getattr(upstream, "close_reason", None) or getattr(proto, "close_reason", None) or ""
+    code = _safe_ws_close_code(code, 1011 if code not in (None, 1005) else 1000)
+    reason_bytes = str(reason).encode("utf-8")[:120]
+    return code, reason_bytes.decode("utf-8", errors="ignore")
+
+
 async def _run_webrtc_proxy(websocket: WebSocket, session_id: str, dual_candidates: bool) -> None:
     manager: SessionManager = app.state.manager
     session = manager.sessions.get(session_id)
@@ -477,47 +504,82 @@ async def _run_webrtc_proxy(websocket: WebSocket, session_id: str, dual_candidat
         session["advertiseIp"] = adv_ip
     session["lanCandidateIp"] = valid_ipv4_literal(lan_ip, allow_loopback=False) or None
 
+    upstream_close: dict = {"code": None, "reason": ""}
+    browser_close: dict = {"code": 1000}
+    peer_closed = False
+
+    async def _end_peer(reason: str) -> None:
+        nonlocal peer_closed
+        code, close_text = _WS_REASONS.get(reason, _WS_REASONS["user"])
+        upstream_close["code"] = code
+        upstream_close["reason"] = close_text
+        peer_closed = True
+        with suppress(Exception):
+            if websocket.client_state == WebSocketState.CONNECTED:
+                await asyncio.wait_for(websocket.send_text(json.dumps({"type": "session-ended", "reason": reason})), timeout=1.5)
+        with suppress(Exception):
+            await asyncio.wait_for(websocket.close(code=code, reason=close_text), timeout=2)
+        with suppress(Exception):
+            await asyncio.wait_for(upstream.close(code=code, reason=close_text), timeout=2)
+
+    callbacks = session.setdefault("_end_callbacks", set())
+    callbacks.add(_end_peer)
+
     async def browser_to_upstream():
-        while True:
-            event = await websocket.receive()
-            if event.get("type") == "websocket.disconnect":
-                break
-            if event.get("text") is not None:
-                text = event["text"]
-                try:
-                    msg = json.loads(text)
-                    if msg.get("type") == "offer" and msg.get("sdp"):
-                        msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], None, strip_mdns=True)
-                        text = json.dumps(msg)
-                except ValueError:
-                    pass
-                await upstream.send(text)
+        try:
+            while True:
+                event = await websocket.receive()
+                if event.get("type") == "websocket.disconnect":
+                    browser_close["code"] = _safe_ws_close_code(event.get("code"), 1000)
+                    break
+                if event.get("text") is not None:
+                    text = event["text"]
+                    try:
+                        msg = json.loads(text)
+                        if msg.get("type") == "offer" and msg.get("sdp"):
+                            msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], None, strip_mdns=True)
+                            text = json.dumps(msg)
+                    except ValueError:
+                        pass
+                    await upstream.send(text)
+        except Exception:
+            pass
 
     async def upstream_to_browser():
-        async for message in upstream:
-            if isinstance(message, bytes):
-                await websocket.send_bytes(message)
-            else:
-                try:
-                    msg = json.loads(message)
-                    if msg.get("type") == "answer" and msg.get("sdp") and session.get("hostUdpPort"):
-                        if dual_candidates:
-                            rewritten = rewrite_sdp_dual_candidates(
-                                msg["sdp"], session["hostUdpPort"], lan_ip=lan_ip or None, wan_ip=wan_ip or None
-                            )
-                            if not rewritten and not adv_ip:
-                                logger.warning(
-                                    "No valid LAN/WAN IPv4 candidate available for session %s; answer has no host candidates. Set VNM_NATIVE_LAN_IP.",
-                                    session_id,
+        # websockets' async-for re-raises ConnectionClosed for non-1000 close codes
+        # (e.g. 4420 takeover) — catch it so we can forward the exact close code.
+        try:
+            async for message in upstream:
+                if isinstance(message, bytes):
+                    await websocket.send_bytes(message)
+                else:
+                    try:
+                        msg = json.loads(message)
+                        if msg.get("type") == "answer" and msg.get("sdp") and session.get("hostUdpPort"):
+                            if dual_candidates:
+                                rewritten = rewrite_sdp_dual_candidates(
+                                    msg["sdp"], session["hostUdpPort"], lan_ip=lan_ip or None, wan_ip=wan_ip or None
                                 )
-                            msg["sdp"] = rewritten or rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"], advertise_ip=adv_ip)
-                            msg["wanAvailable"] = bool(wan_ip)
-                        else:
-                            msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"], advertise_ip=adv_ip)
-                        message = json.dumps(msg)
-                except ValueError:
-                    pass
-                await websocket.send_text(message)
+                                if not rewritten and not adv_ip:
+                                    logger.warning(
+                                        "No valid LAN/WAN IPv4 candidate available for session %s; answer has no host candidates. Set VNM_NATIVE_LAN_IP.",
+                                        session_id,
+                                    )
+                                msg["sdp"] = rewritten or rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"], advertise_ip=adv_ip)
+                                msg["wanAvailable"] = bool(wan_ip)
+                            else:
+                                msg["sdp"] = rewrite_sdp_for_loopback(msg["sdp"], session["hostUdpPort"], advertise_ip=adv_ip)
+                            message = json.dumps(msg)
+                    except ValueError:
+                        pass
+                    await websocket.send_text(message)
+        except Exception:
+            pass
+        finally:
+            if not peer_closed:
+                code, reason = _upstream_close_info(upstream)
+                upstream_close["code"] = code
+                upstream_close["reason"] = reason
 
     pump_browser: asyncio.Task | None = None
     pump_upstream: asyncio.Task | None = None
@@ -536,6 +598,7 @@ async def _run_webrtc_proxy(websocket: WebSocket, session_id: str, dual_candidat
     finally:
         session["activeStreams"] = max(0, session["activeStreams"] - 1)
         session["lastViewerAt"] = time.time()
+        callbacks.discard(_end_peer)
         # Ensure cancelled pump tasks actually finish before releasing sockets (no FD/task leaks).
         for t in (pump_browser, pump_upstream):
             if t is not None and not t.done():
@@ -544,10 +607,17 @@ async def _run_webrtc_proxy(websocket: WebSocket, session_id: str, dual_candidat
             if t is not None:
                 with suppress(Exception, asyncio.CancelledError):
                     await t
-        with suppress(Exception):
-            await asyncio.wait_for(upstream.close(), timeout=5)
-        with suppress(Exception):
-            await asyncio.wait_for(websocket.close(), timeout=5)
+        if not peer_closed:
+            with suppress(Exception):
+                await asyncio.wait_for(upstream.close(code=_safe_ws_close_code(browser_close.get("code"), 1000), reason=""), timeout=5)
+        else:
+            with suppress(Exception):
+                await asyncio.wait_for(upstream.close(), timeout=5)
+        if not peer_closed and getattr(websocket, "client_state", None) == WebSocketState.CONNECTED:
+            code = upstream_close.get("code") or 1000
+            reason = str(upstream_close.get("reason") or "")
+            with suppress(Exception):
+                await asyncio.wait_for(websocket.close(code=_safe_ws_close_code(code, 1011), reason=reason), timeout=5)
 
 
 # ── Legacy standalone WebRTC signaling WS (disabled when standalone_ui=False) ──
@@ -695,16 +765,23 @@ async def internal_list_sessions():
 
 @internal_router.get("/sessions/{session_id}")
 async def internal_get_session(session_id: str):
-    session = await app.state.manager.get_session(session_id)
+    manager = app.state.manager
+    session = await manager.get_session(session_id)
     if not session:
+        recent_fn = getattr(manager, "recent_stop", None)
+        recent = recent_fn(session_id) if recent_fn else None
+        if recent:
+            return recent
         raise HTTPException(status_code=404, detail="Session not found.")
     return session
 
 
 @internal_router.post("/sessions/{session_id}/stop")
 @internal_router.delete("/sessions/{session_id}")
-async def internal_stop_session(session_id: str):
-    stopped = await app.state.manager.stop_session(session_id)
+async def internal_stop_session(session_id: str, reason: str = "user"):
+    if reason not in ("user", "admin", "idle"):
+        reason = "user"
+    stopped = await app.state.manager.stop_session(session_id, reason=reason)
     if not stopped:
         raise HTTPException(status_code=404, detail="Session not found.")
     return {"status": "stopped"}

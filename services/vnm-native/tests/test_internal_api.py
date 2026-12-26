@@ -215,7 +215,7 @@ class InternalApiTests(unittest.TestCase):
                 outer.created_calls.append((game_id, resolution, mode, bitrate_mbps, kwargs))
                 return {"id": "s-new-1", "gameId": game_id, "userId": kwargs.get("external_user_id"), "status": "starting"}
 
-            async def stop_session(self, sid):
+            async def stop_session(self, sid, reason="user"):
                 outer.stopped_ids.append(sid)
                 return sid == "running-1"
 

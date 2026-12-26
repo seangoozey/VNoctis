@@ -63,6 +63,9 @@ class SessionManager:
         self._stop_event = asyncio.Event()
         self.runtime_image_state = {"status": "unknown", "error": None}
         self._runtime_image_lock = asyncio.Lock()
+        # Recent stop reasons retained briefly so GET-by-id can explain idle stops
+        # even after the live session entry has been removed from self.sessions.
+        self._recent_stops: dict[str, dict] = {}
 
     # ── Docker sync helpers (always called via asyncio.to_thread) ──
 
@@ -487,6 +490,7 @@ class SessionManager:
             "title": session["title"],
             "userId": session["userId"],
             "status": session["status"],
+            "stopReason": session.get("stopReason"),
             "error": session.get("error"),
             "gameExitCode": session.get("gameExitCode"),
             "createdAt": session["createdAt"],
@@ -973,13 +977,37 @@ class SessionManager:
             await asyncio.to_thread(self._sync_remove_container_if_stopped, cid)
         session["_containerRemoved"] = True
 
-    async def stop_session(self, session_id: str) -> bool:
+    def recent_stop(self, session_id: str) -> dict | None:
+        info = self._recent_stops.get(session_id)
+        if not info:
+            return None
+        if time.time() - info.get("at", 0) > 3600:
+            self._recent_stops.pop(session_id, None)
+            return None
+        return {"id": session_id, "status": "stopped", "stopReason": info.get("reason")}
+
+    async def stop_session(self, session_id: str, reason: str = "user") -> bool:
         session = self.sessions.get(session_id)
         if not session:
             return False
+        if reason not in ("user", "admin", "idle"):
+            reason = "user"
+        session["stopReason"] = reason
+        # Notify attached signaling bridges BEFORE stopping the container so the
+        # browser receives an explicit end reason instead of an abrupt socket drop.
+        for cb in list(session.get("_end_callbacks") or []):
+            try:
+                await asyncio.wait_for(cb(reason), timeout=2)
+            except Exception:
+                pass
         session["status"] = "stopping"
         await asyncio.to_thread(self._sync_stop_container, session["containerId"])
         session["status"] = "stopped"
+        now = time.time()
+        self._recent_stops[session_id] = {"reason": reason, "at": now}
+        if len(self._recent_stops) > 500:
+            for k in [k for k, v in self._recent_stops.items() if now - v.get("at", 0) > 3600][:100]:
+                self._recent_stops.pop(k, None)
         self.sessions.pop(session_id, None)
         return True
 
@@ -1010,7 +1038,7 @@ class SessionManager:
             if session["activeStreams"] > 0:
                 continue
             if current - session["lastViewerAt"] >= self.settings["idle_timeout_seconds"]:
-                if await self.stop_session(session["id"]):
+                if await self.stop_session(session["id"], reason="idle"):
                     reaped.append(session["id"])
         return reaped
 

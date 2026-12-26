@@ -1031,11 +1031,16 @@ class NativeSession:
         await ws.prepare(request)
         send_lock = asyncio.Lock()
 
-        # Single-peer policy: closing a new player replaces any stale capture session.
+        # Single-peer policy: a new player replaces the previous capture session.
+        # Tell the previous browser explicitly (message + close code 4420) so it
+        # shows a "logged in on another device" notice instead of a generic drop.
         if self.active_peer is not None:
             prev = self.active_peer
             try:
-                await prev["ws"].close()
+                if not prev["ws"].closed:
+                    await prev["ws"].send_str(json.dumps({"type": "session-takeover"}))
+                    await asyncio.sleep(0.15)
+                    await prev["ws"].close(code=4420, message=b"Session opened on another device")
             except Exception:
                 pass
             try:

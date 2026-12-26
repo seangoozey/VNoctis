@@ -108,13 +108,13 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
 
   // Check whether native container streaming is enabled and permitted for this user.
   useEffect(() => {
-    if (!gameId || game?.nativeCapable === false) { setNativeStatus(null); return; }
+    if (!gameId) { setNativeStatus(null); return; }
     let active = true;
     api.get('/native/status')
       .then((d) => { if (active) setNativeStatus(d); })
       .catch(() => { if (active) setNativeStatus({ enabled: false }); });
     return () => { active = false; };
-  }, [gameId, game?.nativeCapable]);
+  }, [gameId]);
 
   // Look up the user's live native session for this game so launcher can offer direct Resume.
   useEffect(() => {
@@ -423,6 +423,25 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                       {metaBadge.label}
                     </span>
                   )}
+                  {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && game?.nativeCapable === true && (
+                    <span
+                      className="px-3 py-1 rounded-full text-xs font-medium bg-emerald-700/80 text-emerald-50"
+                      title={game.nativeStreamWarning
+                        ? 'Playable via Native Linux stream on server. Contains Windows-only native plugins; behavior may differ.'
+                        : 'Playable via Native Linux stream on the server (separate saves from web play)'}
+                      data-testid="modal-native-capable-tag"
+                    >
+                      Native{game.nativeStreamWarning ? ' ⚠' : ''}
+                    </span>
+                  )}
+                  {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && activeNativeSession && (
+                    <span
+                      className="px-3 py-1 rounded-full text-xs font-medium bg-emerald-600 text-white"
+                      data-testid="modal-native-running-badge"
+                    >
+                      ● Native session running
+                    </span>
+                  )}
                 </div>
 
                 {game.patchRevision !== game.builtPatchRevision && <p className="mb-3 text-sm text-amber-700 dark:text-amber-300">Patch configuration changed. Rebuild to apply it.</p>}
@@ -430,6 +449,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 <div className="flex flex-wrap gap-3 mb-6">
                   <button
                     onClick={handlePlay}
+                    title={activeNativeSession ? 'Web play runs in this browser with separate saves; your native session keeps running on the server' : undefined}
                     className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
                   >
                     {isBuilt ? '▶ Play' : '▶ Build & Play'}

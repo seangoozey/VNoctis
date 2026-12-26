@@ -308,6 +308,7 @@ model NativeSession {
   updatedAt    DateTime  @updatedAt
   lastViewerAt DateTime?
   stoppedAt    DateTime?
+  stopReason   String?
 
   @@index([userId, createdAt])
   @@index([userId, gameId, status])

@@ -871,3 +871,67 @@ test('Young starting rows keep patch bundle during reconcile; old unregistered r
   assert.equal(fresh.patchStageToken, null);
   await assert.rejects(() => access(dir));
 });
+
+test('Stop reasons persisted and labeled, and revoked capability blocks signal-ticket and live WS upgrade', async t => {
+  const f = await fixture(t);
+  const ah = bearer(ADMIN_ID, 'admin');
+  const vh = bearer(VIEWER_ID, 'viewer');
+
+  const launch = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId }, vh);
+  assert.equal(launch.status, 201);
+  const sid = launch.json.id;
+
+  // Mint ticket while allowed, then revoke nativeStreamAllowed BEFORE using it:
+  // preHandler must reject the WS handshake with HTTP 403 (not attach to container).
+  const minted = await appPost(f.apiPort, `/api/v1/native/sessions/${sid}/signal-ticket`, {}, vh);
+  assert.equal(minted.status, 200);
+  await f.prisma.user.update({ where: { id: VIEWER_ID }, data: { nativeStreamAllowed: false } });
+  assert.equal((await appPost(f.apiPort, `/api/v1/native/sessions/${sid}/signal-ticket`, {}, vh)).status, 403);
+  const rejected = await wsConnect(f.apiPort, sid, minted.json.ticket);
+  assert.equal(rejected.result.opened, false);
+  assert.equal(rejected.result.httpStatus, 403);
+
+  // Admins keep native access even when nativeStreamAllowed is false on their row.
+  await f.prisma.user.update({ where: { id: ADMIN_ID }, data: { nativeStreamAllowed: false } });
+  const ownLaunch = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId }, ah);
+  assert.equal(ownLaunch.status, 201);
+
+  // Admin kick of viewer's live session labels stopReason='admin' on the record and API response.
+  await f.prisma.user.update({ where: { id: ADMIN_ID }, data: { nativeStreamAllowed: true } });
+  const adminStop = await appPost(f.apiPort, `/api/v1/native/admin/sessions/${sid}/stop`, {}, ah);
+  assert.equal(adminStop.status, 200);
+  const rowAfterAdmin = await f.prisma.nativeSession.findUnique({ where: { id: sid } });
+  assert.equal(rowAfterAdmin.status, 'stopped');
+  assert.equal(rowAfterAdmin.stopReason, 'admin');
+  const publicAfter = await appGet(f.apiPort, `/api/v1/native/sessions/${sid}`, ah);
+  assert.equal(publicAfter.json.stopReason, 'admin');
+  // Non-admin still cannot use the admin stop endpoint.
+  assert.equal((await appPost(f.apiPort, `/api/v1/native/admin/sessions/${sid}/stop`, {}, vh)).status, 403);
+
+  // Restore permission and launch again: own user stop labels stopReason='user'.
+  await f.prisma.user.update({ where: { id: VIEWER_ID }, data: { nativeStreamAllowed: true } });
+  const relaunch = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId }, vh);
+  assert.equal(relaunch.status, 201, JSON.stringify(relaunch.json));
+  const userStop = await appPost(f.apiPort, `/api/v1/native/sessions/${relaunch.json.id}/stop`, {}, vh);
+  assert.equal(userStop.status, 200);
+  const rowAfterUser = await f.prisma.nativeSession.findUnique({ where: { id: relaunch.json.id } });
+  assert.equal(rowAfterUser.stopReason, 'user');
+});
+
+test('Real WS bridge forwards upstream custom close code (4420 takeover) and reason to browser', async t => {
+  const f = await fixture(t);
+  const vh = bearer(VIEWER_ID, 'viewer');
+  const r = await appPost(f.apiPort, '/api/v1/native/sessions', { gameId: f.gameId }, vh);
+  const sid = r.json.id;
+  const m = await appPost(f.apiPort, `/api/v1/native/sessions/${sid}/signal-ticket`, {}, vh);
+  const ws = new WebSocket(`ws://127.0.0.1:${f.apiPort}/api/v1/native/sessions/${sid}/signal`, ['vnm-native', `ticket.${m.json.ticket}`]);
+  await waitOpen(ws);
+  const closed = new Promise(resolve => ws.on('close', (code, reason) => resolve({ code, reason: reason.toString() })));
+  // Wait for supervisor-side upstream socket to be connected, then close it with 4420.
+  for (let i = 0; i < 40 && !f.upstreamConns.length; i += 1) await new Promise(res => setTimeout(res, 25));
+  assert.ok(f.upstreamConns.length >= 1, 'upstream bridge connected');
+  f.upstreamConns[f.upstreamConns.length - 1].ws.close(4420, 'Session opened on another device');
+  const got = await closed;
+  assert.equal(got.code, 4420);
+  assert.equal(got.reason, 'Session opened on another device');
+});

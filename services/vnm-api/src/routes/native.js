@@ -67,6 +67,14 @@ function parseTicketFromSubprotocol(headerValue) {
   return /^[a-f0-9]{48}$/.test(token) ? token : null;
 }
 
+function isValidWireCloseCode(code) {
+  return code === 1000 || code === 1001 || (code >= 3000 && code <= 4999);
+}
+
+function safeCloseCode(code, fallback = 1011) {
+  return isValidWireCloseCode(code) ? code : fallback;
+}
+
 function publicSession(row, live) {
   const liveStatus = live?.status;
   return {
@@ -74,6 +82,7 @@ function publicSession(row, live) {
     gameId: row.gameId,
     userId: row.userId,
     status: liveStatus || row.status,
+    stopReason: live?.stopReason || row.stopReason || null,
     resolution: live?.resolution || row.resolution,
     gameFps: live?.gameFps ?? row.gameFps,
     bitrateMbps: live?.bitrateMbps ?? row.bitrateMbps,
@@ -405,7 +414,7 @@ export default async function nativeRoutes(fastify) {
         const row = await findOwnedSession(request, reply);
         if (!row) return;
         try {
-          await getClient(fastify).stopSession(row.id);
+          await getClient(fastify).stopSession(row.id, 'user');
         } catch (err) {
           if (err.statusCode !== 404) {
             return reply.code(err.statusCode || 502).send({ code: err.code || 'NATIVE_STOP_FAILED', message: err.message });
@@ -413,7 +422,7 @@ export default async function nativeRoutes(fastify) {
         }
         await fastify.prisma.nativeSession.update({
           where: { id: row.id },
-          data: { status: 'stopped', stoppedAt: new Date(), patchStageToken: null },
+          data: { status: 'stopped', stopReason: 'user', stoppedAt: new Date(), patchStageToken: null },
         }).catch(() => {});
         await removeNativePatchStage(row.patchStageToken).catch(() => {});
         return { status: 'stopped' };
@@ -433,6 +442,13 @@ export default async function nativeRoutes(fastify) {
     }
     if (!isSessionLive(row)) {
       return reply.code(409).send({ code: 'SESSION_NOT_ACTIVE', message: 'Session is no longer active.' });
+    }
+    const dbUser = await fastify.prisma.user.findUnique({
+      where: { id: row.userId },
+      select: { role: true, nativeStreamAllowed: true },
+    }).catch(() => null);
+    if (dbUser && dbUser.role !== 'admin' && dbUser.nativeStreamAllowed === false) {
+      return reply.code(403).send({ code: 'NATIVE_STREAMING_DISABLED', message: 'Native streaming is disabled for your account.' });
     }
     const ticket = mintTicket(fastify, row.id, request.user.userId);
     return {
@@ -457,6 +473,13 @@ export default async function nativeRoutes(fastify) {
     }
     if (!row || row.userId !== entry.userId || !isSessionLive(row)) {
       return reply.code(401).send({ code: 'UNAUTHORIZED', message: 'Session not authorized.' });
+    }
+    const dbUser = await fastify.prisma.user.findUnique({
+      where: { id: entry.userId },
+      select: { role: true, nativeStreamAllowed: true },
+    }).catch(() => null);
+    if (dbUser && dbUser.role !== 'admin' && dbUser.nativeStreamAllowed === false) {
+      return reply.code(403).send({ code: 'NATIVE_STREAMING_DISABLED', message: 'Native streaming is disabled for your account.' });
     }
     // Fastify preHandler runs before @fastify/websocket handleUpgrade, so rejected
     // requests receive HTTP 401 and never complete a WebSocket handshake.
@@ -519,7 +542,7 @@ export default async function nativeRoutes(fastify) {
       try {
         if (up.readyState === WebSocket.CONNECTING) abortUpstreamHard();
         else if (up.readyState === WebSocket.OPEN) {
-          up.close(code === 1000 ? 1000 : 1011, reason || 'closed');
+          up.close(safeCloseCode(code, 1000), String(reason || 'closed').slice(0, 120));
           // Never let graceful close linger past 3s if peer never echoes the close frame.
           forceCloseTimer = setTimeout(() => { try { up.terminate(); } catch {} }, 3000);
           forceCloseTimer.unref?.();
@@ -527,7 +550,7 @@ export default async function nativeRoutes(fastify) {
       } catch {}
       try {
         if (socket.readyState === WebSocket.CONNECTING) socket.terminate();
-        else if (socket.readyState === WebSocket.OPEN) socket.close(code === 1000 ? 1000 : 1011, reason || 'closed');
+        else if (socket.readyState === WebSocket.OPEN) socket.close(safeCloseCode(code, 1000), String(reason || 'closed').slice(0, 120));
       } catch {}
     };
     const connectGuard = setTimeout(() => {
@@ -569,7 +592,7 @@ export default async function nativeRoutes(fastify) {
     up.on('close', (code, reason) => {
       clearTimers();
       closed = true;
-      try { if (socket.readyState === WebSocket.OPEN) socket.close(code === 1006 ? 1000 : (code || 1000), String(reason || '').slice(0, 120)); } catch {}
+      try { if (socket.readyState === WebSocket.OPEN) socket.close(safeCloseCode(code, 1011), String(reason || '').slice(0, 120)); } catch {}
     });
     up.on('error', () => closeBoth(1011, 'upstream error'));
     up.on('unexpected-response', (_req, res) => {
@@ -601,10 +624,10 @@ export default async function nativeRoutes(fastify) {
     if (!isEnabled()) return disabledReply(reply);
     const row = await fastify.prisma.nativeSession.findUnique({ where: { id: request.params.sessionId } });
     if (!row) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found.' });
-    try { await getClient(fastify).stopSession(row.id); } catch (err) {
+    try { await getClient(fastify).stopSession(row.id, 'admin'); } catch (err) {
       if (err.statusCode !== 404) return reply.code(err.statusCode || 502).send({ message: err.message });
     }
-    await fastify.prisma.nativeSession.update({ where: { id: row.id }, data: { status: 'stopped', stoppedAt: new Date(), patchStageToken: null } }).catch(() => {});
+    await fastify.prisma.nativeSession.update({ where: { id: row.id }, data: { status: 'stopped', stopReason: 'admin', stoppedAt: new Date(), patchStageToken: null } }).catch(() => {});
     await removeNativePatchStage(row.patchStageToken).catch(() => {});
     return { status: 'stopped' };
   });

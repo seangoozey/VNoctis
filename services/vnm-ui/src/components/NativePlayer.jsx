@@ -19,6 +19,7 @@ const NativePlayer = forwardRef(function NativePlayer({
   onStateChange,
   onError,
   onGameExit,
+  onSessionEnded,
 }, ref) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -37,6 +38,7 @@ const NativePlayer = forwardRef(function NativePlayer({
   const onStateRef = useRef(onStateChange);
   const onErrorRef = useRef(onError);
   const onGameExitRef = useRef(onGameExit);
+  const onSessionEndedRef = useRef(onSessionEnded);
 
   // Live handles shared with imperative/input handlers without re-binding effects.
   const liveRef = useRef({
@@ -56,6 +58,7 @@ const NativePlayer = forwardRef(function NativePlayer({
   onStateRef.current = onStateChange;
   onErrorRef.current = onError;
   onGameExitRef.current = onGameExit;
+  onSessionEndedRef.current = onSessionEnded;
 
   useImperativeHandle(ref, () => ({
     reconnect() {
@@ -96,6 +99,7 @@ const NativePlayer = forwardRef(function NativePlayer({
     let lastStatsSample = null;
     let ws = null;
     let pc = null;
+    let endedNotified = false;
     const mediaStream = new MediaStream();
     const audioStream = new MediaStream();
 
@@ -311,6 +315,15 @@ const NativePlayer = forwardRef(function NativePlayer({
     const debugHandle = { sessionId, state: 'booting', mode: currentMode, get drawn() { return canvasRender.drawn; }, get pcState() { return pc ? pc.connectionState : null; }, get wsReady() { return ws ? ws.readyState : -1; } };
     window.__vnmNativePlayer = debugHandle;
 
+    function notifyEnded(reason) {
+      if (dead || endedNotified) return;
+      endedNotified = true;
+      debugHandle.state = 'ended';
+      debugHandle.endReason = reason;
+      try { ws?.close(); } catch { /* ignore */ }
+      onSessionEndedRef.current?.(reason);
+    }
+
     async function pollUntilRunning() {
       // Cold runtime image builds can take several minutes; session row already
       // exists once create returns, so wait patiently and fail on real errors.
@@ -388,7 +401,7 @@ const NativePlayer = forwardRef(function NativePlayer({
         pc.addTransceiver('audio', { direction: 'recvonly' });
 
         pc.onconnectionstatechange = () => {
-          if (dead || !pc) return;
+          if (dead || endedNotified || !pc) return;
           const st = pc.connectionState;
           if (st === 'connected') {
             debugHandle.state = 'connected';
@@ -454,12 +467,20 @@ const NativePlayer = forwardRef(function NativePlayer({
               setLinkUrl(msg.url);
             } else if (msg.type === 'game-exit') {
               onGameExitRef.current?.(msg.code);
+            } else if (msg.type === 'session-takeover') {
+              notifyEnded('takeover');
+            } else if (msg.type === 'session-ended') {
+              notifyEnded(msg.reason || 'user');
             }
           } catch { /* ignore malformed signaling message */ }
         };
 
         ws.onclose = (ev) => {
           if (dead) return;
+          if (ev.code === 4420) { notifyEnded('takeover'); return; }
+          if (ev.code === 4423) { notifyEnded('admin'); return; }
+          if (ev.code === 4424) { notifyEnded('idle'); return; }
+          if (ev.code === 4425) { notifyEnded('user'); return; }
           debugHandle.state = 'disconnected';
           onStateRef.current?.('disconnected');
           if (ev.code === 4401 || ev.code === 1008) {

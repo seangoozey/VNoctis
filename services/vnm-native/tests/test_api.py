@@ -15,7 +15,7 @@ class ApiAuthAndProxyTests(unittest.TestCase):
             list_games=lambda: [{"id": "ac", "ready": True}],
             list_sessions=lambda: [],
             create_session=lambda game_id, resolution=None: {"id": "s1", "gameId": game_id},
-            stop_session=lambda sid: True,
+            stop_session=lambda sid, reason="user": True,
             get_session_for_proxy=lambda sid: (_ for _ in ()).throw(Exception("not running")),
         )
 

@@ -35,6 +35,8 @@ export default function NativePlayerPage() {
   const [runtimeImageStatus, setRuntimeImageStatus] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const [stopped, setStopped] = useState(false);
+  const [endReason, setEndReason] = useState(null);
+  const [nativeAllowed, setNativeAllowed] = useState(true);
   const [showEndConfirm, setShowEndConfirm] = useState(false);
   const [gameTitle, setGameTitle] = useState('');
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -58,6 +60,16 @@ export default function NativePlayerPage() {
     }).catch(() => {});
     return () => { active = false; };
   }, [gameId]);
+
+  // Check whether this account may use native streaming (disallow direct-URL bypass).
+  useEffect(() => {
+    if (isOffline) return undefined;
+    let active = true;
+    api.get('/native/status').then((d) => {
+      if (active && d?.nativeAllowed === false) setNativeAllowed(false);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [isOffline]);
 
   // Resolve session: query param -> own active session for game.
   useEffect(() => {
@@ -84,7 +96,11 @@ export default function NativePlayerPage() {
           if (!active) return;
           setSession(s);
           setGameFps(s.gameFps || 30);
-          if (s.status === 'stopped' || s.status === 'exited') setStopped(true);
+          if (s.status === 'stopped') {
+            if (s.stopReason === 'admin') setEndReason('admin');
+            else if (s.stopReason === 'idle') setEndReason('idle');
+            else setStopped(true);
+          } else if (s.status === 'exited') setStopped(true);
         } else {
           const { items } = await getWithRetry('/native/sessions');
           if (!active) return;
@@ -96,7 +112,9 @@ export default function NativePlayerPage() {
           }
         }
       } catch (err) {
-        if (active) setErrorMsg(err.message || 'Could not load native session.');
+        if (!active) return;
+        if (err.code === 'NATIVE_STREAMING_DISABLED' || err.status === 403) setNativeAllowed(false);
+        else setErrorMsg(err.message || 'Could not load native session.');
       } finally {
         if (active) setLoadingSession(false);
       }
@@ -151,11 +169,12 @@ export default function NativePlayerPage() {
     }
   };
 
-  // If a session ends for any reason (in-game quit, container exit, admin stop, or
-  // End session), return straight to the library — never leave a dead-end card.
+  // Reconcile session lifecycle with the UI. Normal game quit and self-stops return
+  // straight to Library; admin kicks, idle reaps, and device takeovers show explicit
+  // reason screens so the user never gets a mysterious disconnect.
   useEffect(() => {
-    if (!session) return;
-    if (stopped || session.status === 'stopped' || session.status === 'exited') {
+    if (!session || !nativeAllowed) return;
+    if (stopped || session.status === 'exited') {
       navigate('/', { replace: true });
       return;
     }
@@ -165,14 +184,29 @@ export default function NativePlayerPage() {
       try {
         const s = await api.get(`/native/sessions/${session.id}`);
         if (cancelled) return;
-        if (s.status === 'stopped' || s.status === 'exited') navigate('/', { replace: true });
+        if (s.status === 'stopped') {
+          if (s.stopReason === 'admin') setEndReason('admin');
+          else if (s.stopReason === 'idle') setEndReason('idle');
+          else navigate('/', { replace: true });
+        } else if (s.status === 'exited') {
+          navigate('/', { replace: true });
+        }
       } catch (err) {
         if (!cancelled && err.status === 404) navigate('/', { replace: true });
+        if (!cancelled && err.code === 'NATIVE_STREAMING_DISABLED') setNativeAllowed(false);
       }
     };
     const timer = setInterval(checkStatus, 5000);
     return () => { cancelled = true; clearInterval(timer); };
-  }, [session?.id, session?.status, stopped, isOffline, navigate]);
+  }, [session?.id, session?.status, stopped, nativeAllowed, isOffline, navigate]);
+
+  const handleSessionEnded = useCallback((reason) => {
+    if (!reason || reason === 'user') {
+      navigate('/', { replace: true });
+      return;
+    }
+    setEndReason(reason);
+  }, [navigate]);
 
   const handleEndSession = () => {
     if (!session) return;
@@ -201,11 +235,14 @@ export default function NativePlayerPage() {
     try {
       const created = await api.post('/native/sessions', { gameId });
       setStopped(false);
+      setEndReason(null);
       setSession(created);
       setGameFps(created.gameFps || 30);
       setSearchParams({ session: created.id }, { replace: true });
     } catch (err) {
-      if (err.status === 409 && err.existingSessionId) {
+      if (err.code === 'NATIVE_STREAMING_DISABLED' || err.status === 403) {
+        setNativeAllowed(false);
+      } else if (err.status === 409 && err.existingSessionId) {
         setStopped(false);
         setSearchParams({ session: err.existingSessionId }, { replace: true });
       } else {
@@ -259,7 +296,25 @@ export default function NativePlayerPage() {
     );
   }
 
-  const showPlayer = session && !stopped && session.status !== 'stopped' && session.status !== 'exited';
+  const showPlayer = session && !stopped && nativeAllowed && !endReason && session.status !== 'stopped' && session.status !== 'exited';
+
+  const endCopy = {
+    takeover: {
+      testId: 'native-takeover-card',
+      title: 'Session opened on another device',
+      body: 'This game is now streaming to another browser or device on your account. This screen has been disconnected; the game itself is still running on the server.',
+    },
+    admin: {
+      testId: 'native-admin-ended-card',
+      title: 'Ended by administrator',
+      body: 'An administrator ended your native session on the server. Any unsaved progress since your last in-game save was not kept.',
+    },
+    idle: {
+      testId: 'native-idle-ended-card',
+      title: 'Ended after inactivity',
+      body: 'This native session was idle longer than the server timeout and was stopped to free resources.',
+    },
+  }[endReason] || null;
 
   return (
     <div ref={containerRef} className="fixed inset-0 z-40 bg-black flex flex-col overflow-hidden" onMouseMove={pokeBar}>
@@ -282,11 +337,13 @@ export default function NativePlayerPage() {
         </span>
 
         <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
-          connState === 'connected' ? 'bg-emerald-500/20 text-emerald-300'
-            : connState === 'disconnected' || connState === 'error' ? 'bg-red-500/20 text-red-300'
-              : 'bg-amber-500/20 text-amber-300'
+          endReason || !nativeAllowed ? 'bg-gray-500/20 text-gray-300'
+            : connState === 'connected' ? 'bg-emerald-500/20 text-emerald-300'
+              : connState === 'disconnected' || connState === 'error' ? 'bg-red-500/20 text-red-300'
+                : 'bg-amber-500/20 text-amber-300'
         }`} data-testid="native-conn-state">
-          {connState === 'connected' ? '● Connected' : connState === 'disconnected' ? '● Disconnected' : connState === 'error' ? '● Error' : '◌ Starting…'}
+          {!nativeAllowed ? '● Disabled' : endReason ? '● Ended'
+            : connState === 'connected' ? '● Connected' : connState === 'disconnected' ? '● Disconnected' : connState === 'error' ? '● Error' : '◌ Starting…'}
         </span>
 
         <div className="flex-1" />
@@ -358,7 +415,40 @@ export default function NativePlayerPage() {
 
       {/* Stage area */}
       <div className="relative flex-1 min-h-0 bg-black">
-        {showPlayer ? (
+        {!nativeAllowed ? (
+          <div className="w-full h-full flex items-center justify-center text-white p-6" data-testid="native-disabled-card">
+            <div className="max-w-md text-center space-y-4 bg-gray-900/80 border border-white/10 rounded-2xl p-6">
+              <h2 className="text-lg font-bold">Native streaming is disabled for your account</h2>
+              <p className="text-sm text-gray-400">Your account does not have permission to stream native Linux games from the server.</p>
+              <button onClick={() => navigate('/', { replace: true })} className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-sm font-semibold">Back to Library</button>
+            </div>
+          </div>
+        ) : endCopy ? (
+          <div className="w-full h-full flex items-center justify-center text-white p-6" data-testid={endCopy.testId}>
+            <div className="max-w-md text-center space-y-4 bg-gray-900/90 border border-white/15 rounded-2xl p-6 shadow-xl">
+              <h2 className="text-lg font-bold">{endCopy.title}</h2>
+              <p className="text-sm text-gray-300 leading-relaxed">{endCopy.body}</p>
+              <div className="flex justify-center gap-3 flex-wrap pt-1">
+                <button
+                  onClick={() => navigate('/', { replace: true })}
+                  className={`px-4 py-2 rounded-lg text-sm font-semibold ${endReason === 'takeover' ? 'bg-white/10 hover:bg-white/20 text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'}`}
+                  data-testid="native-end-back-library"
+                >
+                  Back to Library
+                </button>
+                {endReason === 'takeover' && session && (
+                  <button
+                    onClick={() => { setErrorMsg(null); setStopped(false); setEndReason(null); }}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold"
+                    data-testid="native-takeover-reconnect"
+                  >
+                    Resume on this device
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : showPlayer ? (
           <NativePlayer
             ref={playerRef}
             sessionId={session.id}
@@ -370,6 +460,7 @@ export default function NativePlayerPage() {
             onStateChange={setConnState}
             onError={(msg) => setErrorMsg(msg)}
             onGameExit={() => navigate('/', { replace: true })}
+            onSessionEnded={handleSessionEnded}
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-white p-6">

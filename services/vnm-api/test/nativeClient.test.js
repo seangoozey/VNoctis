@@ -47,3 +47,17 @@ test('nativeClient distinguishes timeouts (NATIVE_TIMEOUT) from connection failu
     return true;
   });
 });
+
+test('nativeClient stopSession forwards optional reason query parameter', async () => {
+  const urls = [];
+  const client = createNativeClient({
+    baseUrl: 'http://sup:8080',
+    internalToken: 'x'.repeat(32),
+    fetchImpl: async (url, opts) => { urls.push([url, opts.method]); return { ok: true, json: async () => ({ status: 'stopped' }) }; },
+  });
+  await client.stopSession('s1', 'admin');
+  await client.stopSession('s2');
+  assert.equal(urls[0][0], 'http://sup:8080/internal/sessions/s1/stop?reason=admin');
+  assert.equal(urls[0][1], 'POST');
+  assert.equal(urls[1][0], 'http://sup:8080/internal/sessions/s2/stop');
+});

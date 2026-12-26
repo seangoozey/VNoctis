@@ -717,3 +717,51 @@ class RebuildAndExitCleanupTests(unittest.IsolatedAsyncioTestCase):
         mgr._docker_client.containers.by_id["livecid"] = running
         mgr._sync_remove_container_if_stopped("livecid")
         running.remove.assert_not_called()
+
+
+class StopReasonTests(unittest.IsolatedAsyncioTestCase):
+    def make_manager(self, **env):
+        settings = base_settings(**env)
+        mgr = SessionManager(settings)
+        mgr._sync_stop_container = lambda cid: None
+        return mgr
+
+    async def test_stop_session_notifies_callbacks_before_container_stop(self):
+        mgr = self.make_manager()
+        order = []
+        mgr._sync_stop_container = lambda cid: order.append("stop_container")
+
+        async def on_end(reason):
+            order.append(f"notify:{reason}")
+
+        mgr.sessions["s-admin"] = {
+            "id": "s-admin", "status": "running", "activeStreams": 1, "lastViewerAt": 0,
+            "containerId": "c-admin", "createdAt": 0, "title": "Game A", "gameId": "g1",
+            "userId": "u1", "resolution": "1280x720", "_end_callbacks": {on_end},
+        }
+        self.assertTrue(await mgr.stop_session("s-admin", reason="admin"))
+        self.assertEqual(order, ["notify:admin", "stop_container"])
+        self.assertNotIn("s-admin", mgr.sessions)
+        self.assertEqual(mgr.recent_stop("s-admin"), {"id": "s-admin", "status": "stopped", "stopReason": "admin"})
+        self.assertIsNone(mgr.recent_stop("nonexistent"))
+
+    async def test_idle_reap_records_idle_stop_reason(self):
+        mgr = self.make_manager(VNM_NATIVE_IDLE_TIMEOUT_SECONDS="60")
+        mgr.sessions["s-idle"] = {
+            "id": "s-idle", "status": "running", "activeStreams": 0, "lastViewerAt": 0,
+            "containerId": "c-idle", "createdAt": 0, "title": "Game A", "gameId": "g1",
+            "userId": "u1", "resolution": "1280x720",
+        }
+        reaped = await mgr.reap_idle_once(now=100)
+        self.assertEqual(reaped, ["s-idle"])
+        self.assertEqual(mgr.recent_stop("s-idle")["stopReason"], "idle")
+
+    async def test_unknown_stop_reason_falls_back_to_user(self):
+        mgr = self.make_manager()
+        mgr.sessions["s-u"] = {
+            "id": "s-u", "status": "running", "activeStreams": 0, "lastViewerAt": 0,
+            "containerId": "c-u", "createdAt": 0, "title": "Game A", "gameId": "g1",
+            "userId": "u1", "resolution": "1280x720",
+        }
+        await mgr.stop_session("s-u", reason="weird")
+        self.assertEqual(mgr.recent_stop("s-u")["stopReason"], "user")

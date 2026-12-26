@@ -33,7 +33,7 @@ test('End session stops in background and returns to Library immediately', () =>
 
 test('session termination and game-exit return player page to Library', () => {
   const page = source('src/pages/NativePlayerPage.jsx');
-  assert.match(page, /s\.status === 'stopped' \|\| s\.status === 'exited'/);
+  assert.match(page, /else setStopped\(true\);\s*\} else if \(s\.status === 'exited'\) setStopped\(true\);/);
   assert.match(page, /onGameExit=\{\(\) => navigate\('\/', \{ replace: true \}\)\}/);
   const player = source('src/components/NativePlayer.jsx');
   assert.match(player, /msg\.type === 'game-exit'/);
@@ -60,4 +60,44 @@ test('launch modal and player surface runtime build progress and allow long cold
   const page = source('src/pages/NativePlayerPage.jsx');
   assert.match(page, /runtimeImageStatus === 'building'/);
   assert.match(page, /Building native game runtime image on server/);
+});
+
+test('NativePlayer maps takeover/admin/idle close codes and control messages to session-ended callback', () => {
+  const player = source('src/components/NativePlayer.jsx');
+  assert.match(player, /ev\.code === 4420\) \{ notifyEnded\('takeover'\)/);
+  assert.match(player, /ev\.code === 4423\) \{ notifyEnded\('admin'\)/);
+  assert.match(player, /ev\.code === 4424\) \{ notifyEnded\('idle'\)/);
+  assert.match(player, /ev\.code === 4425\) \{ notifyEnded\('user'\)/);
+  assert.match(player, /msg\.type === 'session-takeover'/);
+  assert.match(player, /msg\.type === 'session-ended'/);
+  assert.match(player, /if \(dead \|\| endedNotified \|\| !pc\) return;/);
+});
+
+test('NativePlayerPage shows explicit takeover, admin-stop, idle-stop, and disabled screens', () => {
+  const page = source('src/pages/NativePlayerPage.jsx');
+  assert.match(page, /Session opened on another device/);
+  assert.match(page, /Ended by administrator/);
+  assert.match(page, /Ended after inactivity/);
+  assert.match(page, /Native streaming is disabled for your account/);
+  assert.match(page, /data-testid=\{endCopy\.testId\}/);
+  assert.match(page, /data-testid="native-takeover-reconnect"/);
+  assert.match(page, /onSessionEnded=\{handleSessionEnded\}/);
+  // Generic disconnect banner is gated behind showPlayer, which requires !endReason and nativeAllowed.
+  assert.match(page, /const showPlayer = session && !stopped && nativeAllowed && !endReason/);
+  // Admin and idle stopReason from status poll surface specific cards instead of silent redirect.
+  assert.match(page, /s\.stopReason === 'admin'\) setEndReason\('admin'\)/);
+  assert.match(page, /s\.stopReason === 'idle'\) setEndReason\('idle'\)/);
+});
+
+test('Web/native capability and running tags only render for users with native permission', () => {
+  const modal = source('src/components/GameDetailModal.jsx');
+  const card = source('src/components/GameCard.jsx');
+  const library = source('src/pages/Library.jsx');
+  assert.match(modal, /nativeStatus\?\.nativeAllowed !== false && game\?\.nativeCapable === true/);
+  assert.match(modal, /data-testid="modal-native-capable-tag"/);
+  assert.match(modal, /data-testid="modal-native-running-badge"/);
+  assert.match(card, /nativeAllowed && \(nativeRunning \|\| game\.nativeCapable === true\)/);
+  assert.match(card, /data-testid="card-native-running"/);
+  assert.match(library, /Boolean\(d\?\.enabled && d\?\.nativeAllowed !== false\)/);
+  assert.match(library, /nativeAllowed=\{nativeAllowed\} nativeRunning=\{runningNativeIds\.has\(game\.id\)\}/);
 });

@@ -75,8 +75,9 @@ export function createNativeClient({ baseUrl, internalToken, fetchImpl, timeoutM
       // at 2 minutes and misreports it as "supervisor unreachable".
       return call('POST', '/internal/sessions', payload, Math.max(timeoutMs, 900_000));
     },
-    stopSession(id) {
-      return call('POST', `/internal/sessions/${encodeURIComponent(id)}/stop`, {});
+    stopSession(id, reason) {
+      const qs = reason ? `?reason=${encodeURIComponent(reason)}` : '';
+      return call('POST', `/internal/sessions/${encodeURIComponent(id)}/stop${qs}`, {});
     },
     runtimeRebuild() {
       return call('POST', '/internal/runtime/rebuild', {}, Math.max(timeoutMs, 900_000));
