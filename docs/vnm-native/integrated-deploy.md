@@ -1,6 +1,8 @@
-# Native GPU Streaming (vnm-native) — Integrated Deployment Guide (M1)
+# Native GPU Streaming (vnm-native) — Integrated Deployment Guide (M1 + M2)
 
-This describes the **integrated** native streaming mode implemented on `feature/native-integration` (Milestone M1 of [`integration-plan.md`](./integration-plan.md), owner decisions D35–D37). It runs the native Linux Ren'Py build of a game in a per-session Docker container on the server and streams H.264 video + Opus audio over WebRTC to the VNoctis React UI.
+This describes the **integrated** native streaming mode implemented on `feature/native-integration` (Milestones M1 and M2 of [`integration-plan.md`](./integration-plan.md), owner decisions D35–D37, D41). It runs the native Linux Ren'Py build of a game in a per-session Docker container on the server and streams H.264 video + Opus audio over WebRTC to the VNoctis React UI.
+
+M2 adds **ephemeral per-session patch overlays** (enabled VNoctis `GamePatch` files applied without ever touching the base game folder), an **admin native session visibility/stop panel** (`/admin/native` and a compact card on Dashboard), friendly **concurrency-cap handling** in the launch modal, and an **admin-only integrated Benchmark suite** backed by persistent server-side run storage.
 
 It complements `web_build` (WASM in browser): native streaming requires a **live online connection** to the server, needs **no web build**, works for games whose web build breaks, and stores saves **per user on the server**.
 
@@ -15,7 +17,7 @@ It complements `web_build` (WASM in browser): native streaming requires a **live
 >
 > **Why `COMPOSE_PROFILES=native` and `VNM_NATIVE_ENABLED=true` are two `.env` lines:** Docker Compose has no conditional `if` on services, and YAML env interpolation cannot map `VNM_NATIVE_ENABLED=true` to a profile name. `COMPOSE_PROFILES=native` controls Compose pulling/building/starting the `vnm-native` container and its image; `VNM_NATIVE_ENABLED=true` controls `vnm-api`'s native routes and UI button. With both set in `.env`, plain `docker compose up -d` handles everything — including building a missing runtime image on first launch. If you deploy without the git checkout's `./services/vnm-native/webrtc-runtime` folder (compose file only), auto-build context won't exist and auto-pull must supply the image.
 >
-> Also note M1 runs the **unpatched game files** — VNoctis `GamePatch` overlays arrive in **M2** (patches installed into web build staging are not applied to `/game`, which is a read-only bind of the base game folder).
+> **Upgrading an existing native server from M1 to M2:** `vnm-native-webrtc` (the game runtime image) gained `overlay.py` and `entry.py` changes. Auto-provisioning **never overwrites an image already present locally**. If you run a locally built runtime tag (e.g. `VNM_NATIVE_WEBRTC_IMAGE=vnm-native-webrtc:local`), rebuild it on the server once (`docker build -t <your VNM_NATIVE_WEBRTC_IMAGE tag> ./services/vnm-native/webrtc-runtime`) — or remove the old local tag and let the supervisor pull/build fresh — then recreate `vnm-native`, `vnm-api`, and `vnm-ui`. Sessions launched with an outdated runtime image lacking `overlay.py` would fail patch overlay startup (fail-closed) or report `patchCount: 0`.
 
 ## Architecture at a glance
 
@@ -154,7 +156,7 @@ A locally present runtime image is never overwritten by auto-pull. Back up the S
 
 > **Compose note for existing servers:** standard deployments only need `docker compose up -d` from the repo root (`.env` handles `COMPOSE_PROFILES` and image tags). Only pass extra `-f` files for genuine local overrides you deliberately keep. Note `vnm-native` game containers mount `${VNM_ROOT}/games` — if you override `/games` on `vnm-api` to a different host directory, also set `VNM_NATIVE_LIBRARY_HOST_PATH` to that **host** directory path (and `vnm-native`'s `/library` mount to the same host directory).
 
-## User experience in M1
+## User experience in M1 (play flow, unchanged in M2)
 
 - **Game details modal:** shows a green **`▶ Native`** button next to `▶ Play` when native streaming is enabled, allowed for the user, and the game is not flagged native-unsupported by preflight (`nativeCapable === false` hides it; unrun preflight `null` still shows it and backend disk checks validate at launch).
 - **Pre-launch modal (`NativeLaunchModal`):**
@@ -170,11 +172,77 @@ A locally present runtime image is never overwritten by auto-pull. Back up the S
 
 ## Saves, patches, and lifecycle notes
 
-- Native saves are written to Docker volume `vnm-native-saves` at `<userId>/<gameId>/` (game launched with `<launchScript> --savedir /saves/<userId>/<gameId>` from `GAME_SAVE_DIR` in `entry.py`). They persist across container stop/restart and are **separate** from browser web-build saves in M1 (web ↔ native save sync is optional milestone M3, never silent merge).
+- Native saves are written to Docker volume `vnm-native-saves` at `<userId>/<gameId>/` (game launched with `<launchScript> --savedir /saves/<userId>/<gameId>` from `GAME_SAVE_DIR` in `entry.py`). They persist across container stop/restart and are **separate** from browser web-build saves (web ↔ native save backup/sync is optional milestone M3, never silent merge).
 - If `vnm-native` supervisor restarts, its startup orphan sweep removes leftover game containers for `VNM_NATIVE_PROJECT`, and `vnm-api` reconciles `NativeSession` rows against the supervisor's live session list on read (`status` becomes `stopped` for vanished containers). `vnm-api` restarts alone do **not** kill running game containers (supervisor stays up); browser reconnects with a new ticket.
 - The supervisor shares `vnm-native-config` volume to stage a tiny `RENPY_SEARCHPATH` overlay (`zzz_vnm_native_fps.rpy`) that paces Ren'Py redraws without vsync and intercepts `webbrowser.open` into the link log; game files on `/game` are never modified.
 
-## M1 scope boundaries (not in M1)
+## M2: Patches, admin visibility, caps UX, and embedded benchmarks
 
-- **Not yet:** per-session application of VNoctis `GamePatch` patches (M2), admin Dashboard native sessions panel (M2), embedded admin **Bench** suite UI in the main app (M2; standalone local R&D bench remains in `compose.native-local.yml`), and web ↔ native save sync (optional M3).
-- **Required before merging to `main` / production WAN use:** Milestone **M4 security audit** (Docker socket proxy or rootless evaluation, `cap_drop` verification with VirtualGL/Xvfb, network egress restrictions from `vnm-native-games` to RFC1918 LAN ranges, WS/REST fuzzing for encoded path traversal, FD-leak loop tests, `npm audit`, and supervisor logging redaction check). PR stays **unmerged** until explicit owner approval after M4.
+### Ephemeral per-session patch overlays (`GamePatch` on native launches)
+
+Native launches now apply the game's **enabled VNoctis patches** (`GamePatch` rows where `enabled = true`, ordered by `position` ascending so later patches overwrite earlier ones on target collisions) **without ever modifying `/games`**:
+
+1. **Staging on `vnm-api` (`src/services/nativePatches.js`):**
+   - Enabled patch packages are merged into a unique per-session staging directory `<WEB_BUILDS_PATH>/.vnm-native-stage/<32hex>/` (`game/...` files + `.manifest.json` recording `{ version: 1, count, patchRevision, patches, files: [{ path, size, sha256, patch }] }`).
+   - Before writing, every source file in the patch package is checked with `lstat` (regular non-symlink file), expected byte size, and streamed **sha256** from the stored patch manifest. A changed/corrupt patch file aborts launch with `409 PATCH_FILE_CHANGED` (never silently launches an unpatched game).
+   - Path rules mirror the patch manager and overlay: targets must start with `game/` and cannot traverse (`..`, backslashes, leading `/`, empty segments) or target reserved engine/runtime paths (`saves`, `cache`, `tokens`, `renpy`, `lib`, `__pycache__`, dot-prefixed, or `_vnm*` names).
+   - Merged cap is **512 MiB** per session bundle (`400 PATCH_STAGE_TOO_LARGE`); a game with zero enabled patches produces **no staging directory and no `/patches` mount**.
+   - Files are written with `0644` and directories `0755` so the game container's non-root `gameuser` (UID 1000) can read them. Partial bundles are deleted on any staging error.
+   - The staging root `.vnm-native-stage` starts with `.vnm-`, so the existing `vnm-ui` nginx rules (`location ~ ^/web-builds/(.*\/)?\.vnm-` and the `/web-builds/` deny rules) return **404** to unauthenticated static requests — patch bundles are never downloadable over plain HTTPS.
+2. **Supervisor mount (`services/vnm-native`):**
+   - `vnm-api` sends only `patchBundleId` (strict `^[a-f0-9]{32}$`) and `patchCount` to `POST /internal/sessions` — never a filesystem path.
+   - Supervisor requires `VNM_NATIVE_STAGING_HOST_PATH` (default in `compose.yml` `${VNM_ROOT}/web-builds/.vnm-native-stage` — the **host** path matching `vnm-api`'s `/web-builds/.vnm-native-stage`, same host-directory alignment rule as `VNM_NATIVE_LIBRARY_HOST_PATH`) and bind-mounts `<staging_host_path>/<token>` at **`/patches` (`mode: ro`)**, setting `PATCH_BUNDLE_DIR=/patches`.
+   - `vnm-api` stores `patchStageToken` (private DB column, **never** included in `publicSession` JSON) and `patchCount` on `NativeSession` (additive migration `20261225040000_native_patch_staging` + startup column-ensure).
+3. **In-container symlink-forest overlay (`webrtc-runtime/overlay.py`):**
+   - Runs during `entry.py` startup step 5 before the Ren'Py process launches. First it **re-verifies** every bundle file's size + sha256 + non-symlink + realpath containment against `.manifest.json` and checks reserved paths; any mismatch raises and aborts game launch (`PATCH OVERLAY ERROR` in logs — fail closed, never run unpatched).
+   - Builds `/tmp/vnm-game-overlay` from the read-only `/game` mount: untouched files and directories are symlinked in **O(1)** (no multi-GB copy), touched directory prefixes are materialized as real directories, patch files are real copied files, and root-level `*.sh` / `*.py` launchers are copied as **real** files so shell `readlink "$0"` resolves `basedir` to the overlay root rather than escaping to `/game`. Stale `.rpy` ↔ `.rpyc` counterparts are unlinked **inside the overlay only** so Ren'Py compiles fresh scripts rather than loading an old bytecode file.
+   - Writes `/tmp/vnm-applied-patches.json` (`{ count, files }`) and reports `patchCount` in the signaling `hello` message. If the patch tree is empty, it returns `base_dir` unchanged.
+4. **Cleanup:**
+   - `vnm-api` removes `<staging>/<token>` on explicit user stop, admin stop, automatic reconcile to `stopped`, `404` from supervisor on session get, and session-create failure after staging.
+   - On `vnm-api` startup, `cleanOrphanedNativeStages` deletes staging directories that are not referenced by any non-stopped DB session and are older than 15 minutes (never racing an in-flight launch).
+   - Enabling/disabling/reordering patches applies on the **next** native launch; running native sessions keep their isolated snapshot. Patch state affects native only — web build staging and `/games` on disk are untouched.
+
+### Launch modal patch notice and concurrency-cap UX
+
+- When `GET /library/:gameId` reports `enabledPatchCount > 0`, `NativeLaunchModal` shows: *"Applies N enabled patch(es) in an isolated per-session overlay — original game files are never modified."*
+- 409 conflict responses now carry machine-readable `code`:
+  - `SESSION_ALREADY_RUNNING` (plus `existingSessionId`): shows **Resume running session** (unchanged from M1).
+  - `USER_SESSION_LIMIT`: shows a panel listing **your own** active native sessions (`GET /native/sessions` filtered to non-stopped/non-exited) with per-row **Open** and **Stop** buttons. Stopping refreshes the list so you can immediately press **Start** again.
+  - `GLOBAL_SESSION_LIMIT`: explains server native capacity is full, and for admins shows a **Manage native sessions** shortcut to `/admin/native`.
+
+### Admin session visibility and stop
+
+- New admin route **`/admin/native`** (`AdminNative` page, `<RequireAdmin>` guard, linked in Navbar desktop and mobile menus as **Native**), with tabs **Sessions** and **Benchmarks**.
+- `NativeSessionsPanel` lists active native sessions for **all users** (`GET /api/v1/native/admin/sessions` merges Prisma rows, live supervisor status, and `username`), polling every 8 seconds:
+  - Shows username, game title, specs (`resolution · fps · Mbps`), patch count badge, status badge + error text, and connected viewer count.
+  - **Open** appears **only for sessions owned by the logged-in admin user** — consistent with owner-only signal tickets (opening another user's stream would kick them off the single-peer container WS).
+  - **Stop** (with browser confirm) is available on every active row (`POST /api/v1/native/admin/sessions/:sessionId/stop`), stopping the container and cleaning its staging bundle.
+  - A `<details>` section shows up to 25 recent stopped/exited rows.
+- **Dashboard card:** `Dashboard.jsx` renders `<NativeSessionsPanel compact />` right after `SdkCache` when online and `isAdmin`. It checks `GET /native/status` on mount and renders **nothing** on servers where native streaming is disabled, so non-native dashboards are completely unchanged.
+
+### Admin-only integrated Benchmark suite
+
+- **Location:** `/admin/native` → **Benchmarks** (`NativeBenchPanel.jsx` + `src/lib/nativeBenchRunner.js`). O3 (locked) places the objective bench suite in M2 for admins only.
+- **Transport:** unlike standalone bench UI on `vnm-native`, the integrated runner never calls supervisor directly from the browser. It creates game sessions via `POST /api/v1/native/sessions`, mints owner-only WS tickets via `POST /native/sessions/:id/signal-ticket`, and opens `wss://<host>/api/v1/native/sessions/:id/signal` with `Sec-WebSocket-Protocol: ['vnm-native', 'ticket.<hex>']` — exercising the exact production browser path through `vnm-ui` nginx and `vnm-api`.
+- **Probes (ported faithfully from B1):**
+  - `wsPing`: 2 warmup + 20 measured pings (`runToken` + `seq` match on browser `performance.now()`, 150 ms spacing, 1000 ms timeout). Warmups excluded from summary stats.
+  - X-tail glass-to-glass: 24 alternating `bench-ping` samples with 2.5 s timeout cap — `xToCanvasDraw` (4 ms timer poll of 16×16 downsampled luma on canvas frames via `MediaStreamTrackProcessor` + `MessageChannel` with stale-frame drop) or `xToVideoCallback` (`requestVideoFrameCallback`). `wsAckMs` and server `drawMs` recorded alongside each sample.
+  - **Timeouts are never dropped:** kept in `rawMetrics` with `timedOut: true` and folded into `p95AllCapMs` using the timeout cap, with `okCount`/`totalCount`/`timeoutCount` reported.
+  - **Readiness gate (not a latency sample):** 32×18 mean luma (`0.2126R+0.7152G+0.0722B`) > 12 for 3 consecutive 400 ms samples, then 3 s settle. Cursor parked at `(0.98, 0.98)` bottom-right before sampling so the real cursor does not sit inside the top-left 48×48 probe window.
+  - **Metrics saved per case:** `metrics.wsPing` / `metrics.xTail` summaries computed server-side by `bench.py` (`summarize_metric`), plus `streamHealth` (`avgFps`, `avgMbps`, `jbDelayMs`, `decodeMs`, `droppedDelta`, `freezeDelta`, `pliDelta`, `staleDroppedDelta`, `visualReady`) and `network` ICE candidate types / RTT min/median/max (plus full ICE diagnostics on connect failure).
+- **Controls:**
+  - Presets: **Quick** (default: `1280×720 canvas` + `1920×1080 canvas`, 2 cases), **Standard** (`720p`/`1080p` × `canvas`/`video`, 4 cases), **Custom** (resolution and mode checkboxes; supports a single 1-case battery for quick smoke tests).
+  - FPS cap (30/60, default 30), bitrate (6/12/20 Mbps, default 12), skip-splash (default on), scene label (default `main-menu`), **Stop my existing session on a benched game if it blocks launch** (default on — only the admin's own sessions), and **Keep last test container running after battery** (default **off**).
+  - Grouping: one session per resolution group, render modes iterated inside that group with clean WS/peer teardown between modes. Created containers are **always stopped in `finally` on completion or cancel unless Keep is checked** — the battery does not leave heavy game containers running by default.
+  - UI displays a prominent **keep this tab visible** warning: Chrome throttles timers in hidden tabs and X-tail sampling pauses on `document.hidden` (interrupted cases marked `interrupted` and paused until visible again). Also note luma readiness confirms non-black game graphics on screen, not that a specific in-game menu scene has been reached — use `Scene label` to record what scene you manually left it on if you pre-position the game.
+- **Persistence, proxy allowlist, and exports:**
+  - Supervisor mounts named volume `vnm-native-bench-data` at `/bench-data` (`VNM_NATIVE_BENCH_DIR=/bench-data`) so runs survive supervisor restarts. On startup, runs still marked `running` on disk are marked `interrupted`. Unpinned runs prune beyond 300 (`max_runs`); pinned runs never prune.
+  - Browser talks only to `vnm-api` under `/api/v1/native/admin/bench/*`, protected by global admin role check + explicit local `role === 'admin'` check + native-enabled check. Only an explicit route allowlist is proxied (list, create, import, export-all JSON, export-all CSV, get/update/delete run, upsert case, export single run JSON/CSV). `runId` and `caseId` must match `^[A-Za-z0-9_-]{1,64}$` before being interpolated into the upstream URL. Upstream calls attach `X-VNM-Native-Token` server-side (token never reaches browser) and forward `Content-Disposition` filenames; unreachable supervisor maps to `503 NATIVE_UNAVAILABLE`.
+  - Supervisor serves these on `/internal/bench/*` with the same `require_internal_token` dependency as the rest of `/internal/*`. Non-admin users get `403` on all admin bench and admin session routes.
+  - UI features: live case table (also used to view historical runs), **View**, **Pin/Unpin**, **JSON** export, **CSV** export, **Delete** (confirm), **Export all JSON**, **Export CSV** (downloads via `fetch` with Bearer token + `Content-Disposition` filename — no unauthenticated `<a href>` links), and **Import JSON** (accepts export bundle `{ runs: [...] }`, a single run object, or an array; skips content-hash duplicates, assigns new id on ID collision, recomputes canonical metrics if missing).
+  - **Offline-save safety:** if `PUT` of a case fails twice, the payload is queued in `localStorage` under `vnmBenchPendingSyncM2.v1`, never silently dropped, and a banner offers **Retry sync now** (also attempted on page load and before a new battery starts).
+
+## Scope boundaries and required pre-merge work
+
+- **Not yet (optional M3):** web ↔ native save backup/sync bridge (`integration-plan.md` §6.2 M2/M3 manual save backup/restore and live sync were scoped separately from native patches; neither is required to merge native play + M2 value, and M3 live sync must never silently merge diverged saves). Standalone local R&D bench/compose (`compose.native-local.yml`) remains on branch `feature/vnm-native` (PR #4 stays open and unmerged).
+- **Required before merging to `main` / production WAN use:** Milestone **M4 security audit** (Docker socket proxy or rootless evaluation, `cap_drop` verification with VirtualGL/Xvfb, network egress restrictions from `vnm-native-games` to RFC1918 LAN ranges, WS/REST fuzzing for encoded path traversal, FD-leak loop tests, `npm audit`, and supervisor logging redaction check). PR #5 stays **unmerged** until explicit owner approval after M4.

@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
+import useAuth from '../hooks/useAuth';
 
 const supportsDirectCanvas = typeof window !== 'undefined' && typeof window.MediaStreamTrackProcessor !== 'undefined';
 
@@ -20,6 +21,7 @@ function initialRenderMode() {
  */
 export default function NativeLaunchModal({ game, onClose }) {
   const navigate = useNavigate();
+  const { isAdmin } = useAuth();
   const [resolution, setResolution] = useState('1920x1080');
   const [gameFps, setGameFps] = useState(30);
   const [bitrateMbps, setBitrateMbps] = useState(12);
@@ -28,6 +30,8 @@ export default function NativeLaunchModal({ game, onClose }) {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState(null);
   const [conflictId, setConflictId] = useState(null);
+  const [capPanel, setCapPanel] = useState(null);
+  const [stoppingCapId, setStoppingCapId] = useState(null);
 
   useEffect(() => {
     const handleKey = (e) => {
@@ -54,11 +58,37 @@ export default function NativeLaunchModal({ game, onClose }) {
     navigate(`/play-native/${game.id}?session=${encodeURIComponent(sessionId)}&rm=${encodeURIComponent(mode)}`);
   };
 
+  const loadOwnActiveSessions = async () => {
+    const data = await api.get('/native/sessions');
+    return (data.items || []).filter((s) => s.status !== 'stopped' && s.status !== 'exited' && s.status !== 'error');
+  };
+
+  const refreshUserCap = async () => {
+    try {
+      const sessions = await loadOwnActiveSessions();
+      setCapPanel({ kind: 'user', sessions });
+    } catch { /* keep previous list */ }
+  };
+
+  const handleStopCapSession = async (sessionId) => {
+    if (stoppingCapId) return;
+    setStoppingCapId(sessionId);
+    try {
+      await api.post(`/native/sessions/${sessionId}/stop`);
+      await refreshUserCap();
+    } catch (err) {
+      setError(err.message || 'Failed to stop session.');
+    } finally {
+      setStoppingCapId(null);
+    }
+  };
+
   const handleStart = async () => {
     if (starting) return;
     setStarting(true);
     setError(null);
     setConflictId(null);
+    setCapPanel(null);
     try {
       const created = await api.post('/native/sessions', {
         gameId: game.id,
@@ -71,6 +101,15 @@ export default function NativeLaunchModal({ game, onClose }) {
     } catch (err) {
       if (err.status === 409 && (err.existingSessionId || err.code === 'SESSION_ALREADY_RUNNING')) {
         setConflictId(err.existingSessionId || null);
+      } else if (err.code === 'USER_SESSION_LIMIT') {
+        try {
+          const sessions = await loadOwnActiveSessions();
+          setCapPanel({ kind: 'user', sessions });
+        } catch {
+          setCapPanel({ kind: 'user', sessions: [] });
+        }
+      } else if (err.code === 'GLOBAL_SESSION_LIMIT') {
+        setCapPanel({ kind: 'global', sessions: [] });
       } else {
         setError(err.message || 'Failed to start native session.');
       }
@@ -108,6 +147,12 @@ export default function NativeLaunchModal({ game, onClose }) {
         {game.nativeStreamWarning && (
           <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
             Preflight detected Windows-only native plugins or unverified native compatibility. The game may not behave identically to its Windows build.
+          </div>
+        )}
+
+        {game.enabledPatchCount > 0 && (
+          <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/25 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300" data-testid="native-patch-info">
+            Applies {game.enabledPatchCount} enabled patch{game.enabledPatchCount === 1 ? '' : 'es'} in an isolated per-session overlay — original game files are never modified.
           </div>
         )}
 
@@ -219,6 +264,61 @@ export default function NativeLaunchModal({ game, onClose }) {
                 Dismiss
               </button>
             </div>
+          </div>
+        )}
+
+        {capPanel?.kind === 'user' && (
+          <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-3.5 space-y-3" data-testid="native-cap-user-panel">
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-amber-700 dark:text-amber-300">Your account has reached its concurrent native session limit.</p>
+              <p className="text-xs text-amber-700/80 dark:text-amber-300/80">Stop one of your running native sessions below, then press Start again.</p>
+            </div>
+            {capPanel.sessions.length === 0 ? (
+              <p className="text-xs text-gray-600 dark:text-gray-300">No active sessions found — they may have just exited. Try Start again.</p>
+            ) : (
+              <ul className="space-y-2">
+                {capPanel.sessions.map((s) => (
+                  <li key={s.id} className="flex items-center justify-between gap-2 rounded-lg bg-white/70 dark:bg-gray-900/60 px-3 py-2 text-xs">
+                    <span className="text-gray-800 dark:text-gray-200 truncate">
+                      {s.gameId === game.id ? (game.title || 'This game') : `Game ${String(s.gameId).slice(0, 8)}…`} · {s.status}
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => goToSession(s.id, renderMode)}
+                        className="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-medium"
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        disabled={stoppingCapId === s.id}
+                        onClick={() => handleStopCapSession(s.id)}
+                        className="px-2.5 py-1 bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white rounded text-xs font-medium"
+                      >
+                        {stoppingCapId === s.id ? 'Stopping…' : 'Stop'}
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {capPanel?.kind === 'global' && (
+          <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-3.5 space-y-3" data-testid="native-cap-global-panel">
+            <p className="text-sm font-medium text-amber-700 dark:text-amber-300">Server native streaming capacity is full right now.</p>
+            <p className="text-xs text-amber-700/80 dark:text-amber-300/80">Try again later, or ask an administrator to free a running native session.</p>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => { onClose(); navigate('/admin/native'); }}
+                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold"
+              >
+                Manage native sessions
+              </button>
+            )}
           </div>
         )}
 

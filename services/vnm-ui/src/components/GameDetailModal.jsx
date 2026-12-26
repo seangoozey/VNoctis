@@ -802,7 +802,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       {showSaveHistory && game && <SaveHistoryModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowSaveHistory(false)} onPlay={handlePlay} />}
       {showNativeLaunch && game && (
         <NativeLaunchModal
-          game={{ id: gameId, title, nativeStreamWarning: game.nativeStreamWarning }}
+          game={{ id: gameId, title, nativeStreamWarning: game.nativeStreamWarning, enabledPatchCount: game.enabledPatchCount }}
           onClose={() => setShowNativeLaunch(false)}
         />
       )}

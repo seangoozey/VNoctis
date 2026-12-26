@@ -223,6 +223,7 @@ def settings_from_env(env: dict[str, str] | None = None) -> dict:
         "default_resolution": source.get("VNM_NATIVE_RESOLUTION", "1280x720"),
         "library_dir": library_dir,
         "library_host_path": (source.get("VNM_NATIVE_LIBRARY_HOST_PATH") or "").strip(),
+        "staging_host_path": (source.get("VNM_NATIVE_STAGING_HOST_PATH") or "").strip(),
         "library_volume": (source.get("VNM_NATIVE_LIBRARY_VOLUME") or "").strip(),
         "explicit_catalog": explicit_catalog,
         "catalog": validate_catalog(catalog, library_dir or "/library"),

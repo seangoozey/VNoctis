@@ -30,6 +30,7 @@ import jobsRoutes from './routes/jobs.js';
 import sdkRoutes from './routes/sdk.js';
 import preflightRoutes from './routes/preflight.js';
 import nativeRoutes from './routes/native.js';
+import { cleanOrphanedNativeStages } from './services/nativePatches.js';
 import { createJobRunner } from './services/jobRunner.js';
 import { registerBuildJobs } from './services/buildJobs.js';
 import { registerSdkJobs } from './services/sdkJobs.js';
@@ -495,6 +496,13 @@ const start = async () => {
     )`);
     await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "NativeSession_userId_createdAt_idx" ON "NativeSession"("userId", "createdAt")');
     await prisma.$executeRawUnsafe('CREATE INDEX IF NOT EXISTS "NativeSession_userId_gameId_status_idx" ON "NativeSession"("userId", "gameId", "status")');
+    const nativeSessionColumns = await prisma.$queryRawUnsafe('PRAGMA table_info("NativeSession")');
+    for (const [name, definition] of [['patchCount', 'INTEGER NOT NULL DEFAULT 0'], ['patchStageToken', 'TEXT']]) {
+      if (!nativeSessionColumns.some(column => column.name === name)) {
+        await prisma.$executeRawUnsafe('ALTER TABLE "NativeSession" ADD COLUMN "' + name + '" ' + definition);
+      }
+    }
+    await cleanOrphanedNativeStages(prisma).catch((err) => fastify.log.warn({ err: err.message }, 'Native patch stage cleanup failed'));
 
     // ── Admin user seed & favorite migration ────────────────
     // Runs once on first startup after the multi-user migration.

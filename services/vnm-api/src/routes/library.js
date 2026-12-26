@@ -206,9 +206,15 @@ export default async function libraryRoutes(fastify) {
       isFavorite = !!fav;
     }
 
+    let enabledPatchCount = 0;
+    if (typeof fastify.prisma.gamePatch?.count === 'function') {
+      enabledPatchCount = await fastify.prisma.gamePatch.count({ where: { gameId, enabled: true } }).catch(() => 0);
+    }
+
     return {
       ...parseGameJsonFields(game),
       favorite: isFavorite,
+      enabledPatchCount,
     };
   });
 

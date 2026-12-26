@@ -1,7 +1,7 @@
 # vnm-native → VNoctis Integration Architecture & Plan
 
-Status: **Proposal for owner review (2026-12-25, D35/D36). No integration code implemented yet.**
-Branch: `feature/vnm-native` (PR #4 remains open and **unmerged**). Nothing merges to `main` without explicit owner approval and the post-integration security audit (M4).
+Status: **M1 and M2 implemented on `feature/native-integration`** (M1 owner-verified on P40 server per D39/D40; M2 implemented per D41 — ephemeral patch overlays, admin session management UI, and integrated admin bench suite). Unmerged; M4 security audit and explicit owner approval required before `main`.
+Branches: `feature/native-integration` (PR #5 → `main`, **DO NOT MERGE** until M4 + owner approval); standalone prototype branch `feature/vnm-native` (PR #4 remains open and **unmerged**). Nothing merges to `main` without explicit owner approval and the post-integration security audit (M4).
 
 ## 1. Owner-confirmed direction & boundaries (D35, D36)
 
@@ -213,6 +213,7 @@ Every native session's SDP / connection health metadata stores `advertiseCandida
 - Standalone prototype mounted `/games` read-only and applied **no** VNoctis patches — but games with enabled patches (like AC's `another-chance-ipatch`) may behave differently natively or expect patched scripts.
 - M1 default: offer native launch on the **base game directory** with a clear note if game has enabled patches (`GamePatch` rows in Prisma — query `prisma.gamePatch.count({ where: { gameId, enabled: true } })`).
 - M2: apply enabled patches into a **per-session ephemeral writable staging overlay** on a native staging volume (copy or overlayfs lower=`/games/<dir>` upper=per-session tmpdir, write patch files per existing patch manifests/extraction logic reused from `services/vnm-builder/src/patches.py` — **never** hand-roll zip extraction without Zip-Slip checks and never write into `/games` or `/web-builds` so library scanner/build cache never sees modified files). Clean staging dir on session teardown.
+  - **Implemented in M2 (D41, refined):** staging bundles live in a **hidden dot-directory** `<web-builds>/.vnm-native-stage/<32hex>` (blocked with HTTP 404 by existing nginx `.vnm-` rules, never served publicly), containing only merged patch files (reused `GamePatch` extracted package files, no archive extraction needed) verified by size + sha256 on write. The game container still bind-mounts `/game` **read-only**; inside it, `overlay.py` builds `/tmp/vnm-game-overlay` (symlink forest + real-copied patch files and root `.sh` launchers) and launches Ren'Py from there. Teardown + startup orphan cleanup removes staging dirs.
 
 ---
 

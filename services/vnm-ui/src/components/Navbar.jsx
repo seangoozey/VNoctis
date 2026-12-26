@@ -36,7 +36,7 @@ export default function Navbar({ onImport, onOrphanedSaves, onR2Settings, isDark
           {username&&<p className="px-4 py-2 text-xs text-gray-500 dark:text-gray-400 break-words">{username}</p>}
           <Link className={'block '+item} to="/dashboard">Your dashboard</Link><Link className={'block '+item} to="/">Library</Link><Link className={'block '+item} to="/gallery">Gallery</Link>
           {onToggleTheme&&<button className={item} onClick={onToggleTheme}>{isDark?'Light theme':'Dark theme'}</button>}
-          {isAdmin&&<><Link className={'block '+item} to="/admin/jobs">Jobs</Link><Link className={'block '+item} to="/admin/users">Users</Link>{onOrphanedSaves&&<button className={item} onClick={onOrphanedSaves}>Orphaned saves</button>}{onImport&&<button className={item} onClick={onImport}>Import game</button>}{r2Mode&&onR2Settings&&<button className={item} onClick={onR2Settings}>R2 settings</button>}</>}
+          {isAdmin&&<><Link className={'block '+item} to="/admin/jobs">Jobs</Link><Link className={'block '+item} to="/admin/native">Native</Link><Link className={'block '+item} to="/admin/users">Users</Link>{onOrphanedSaves&&<button className={item} onClick={onOrphanedSaves}>Orphaned saves</button>}{onImport&&<button className={item} onClick={onImport}>Import game</button>}{r2Mode&&onR2Settings&&<button className={item} onClick={onR2Settings}>R2 settings</button>}</>}
           {onLogout&&<button className={item+' text-red-600 dark:text-red-400'} onClick={onLogout}>Sign out</button>}
         </div>
       </details>
@@ -108,6 +108,7 @@ export default function Navbar({ onImport, onOrphanedSaves, onR2Settings, isDark
         </Link>
 
         {isAdmin && <Link to="/admin/jobs" title="Jobs" className="px-2 sm:px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white text-sm font-medium rounded-lg">Jobs</Link>}
+        {isAdmin && <Link to="/admin/native" title="Native streaming sessions and benchmarks" className="px-2 sm:px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium rounded-lg">Native</Link>}
 
         {/* User Management link (admin only) */}
         {isAdmin && (
