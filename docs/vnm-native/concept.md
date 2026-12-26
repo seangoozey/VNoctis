@@ -1,5 +1,7 @@
 # vnm-native Concept
 
+> **Status (2026-12-25, D34 — R&D pause by owner):** Technical feasibility is proven end-to-end on the Tesla P40 server over LAN and cellular WAN (direct non-relayed WebRTC UDP, NVENC, VirtualGL GPU OpenGL, audio, saves, deterministic latency benchmark suite). Owner's return-on-effort verdict: **middling at best — technically "very doable, if not legitimately smart", but only barely clears the "can we do it / should we do it" bar.** Owner's personal alternative on fixed locations is native local installs with Syncthing-synced save folders (impractical on phone). Unmerged on `feature/vnm-native` (PR #4 open, do **not** merge without explicit owner approval and post-integration security audit). **Updated direction (D35, 2026-12-25):** owner wants to pursue VNoctis integration (`vnm-api` + web auth gating), keeping direct UDP port forwards as interim transport and deferring the full security audit until after API/web integration. See `decisions.md` D34 and `services/vnm-native/README.md` for full measured findings and teardown instructions.
+
 ## Problem
 
 Ren'Py `web_build` is a great distribution format when a game supports it: it produces static web assets that run on desktop, mobile, or tablet browsers and can be cached for offline play with save resync to VNoctis when reconnected.
@@ -23,8 +25,10 @@ Two complementary runtime modes per game, not a replacement:
 
 | Mode | Runtime | Offline play | Build step | Server cost | Save location |
 |---|---|---|---|---|---|
-| **Web Build** (existing) | Ren'Py `web_build` output in browser (WASM) | Yes (cached/offline + save resync) | Required (can be long) | Static file serving after build | Browser storage synced to server |
-| **Native Stream** (`vnm-native`) | Native Linux Ren'Py binary in container | No — requires live connection to server | **None** (uses game files directly, or bundled Linux runtime) | Live container CPU/RAM while session is active | Native save directory on server volume |
+| **Web Build** (existing) | Ren'Py `web_build` output in browser (WASM) | Supported (inherited from upstream; **owner does not use or require offline play**) | Required (can be long) | Static file serving after build | Browser storage synced to server |
+| **Native Stream** (`vnm-native`) | Native Linux Ren'Py binary in container | No — requires live connection to server | **None** (uses game files directly, or bundled Linux runtime) | Live container CPU/RAM while session is active | **Per-user, per-game server-side save directory** (simpler, user-bound persistence) |
+
+Owner's actual access pattern: connect from a browser on whatever device is in use. Native streaming keeps that exact experience; offline capability is not a deciding factor.
 
 ## Primary user experience
 
