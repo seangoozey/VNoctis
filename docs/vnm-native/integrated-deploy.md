@@ -4,9 +4,16 @@ This describes the **integrated** native streaming mode implemented on `feature/
 
 It complements `web_build` (WASM in browser): native streaming requires a **live online connection** to the server, needs **no web build**, works for games whose web build breaks, and stores saves **per user on the server**.
 
-> **Two separate images — build both when building from source:**
-> - `VNM_NATIVE_IMAGE` / `vnm-native` service image (`vnoctis-vnm-native`) is the **Python supervisor** — it never runs a game.
-> - `VNM_NATIVE_WEBRTC_IMAGE` (`vnm-native-webrtc:local` or `ghcr.io/seangoozey/vnoctis-vnm-native-webrtc:<tag>`) is the **per-session game runtime image** (Xvfb, PulseAudio, VirtualGL, NVENC/x264 encoder, `entry.py`), built from `services/vnm-native/webrtc-runtime`. **It must be built or pulled onto the server host itself.** Pointing `VNM_NATIVE_WEBRTC_IMAGE` at the supervisor image will fail to start games; pointing it at a tag that doesn't exist locally makes Docker attempt a Docker Hub pull that fails with `pull access denied`.
+> **Two separate images — supervisor vs. game runtime:**
+> - `VNM_NATIVE_IMAGE` / `vnm-native` service image (`vnoctis-vnm-native`) is the **Python supervisor** — it never runs a game, built/pulled by Compose under the `native` profile.
+> - `VNM_NATIVE_WEBRTC_IMAGE` (`vnm-native-webrtc:local` or `ghcr.io/seangoozey/vnoctis-vnm-native-webrtc:<tag>`) is the **per-session game runtime image** (Xvfb, PulseAudio, VirtualGL, NVENC/x264 encoder, `entry.py`), from `services/vnm-native/webrtc-runtime`.
+>
+> **Runtime image auto-provisioning (`VNM_NATIVE_AUTO_BUILD_RUNTIME=true` default):** when the native profile is enabled and `vnm-native` is running, the supervisor checks for `VNM_NATIVE_WEBRTC_IMAGE` locally on startup (background, non-blocking) and before any native session launch. If missing locally, it:
+> 1. Tries a registry **pull** (when `VNM_NATIVE_AUTO_PULL_RUNTIME=true`).
+> 2. If pull is disabled or fails (e.g. fork GHCR package not published), **builds it automatically from source** via the Docker daemon from `./services/vnm-native/webrtc-runtime` (mounted read-only into the supervisor at `/opt/webrtc-runtime-src` in `compose.yml`). Concurrent launches share one build (asyncio lock coalescing), and `list_sessions`/`stop_session` are never blocked by a build. HTTP build timeout is 1800s.
+> 3. If auto-pull and auto-build both fail or are disabled and context is unavailable, returns an actionable error naming the exact `docker build -t <tag> ./services/vnm-native/webrtc-runtime` command. Never overwrites an image already present locally.
+>
+> **Why `COMPOSE_PROFILES=native` and `VNM_NATIVE_ENABLED=true` are two `.env` lines:** Docker Compose has no conditional `if` on services, and YAML env interpolation cannot map `VNM_NATIVE_ENABLED=true` to a profile name. `COMPOSE_PROFILES=native` controls Compose pulling/building/starting the `vnm-native` container and its image; `VNM_NATIVE_ENABLED=true` controls `vnm-api`'s native routes and UI button. With both set in `.env`, plain `docker compose up -d` handles everything — including building a missing runtime image on first launch. If you deploy without the git checkout's `./services/vnm-native/webrtc-runtime` folder (compose file only), auto-build context won't exist and auto-pull must supply the image.
 >
 > Also note M1 runs the **unpatched game files** — VNoctis `GamePatch` overlays arrive in **M2** (patches installed into web build staging are not applied to `/game`, which is a read-only bind of the base game folder).
 
@@ -108,7 +115,7 @@ The Docker Images workflow builds `vnoctis-vnm-native` and `vnoctis-vnm-native-w
   ```
   (Verify GHCR package visibility/permissions allow your server to pull.)
 
-`vnm-native` also auto-checks/pulls `VNM_NATIVE_WEBRTC_IMAGE` on startup if the runtime image is not already cached locally (`VNM_NATIVE_AUTO_PULL_RUNTIME=false` disables this).
+`vnm-native` also auto-provisions `VNM_NATIVE_WEBRTC_IMAGE` if missing locally (pull via `VNM_NATIVE_AUTO_PULL_RUNTIME`, else source-build from the mounted context via `VNM_NATIVE_AUTO_BUILD_RUNTIME` — both default `true`).
 
 ### Option B — source build on server (recommended for branch testing before merge)
 
@@ -118,6 +125,7 @@ Build `vnm-api` and `vnm-ui` from the branch too (they contain the native API ro
 docker build -t vnoctis-vnm-api:native-m1 ./services/vnm-api
 docker build -t vnoctis-vnm-ui:native-m1 ./services/vnm-ui
 docker build -t vnoctis-vnm-native:local ./services/vnm-native
+# Optional pre-build — VNM_NATIVE_AUTO_BUILD_RUNTIME=true builds this automatically if missing:
 docker build -t vnm-native-webrtc:local ./services/vnm-native/webrtc-runtime
 ```
 

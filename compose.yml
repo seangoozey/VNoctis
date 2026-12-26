@@ -173,6 +173,8 @@ services:
       - ${VNM_ROOT}/games:/library:ro
       - native-saves:/saves
       - native-config:/vnm-config
+      # Read-only source context so supervisor can auto-build the game runtime image if missing.
+      - ./services/vnm-native/webrtc-runtime:/opt/webrtc-runtime-src:ro
     environment:
       NATIVE_INTERNAL_TOKEN: ${NATIVE_INTERNAL_TOKEN:-}
       VNM_NATIVE_STANDALONE_UI: "0"
@@ -186,6 +188,8 @@ services:
       VNM_NATIVE_CONFIG_VOLUME: vnm-native-config
       VNM_NATIVE_WEBRTC_IMAGE: ${VNM_NATIVE_WEBRTC_IMAGE:-ghcr.io/seangoozey/vnoctis-vnm-native-webrtc:${VNM_NATIVE_IMAGE_TAG:-latest}}
       VNM_NATIVE_AUTO_PULL_RUNTIME: ${VNM_NATIVE_AUTO_PULL_RUNTIME:-true}
+      VNM_NATIVE_AUTO_BUILD_RUNTIME: ${VNM_NATIVE_AUTO_BUILD_RUNTIME:-true}
+      VNM_NATIVE_RUNTIME_BUILD_CONTEXT: /opt/webrtc-runtime-src
       VNM_NATIVE_UDP_PORT_RANGE: ${VNM_NATIVE_UDP_PORT_RANGE:-40000-40015}
       VNM_NATIVE_ICE_BIND_IP: ${VNM_NATIVE_ICE_BIND_IP:-0.0.0.0}
       VNM_NATIVE_ADVERTISE_IP: ${VNM_NATIVE_ADVERTISE_IP:-}
