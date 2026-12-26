@@ -11,8 +11,8 @@ Deferred items tracked on GitHub Issues for `seangoozey/VNoctis` (Issues were en
 
 ## Post-PR #5 feature branches (Bucket 2, branch from updated `main`)
 
-- **Issue #10 — Single Play or Native launcher + Native system tag/filter (`feature/native-launch-mode`)**
-  Per-game launch preference (`auto` | `web` | `native`, Prisma column) + preflight `nativeCapable`; running session shows `▶ Resume` first. System filter chip in `SearchAndFilter` backed by `nativeCapable` (never inject synthetic tags into VNDB/user `game.tags`).
+- **Issue #10 — Per-game Web/Native mode & web→native reconciliation (`feature/native-launch-mode`)**
+  Reconciliation = managing games that were intended for web build but couldn't reliably be web-built/run, and converting them to Native games instead. Today preflight/lint only *suggest* viability; there is no per-game mode override. Admin workflow during setup (switchable back and forth during testing): judge preflight + lint → optionally attempt a web build → set per-game mode Web or Native directly. Per-game launch preference (`auto` | `web` | `native`, Prisma column); running session shows `▶ Resume` first. System filter chip in `SearchAndFilter` backed by mode + `nativeCapable` (never inject synthetic tags into VNDB/user `game.tags`); refine PR #5's simple card/modal badges. Must not overload web `buildStatus` or auto-delete working web builds — coordinate with Issue #11.
 - **Issue #11 — Web build cleanup and Failed build reclassification (`feature/web-build-cleanup`)**
   Non-destructive default: never auto-delete working web builds when native runs; surface native-ready on `buildStatus === 'failed'` games without overloading web `buildStatus`; explicit confirmed Remove web build action handling files, `.zip`, caches, R2 publish state, and clean `buildStatus` reset.
 - **Issue #12 — Investigate LTA video workaround vs preflight scan (investigation)**
