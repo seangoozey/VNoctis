@@ -139,6 +139,20 @@ test('Manager card status mark uses committed blue/green/yellow/red production c
   assert.match(bsec, /builtSdkTarget/);
   assert.match(bsec, /compressionText/);
   assert.match(bsec, /bd\?\.error/);
+  assert.match(bsec, /data-testid="active-web-artifact-state"/);
+  assert.match(bsec, /data-testid="active-web-artifact-size"/);
+  assert.match(bsec, /candidate-test-play/);
+  assert.match(bsec, /candidate-promote/);
+  assert.match(bsec, /candidate-verdict-select/);
+  assert.match(bsec, /web-build-zip/);
+  assert.match(bsec, /build-artifacts/);
+});
+
+test('UI lifecycle helpers treat deleted/abandoned artifacts and prebuilt ZIPs distinctly from buildStatus', () => {
+  assert.equal(effectiveLaunchMode({ launchMode: 'auto', buildStatus: 'built', webArtifactState: 'deleted', builtSdkTarget: '8.5.2' }), 'untested');
+  assert.equal(effectiveLaunchMode({ launchMode: 'auto', buildStatus: 'stale', webArtifactState: 'present', builtSdkTarget: '8.5.2' }), 'web');
+  assert.equal(effectiveLaunchMode({ launchMode: 'auto', buildStatus: 'built', buildSource: 'prebuilt-zip', webArtifactState: 'present', builtSdkTarget: '8.5.2' }), 'untested');
+  assert.equal(galleryPlayMode({ launchMode: 'web', buildStatus: 'built', webArtifactState: 'abandoned' }), null);
 });
 
 test('Gallery UI filters by production eligibility, uses Play/Resume with direct preset launch, no mode editor or NativeLaunchModal', () => {

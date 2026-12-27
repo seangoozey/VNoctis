@@ -119,12 +119,14 @@ const api = {
 
   /**
    * @param {string} path
+   * @param {any} [body]
    * @returns {Promise<any>}
    */
-  delete(path) {
+  delete(path, body) {
     return fetch(`${API_BASE}${path}`, {
       method: 'DELETE',
-      headers: authHeaders(),
+      headers: authHeaders(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     }).then(handleResponse);
   },
 
@@ -135,10 +137,11 @@ const api = {
    * @param {FormData} formData
    * @returns {Promise<any>}
    */
-  upload(path, formData) {
+  upload(path, formData, options = {}) {
     return fetch(`${API_BASE}${path}`, {
+      ...options,
       method: 'POST',
-      headers: authHeaders(), // No Content-Type — browser handles it for FormData
+      headers: authHeaders(options.headers || {}), // No Content-Type — browser handles it for FormData
       body: formData,
     }).then(handleResponse);
   },

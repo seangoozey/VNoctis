@@ -1,5 +1,6 @@
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { useState, useRef, useEffect, useCallback } from 'react';
+import api from '../hooks/useApi';
 import useBuildStatus from '../hooks/useBuildStatus';
 import PlayerChrome from '../components/PlayerChrome';
 import BuildProgress from '../components/BuildProgress';
@@ -25,7 +26,25 @@ import { offlineGame } from '../utils/offlineStore';
  */
 export default function Player() {
   const { gameId } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const candidateId = searchParams.get('candidate');
   const { user, isOffline } = useAuth();
+  const [candidate, setCandidate] = useState(null);
+  const [candidateError, setCandidateError] = useState('');
+
+  // Admin candidate test-play (?candidate=<uuid>): serves from candidate slot
+  // without touching offline cache or active web build paths.
+  useEffect(() => {
+    if (!candidateId) { setCandidate(null); setCandidateError(''); return; }
+    let active = true;
+    setCandidate(null);
+    setCandidateError('');
+    api.get(`/library/${gameId}/candidates/${candidateId}`)
+      .then(c => { if (active) setCandidate(c); })
+      .catch(err => { if (active) setCandidateError(err.message || 'Candidate build could not be loaded.'); });
+    return () => { active = false; };
+  }, [gameId, candidateId]);
   const [saveStatus, setSaveStatus] = useState('Starting save sync…');
   const [saveNoticeId, setSaveNoticeId] = useState(0);
   const [issueNoticeId, setIssueNoticeId] = useState(0);
@@ -176,17 +195,25 @@ export default function Player() {
   }, []);
 
   const title = game?.vndbTitle || game?.extractedTitle || 'Loading…';
-  const showIframe =
-    buildState === 'ready' || (buildState === 'stale' && forcePlay);
+  const isCandidateMode = Boolean(candidateId);
+  const showIframe = isCandidateMode
+    ? Boolean(candidate)
+    : (buildState === 'ready' || (buildState === 'stale' && forcePlay));
 
   // Only mount the heavy game iframe when the portrait overlay is not blocking.
   // In landscape (isPortrait=false) the overlay is hidden via CSS, so render.
   // In portrait, wait until the user explicitly taps "Continue in portrait".
   // Desktop users are virtually always landscape, so this is transparent to them.
   const wantsIframe = showIframe && (overlayDismissed || !isPortrait);
-  const launchKey = game ? `${game.id}:${game.builtAt}:${game.webBuildPath}:${user?.userId}` : '';
+  const launchKey = game ? `${game.id}:${candidateId || game.builtAt}:${candidate ? candidate.webBuildPath : game.webBuildPath}:${user?.userId}` : '';
   useEffect(() => {
     if (!wantsIframe || !game) return;
+    if (isCandidateMode) {
+      if (!candidate) return;
+      setCacheWarning('');
+      setCacheLaunch({ src: candidate.webBuildPath + '/index.html', key: launchKey });
+      return;
+    }
     let cancelled = false; setCacheWarning('');
     (async () => {
       try {
@@ -198,7 +225,7 @@ export default function Player() {
       } catch { if (!cancelled) setCacheLaunch({ src: game.webBuildPath + '/index.html', key: launchKey }); }
     })();
     return () => { cancelled = true; };
-  }, [wantsIframe, launchKey, isOffline]);
+  }, [wantsIframe, launchKey, isOffline, isCandidateMode, candidate]);
   const iframeReady = wantsIframe && cacheLaunch?.key === launchKey;
 
   // ------------------------------------------------------------------
@@ -410,17 +437,44 @@ export default function Player() {
               className="absolute inset-0 w-full h-full border-0"
             />
             <SaveSyncToast key={gameId} message={saveStatus} saveNoticeId={saveNoticeId} noticeId={issueNoticeId} />
+            {isCandidateMode && candidate && (
+              <div
+                data-testid="candidate-test-banner"
+                className="absolute z-40 top-2 left-1/2 -translate-x-1/2 flex items-center gap-3 rounded-lg bg-blue-950/95 border border-blue-400/40 text-blue-100 px-3 py-1.5 text-xs shadow-lg"
+              >
+                <span>Testing candidate build · SDK {candidate.sdkTarget || 'unknown'}</span>
+                <button
+                  type="button"
+                  onClick={() => navigate(`/play/${gameId}`)}
+                  className="font-semibold underline hover:text-white"
+                >
+                  Exit to active build
+                </button>
+              </div>
+            )}
             {cacheWarning && <div role="status" aria-label="Game download notice" className="absolute z-40 top-16 left-4 right-4 sm:left-auto sm:max-w-md rounded-lg bg-amber-950/95 text-amber-100 p-3 text-sm flex items-start gap-3 shadow-lg">
               <span>{cacheWarning}</span><button aria-label="Dismiss storage notice" className="shrink-0 min-w-[44px] min-h-[44px] rounded-lg hover:bg-amber-900 focus-visible:ring-2 focus-visible:ring-amber-300" onClick={() => setCacheWarning('')}>×</button>
             </div>}
           </>
-        ) : showIframe ? (
-          /* Game is built & ready but the portrait overlay is still blocking.
-             Render a lightweight placeholder instead of the heavy WebGL iframe
-             to avoid iOS Safari memory-pressure crashes. The overlay hides this
-             from view anyway. */
+        ) : showIframe || (isCandidateMode && !candidateError) ? (
+          /* Game is built & ready but the portrait overlay is still blocking
+             (or candidate metadata is still loading). */
           <div className="absolute inset-0 flex items-center justify-center bg-black">
             <div className="w-10 h-10 border-4 border-gray-600 border-t-blue-400 rounded-full animate-spin" />
+          </div>
+        ) : isCandidateMode && candidateError ? (
+          <div className="absolute inset-0 flex items-center justify-center bg-gray-900 text-center px-6">
+            <div className="bg-gray-800 rounded-xl p-6 max-w-md">
+              <h2 className="text-lg font-bold text-amber-400 mb-2">Candidate Build Unavailable</h2>
+              <p className="text-gray-300 text-sm mb-5" data-testid="candidate-error">{candidateError}</p>
+              <button
+                type="button"
+                onClick={() => setSearchParams({})}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium rounded-lg"
+              >
+                Play active web build instead
+              </button>
+            </div>
           </div>
         ) : (
           <BuildProgress
