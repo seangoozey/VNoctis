@@ -447,3 +447,23 @@ test('activeBuildJob tracks promoted job, path fallback finds old active, and la
   assert.ok((await readFile(join(builds, 'FallbackDir', 'index.html'), 'utf8')).includes('FROM CANDIDATE'));
   assert.ok(activeRoot); // original activeRoot was legacy path; FallbackDir holds promoted content.
 });
+
+test('POST /build repairs stale queued buildStatus flag without active jobs and still 409s real active jobs with code', async t => {
+  const f = await fixture(t);
+  const { app, prisma } = f;
+  const { id } = await f.seedGame('StaleFlagGame');
+
+  // Simulate stale denormalized flag: game says 'queued' but no BuildJob/WorkJob is active.
+  await prisma.game.update({ where: { id }, data: { buildStatus: 'queued' } });
+  await prisma.workJob.deleteMany({ where: { gameId: id } });
+  await prisma.buildJob.deleteMany({ where: { gameId: id } });
+
+  const r1 = await app.inject({ method: 'POST', url: `/api/v1/build/${id}`, headers: admin, payload: { slot: 'active' } });
+  assert.equal(r1.statusCode, 202, r1.body);
+
+  // Now there IS a real queued build job: duplicate submission returns 409 with code and clear message.
+  const r2 = await app.inject({ method: 'POST', url: `/api/v1/build/${id}`, headers: admin, payload: { slot: 'active' } });
+  assert.equal(r2.statusCode, 409);
+  assert.equal(r2.json().code, 'BUILD_IN_PROGRESS');
+  assert.match(r2.json().message, /already queued or running/);
+});

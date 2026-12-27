@@ -38,6 +38,8 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [newTagName, setNewTagName] = useState('');
   const [lightboxIndex, setLightboxIndex] = useState(null);
   const [buildTriggered, setBuildTriggered] = useState(false);
+  const [buildSubmitting, setBuildSubmitting] = useState(false);
+  const [buildError, setBuildError] = useState(null); // { message, code } — inline in Build Options, never modal load error
   useEffect(() => {
     if (!['queued', 'building'].includes(game?.buildStatus)) return;
     let active = true, timer;
@@ -261,10 +263,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   }, []);
 
   const handleConfirmBuild = useCallback(async () => {
-    setShowBuildOptions(false);
+    if (buildTriggered || buildSubmitting) return;
+    setBuildError(null);
     setBuildNotice('');
-    if (buildTriggered) return;
-    setBuildTriggered(true);
+    setBuildSubmitting(true);
     const slot = buildOptions.slot || 'auto';
     try {
         const result = await api.post(`/build/${gameId}`, {
@@ -273,20 +275,22 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
           slot,
           usePatches: buildOptions.usePatches !== false,
         });
+        // Close Build Options only after the server accepted the job (202).
+        setShowBuildOptions(false);
         if (result.slot === 'candidate') {
           // Candidate builds never touch active buildStatus.
           setBuildNotice(`Candidate build queued (SDK target ${result.sdkTarget || 'policy'}). Active web build is unchanged.`);
-          setBuildTriggered(false);
           await refetchGame();
         } else {
           setGame(previous => ({ ...previous, buildStatus: 'queued', buildJobId: result.jobId }));
         }
         window.dispatchEvent(new Event('vnm:library-refresh'));
       } catch (error) {
-        setBuildTriggered(false);
-        setError(error.message || 'Could not queue the build');
+        setBuildError({ message: error.message || 'Could not queue the build', code: error.code || null });
+      } finally {
+        setBuildSubmitting(false);
     }
-  }, [gameId, buildTriggered, buildOptions, refetchGame]);
+  }, [gameId, buildTriggered, buildSubmitting, buildOptions, refetchGame]);
 
   const handleModeArtifactChoice = useCallback(async (choice) => {
     if (artifactActionBusy) return;
@@ -1017,19 +1021,40 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
               </p>
             </div>
             <WebPreflight gameId={gameId} />
+            {buildError && (
+              <div role="alert" data-testid="build-options-error" className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 space-y-2">
+                <p className="m-0 font-semibold">Could not start build</p>
+                <p className="m-0 whitespace-pre-wrap break-words">{buildError.message}</p>
+                {buildError.code?.startsWith('PATCH_') && buildOptions.usePatches !== false && (
+                  <button
+                    type="button"
+                    data-testid="build-error-disable-patches"
+                    onClick={() => {
+                      setBuildOptions(prev => ({ ...prev, usePatches: false }));
+                      setBuildError(null);
+                    }}
+                    className="px-2.5 py-1 rounded bg-red-600/20 hover:bg-red-600/30 font-medium text-red-800 dark:text-red-200"
+                  >
+                    Build without patches (uncheck Apply enabled patches)
+                  </button>
+                )}
+              </div>
+            )}
             <div className="flex justify-end gap-3">
               <button
-                onClick={() => setShowBuildOptions(false)}
-                className="px-4 py-2 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white rounded-lg text-sm font-medium transition-colors"
+                onClick={() => { if (!buildSubmitting) { setBuildError(null); setShowBuildOptions(false); } }}
+                disabled={buildSubmitting}
+                className="px-4 py-2 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 onClick={handleConfirmBuild}
-                disabled={!buildOptions.ready}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-semibold transition-colors"
+                disabled={!buildOptions.ready || buildSubmitting || buildTriggered}
+                data-testid="start-build-button"
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-semibold transition-colors disabled:opacity-50"
               >
-                🔨 Start Build
+                {buildSubmitting ? 'Queueing…' : '🔨 Start Build'}
               </button>
             </div>
           </div>

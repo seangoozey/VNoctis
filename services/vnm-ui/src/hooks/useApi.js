@@ -43,8 +43,10 @@ async function handleResponse(response) {
     let body = null;
     try {
       body = await response.json();
-      if (body.error) message = body.error;
-      else if (body.message) message = body.message;
+      // Fastify wraps errors as { statusCode, error: "Conflict", message: "<specific reason>" }.
+      // Prefer the specific message; `error` is only the generic HTTP status label.
+      if (typeof body.message === 'string' && body.message) message = body.message;
+      else if (typeof body.error === 'string' && body.error) message = body.error;
     } catch {
       // ignore parse errors — use status text
     }

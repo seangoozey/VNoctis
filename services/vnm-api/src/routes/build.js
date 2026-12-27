@@ -30,7 +30,7 @@ export default async function buildRoutes(fastify) {
   fastify.post('/build/:gameId', async (request, reply) => {
     const { gameId } = request.params;
     if (!/^[a-f0-9]{32}$/.test(gameId)) return reply.code(400).send({ message: 'Invalid game ID.' });
-    const game = await fastify.prisma.game.findUnique({ where: { id: gameId } });
+    let game = await fastify.prisma.game.findUnique({ where: { id: gameId } });
     if (!game) return reply.code(404).send({ message: 'Game not found.' });
     const compressAssets = request.body?.compressAssets !== false;
     const forceRecompress = request.body?.forceRecompress === true;
@@ -39,7 +39,17 @@ export default async function buildRoutes(fastify) {
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
     if (!['auto', 'active', 'candidate'].includes(slotRequest)) return reply.code(400).send({ message: "slot must be auto, active, or candidate." });
     if (game.sourceMissing) return reply.code(409).send({ code: 'SOURCE_MISSING', message: 'Game source folder is missing on disk. Restore or rescan the source folder before building.' });
-    if (['queued', 'building'].includes(game.buildStatus)) return reply.code(409).send({ message: 'Build already in progress.' });
+    if (['queued', 'building'].includes(game.buildStatus)) {
+      const activeWorkCount = await fastify.prisma.workJob.count({ where: { gameId, kind: 'build', status: { in: ['queued', 'running'] } } });
+      const activeJobCount = await fastify.prisma.buildJob.count({ where: { gameId, status: { in: ['queued', 'building'] } } });
+      if (activeWorkCount > 0 || activeJobCount > 0) {
+        return reply.code(409).send({ code: 'BUILD_IN_PROGRESS', message: 'A web build for this game is already queued or running. Cancel it from Jobs or wait for it to finish.' });
+      }
+      // Stale denormalized flag from an interrupted job that never wrote back a final
+      // status — repair it instead of permanently rejecting builds with 409.
+      const repaired = await buildFailureStatus(game);
+      game = await fastify.prisma.game.update({ where: { id: gameId }, data: { buildStatus: repaired } });
+    }
     const installedPatches = usePatches ? await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } }) : [];
     const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
     await validatePatchSnapshot(gameId, patches);
@@ -58,7 +68,7 @@ export default async function buildRoutes(fastify) {
       if (slot === 'active') {
         const claimed = await tx.game.updateMany({ where: { id: gameId, buildStatus: { notIn: ['queued', 'building'] } },
           data: { buildStatus: 'queued', buildJobId: job.id } });
-        if (!claimed.count) throw Object.assign(new Error('Build already in progress.'), { statusCode: 409 });
+        if (!claimed.count) throw Object.assign(new Error('A web build for this game is already queued or running.'), { statusCode: 409, code: 'BUILD_IN_PROGRESS' });
       }
       const jobInput = { compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, sdkTarget };
       if (!usePatches) jobInput.usePatches = false;
