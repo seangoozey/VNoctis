@@ -63,7 +63,7 @@ export default async function internalRoutes(fastify) {
    */
   fastify.post('/internal/build/:jobId/status', async (request, reply) => {
     const { jobId } = request.params;
-    const { status, error, webBuildPath, stage, saveDirectory = null } = request.body || {};
+    const { status, error, webBuildPath, stage, saveDirectory = null, sizeBytes = null } = request.body || {};
 
     if (saveDirectory !== null && (typeof saveDirectory !== 'string' || !saveDirectory || saveDirectory.length > 400 ||
         /[\\:\x00-\x1f]/.test(saveDirectory) || saveDirectory.split('/').some(p => !p || p === '.' || p === '..') ||
@@ -113,30 +113,51 @@ export default async function internalRoutes(fastify) {
       jobUpdate.logPath = `/web-builds/logs/${jobId}.log`;
     }
 
-    // ── Update associated Game ────────────────────────────
+    const work = typeof fastify.prisma.workJob?.findUnique === 'function'
+      ? await fastify.prisma.workJob.findUnique({ where: { id: jobId } }).catch(() => null)
+      : null;
+    let workInput = {};
+    try { workInput = work?.input ? JSON.parse(work.input) : {}; } catch { workInput = {}; }
+    const candidateId = typeof workInput.candidateId === 'string' && workInput.candidateId ? workInput.candidateId : null;
+    const gameRecord = await fastify.prisma.game.findUnique({
+      where: { id: job.gameId },
+      select: {
+        id: true, directoryName: true, webBuildDirName: true, webArtifactState: true,
+        buildStatus: true, webBuildPath: true, builtAt: true,
+      },
+    });
+
+    // ── Update associated Game (active jobs only; candidate jobs never clobber active state) ──
     const gameUpdate = {};
 
-    if (status === 'building') {
+    if (status === 'building' && !candidateId) {
       gameUpdate.buildStatus = 'building';
     }
 
-    if (status === 'done') {
-      const work = await fastify.prisma.workJob.findUnique({ where: { id: jobId } });
-      let workInput = {};
-      try { workInput = work?.input ? JSON.parse(work.input) : {}; } catch { workInput = {}; }
-      gameUpdate.builtPatchRevision = workInput.patchRevision || 0;
+    if (status === 'done' && !candidateId) {
+      gameUpdate.builtPatchRevision = workInput.usePatches === false ? -1 : (workInput.patchRevision || 0);
       gameUpdate.builtSdkTarget = typeof workInput.sdkTarget === 'string' && workInput.sdkTarget ? workInput.sdkTarget : null;
       gameUpdate.buildStatus = 'built';
       gameUpdate.builtAt = now;
       gameUpdate.webSaveDirectory = saveDirectory;
+      gameUpdate.webArtifactState = 'present';
+      gameUpdate.webArtifactUpdatedAt = now;
+      gameUpdate.webArtifactReason = null;
+      gameUpdate.buildSource = 'builder';
+      gameUpdate.activeBuildJobId = jobId;
+      gameUpdate.webBuildDirName = webBuildPath ? String(webBuildPath).split('/').filter(Boolean).pop() : (gameRecord?.webBuildDirName || gameRecord?.directoryName);
       if (webBuildPath) {
         gameUpdate.webBuildPath = webBuildPath;
       }
     }
 
-    if (status === 'failed') {
-      gameUpdate.buildStatus = await buildFailureStatus(await fastify.prisma.game.findUnique({ where: { id: job.gameId } }));
+    if (status === 'failed' && !candidateId) {
+      gameUpdate.buildStatus = await buildFailureStatus(gameRecord);
+      // A failed rebuild never flips webArtifactState: prior files on disk remain
+      // present unless the admin explicitly removed or abandoned them.
     }
+
+    const sizeValue = Number.isFinite(Number(sizeBytes)) && Number(sizeBytes) >= 0 ? BigInt(Math.floor(Number(sizeBytes))) : null;
 
     // Publish completion and its destination together, using the save writer's
     // queue so imports cannot observe half of a completed build callback.
@@ -150,6 +171,28 @@ export default async function internalRoutes(fastify) {
       ...(error ? { error: String(error).slice(0, 4000) } : {}),
     } });
 
+      if (candidateId) {
+        if (status === 'done' && tx.webBuildCandidate) {
+          const dirName = workInput.targetSubdir || `.vnm-candidates/${job.gameId}/${candidateId}`;
+          await tx.webBuildCandidate.create({
+            data: {
+              id: candidateId,
+              gameId: job.gameId,
+              dirName,
+              jobId,
+              sdkTarget: workInput.sdkTarget || null,
+              builtAt: now,
+              sizeBytes: sizeValue,
+              verdict: 'untested',
+            },
+          });
+          if (tx.gameArtifactEvent) await tx.gameArtifactEvent.create({ data: {
+            gameId: job.gameId, action: 'candidate-built', actorUserId: work?.ownerId || null,
+            previousSdkTarget: workInput.sdkTarget || null, reason: `Candidate SDK ${workInput.sdkTarget || 'unknown'}`,
+          } }).catch(() => {});
+        }
+        return true;
+      }
 
       const gameChanged = await tx.game.updateMany({ where: { id: job.gameId, buildJobId: jobId }, data: gameUpdate });
       // Do not invalidate a newer build's runtime destination on a stale callback.

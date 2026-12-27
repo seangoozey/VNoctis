@@ -39,8 +39,16 @@ export function preflightTargetRelease(game) {
   return typeof parsed?.targetRelease === 'string' && parsed.targetRelease ? parsed.targetRelease : null;
 }
 
+export function hasPresentWebArtifact(game) {
+  if (typeof game?.webArtifactState === 'string' && game.webArtifactState) return game.webArtifactState === 'present';
+  return game?.buildStatus === 'built';
+}
+
 export function autoMeetsWebMinSpec(game) {
-  if (game?.buildStatus !== 'built') return false;
+  if (!hasPresentWebArtifact(game)) return false;
+  // Prebuilt ZIPs were not produced by our builder SDK pipeline; they start as
+  // Untested under `auto` until an admin explicitly chooses Web.
+  if (game?.buildSource === 'prebuilt-zip') return false;
   const target = (typeof game.builtSdkTarget === 'string' && game.builtSdkTarget) || preflightTargetRelease(game);
   if (!target) return true;
   const cmp = compareSdkVersions(target, MIN_AUTO_WEB_SDK);
@@ -68,7 +76,7 @@ function nativeCapableFlag(game) {
 
 export function galleryPlayMode(game, { nativeAllowed = true } = {}) {
   const eff = effectiveLaunchMode(game);
-  if (eff === 'web') return game?.buildStatus === 'built' ? 'web' : null;
+  if (eff === 'web') return hasPresentWebArtifact(game) ? 'web' : null;
   if (eff === 'native') return nativeAllowed && nativeCapableFlag(game) !== false ? 'native' : null;
   return null;
 }

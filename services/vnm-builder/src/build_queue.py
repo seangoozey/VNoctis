@@ -25,6 +25,7 @@ class QueuedJob:
     force_recompress: bool = False
     patches: list = field(default_factory=list)
     sdk_target: str | None = None
+    target_subdir: str | None = None
 
 
 @dataclass
@@ -83,7 +84,7 @@ class BuildQueue:
                 self._records[job_id] = record
                 status = record["status"]
                 if status == "building":
-                    recover_publication(self.builder.web_builds_path, job_id, record["game_path"])
+                    recover_publication(self.builder.web_builds_path, job_id, record["game_path"], record.get("target_subdir"))
                     status = "failed"
                     self._persist(job_id, status, error="Build interrupted by worker restart. Retry to build again.")
                 self._jobs[job_id] = JobState(job_id=job_id, status=status)
@@ -92,6 +93,7 @@ class BuildQueue:
                         job_id, record["game_id"], record["game_path"],
                         record["compress_assets"], record.get("force_recompress", False),
                         record.get("patches", []), record.get("sdk_target"),
+                        record.get("target_subdir"),
                     ))
             except Exception as error:
                 logger.error("Cannot recover queue record %s: %s", path, error)
@@ -114,21 +116,23 @@ class BuildQueue:
 
     # ── Public API ─────────────────────────────────────────
 
-    async def add(self, job_id: str, game_id: str, game_path: str, compress_assets: bool = True, force_recompress: bool = False, patches: list | None = None, sdk_target: str | None = None):
+    async def add(self, job_id: str, game_id: str, game_path: str, compress_assets: bool = True, force_recompress: bool = False, patches: list | None = None, sdk_target: str | None = None, target_subdir: str | None = None):
         """Enqueue a new build job."""
+        from build_storage import resolve_target_dir
         patches = json.loads(json.dumps(patches or []))
+        resolve_target_dir(self.builder.web_builds_path, game_path, target_subdir)
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job_id):
             raise ValueError("Invalid build job ID")
-        identity = (game_id, game_path, compress_assets, force_recompress, patches or [], sdk_target)
+        identity = (game_id, game_path, compress_assets, force_recompress, patches or [], sdk_target, target_subdir)
         if job_id in self._records:
             record = self._records[job_id]
-            previous = (record["game_id"], record["game_path"], record["compress_assets"], record.get("force_recompress", False), record.get("patches", []), record.get("sdk_target"))
+            previous = (record["game_id"], record["game_path"], record["compress_assets"], record.get("force_recompress", False), record.get("patches", []), record.get("sdk_target"), record.get("target_subdir"))
             if previous != identity:
                 raise ValueError("Build job ID reused for different inputs")
             return
-        self._records[job_id] = {"job_id": job_id, "game_id": game_id, "game_path": game_path, "compress_assets": compress_assets, "force_recompress": force_recompress, "patches": patches or [], "sdk_target": sdk_target}
+        self._records[job_id] = {"job_id": job_id, "game_id": game_id, "game_path": game_path, "compress_assets": compress_assets, "force_recompress": force_recompress, "patches": patches or [], "sdk_target": sdk_target, "target_subdir": target_subdir}
         self._persist(job_id, "queued")
-        job = QueuedJob(job_id=job_id, game_id=game_id, game_path=game_path, compress_assets=compress_assets, force_recompress=force_recompress, patches=patches or [], sdk_target=sdk_target)
+        job = QueuedJob(job_id=job_id, game_id=game_id, game_path=game_path, compress_assets=compress_assets, force_recompress=force_recompress, patches=patches or [], sdk_target=sdk_target, target_subdir=target_subdir)
         state = JobState(job_id=job_id, status="queued")
         self._jobs[job_id] = state
         await self._queue.put(job)
@@ -239,12 +243,13 @@ class BuildQueue:
                     compress_assets=job.compress_assets,
                     force_recompress=job.force_recompress,
                     sdk_target=job.sdk_target,
+                    target_subdir=job.target_subdir,
                     **({"patches": job.patches} if job.patches else {}),
                 ))
                 result = await state.task
                 state.status = "done"
-                self._persist(job.job_id, "done", webBuildPath=f"/web-builds/{Path(job.game_path).name}",
-                              saveDirectory=(result or {}).get("saveDirectory"))
+                self._persist(job.job_id, "done", webBuildPath=(result or {}).get("webBuildPath") or f"/web-builds/{Path(job.game_path).name}",
+                              saveDirectory=(result or {}).get("saveDirectory"), sizeBytes=(result or {}).get("sizeBytes"))
                 logger.info("Worker-%d completed job %s", worker_id, job.job_id)
 
             except asyncio.CancelledError:

@@ -178,7 +178,7 @@ def scan_game_preflight(
         if not game_id or not re.fullmatch(r"[a-f0-9]{32}", game_id):
             patch_errors.append("A valid gameId is required to apply enabled patches.")
         else:
-            patch_root = Path(builder.web_builds_path) / ".vnm-patches" / game_id
+            patch_root = getattr(builder, "patch_storage_path", Path(builder.web_builds_path) / ".vnm-patches") / game_id
             for patch in patches:
                 patch_id = str(patch.get("id", ""))
                 label = patch.get("name") or patch_id
@@ -651,5 +651,5 @@ def prepare_preflight_overlay(builder, game_path: str, work_dir: Path, patches: 
     if patches:
         if not game_id or not re.fullmatch(r"[a-f0-9]{32}", game_id):
             raise ValueError("A valid gameId is required to apply enabled patches")
-        apply_patches(str(overlay), str(Path(builder.web_builds_path) / ".vnm-patches"), game_id, patches)
+        apply_patches(str(overlay), str(getattr(builder, "patch_storage_path", Path(builder.web_builds_path) / ".vnm-patches")), game_id, patches)
     return overlay
