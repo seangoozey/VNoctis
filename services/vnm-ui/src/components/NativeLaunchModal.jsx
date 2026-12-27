@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import useAuth from '../hooks/useAuth';
+import { getNativePreset, matchNativePreset, readStoredNativePresetId, writeStoredNativePresetId } from '../lib/launchMode';
 
 const supportsDirectCanvas = typeof window !== 'undefined' && typeof window.MediaStreamTrackProcessor !== 'undefined';
 
@@ -21,10 +22,11 @@ function initialRenderMode() {
  */
 export default function NativeLaunchModal({ game, onClose }) {
   const navigate = useNavigate();
-  const { isAdmin } = useAuth();
-  const [resolution, setResolution] = useState('1920x1080');
-  const [gameFps, setGameFps] = useState(30);
-  const [bitrateMbps, setBitrateMbps] = useState(12);
+  const { isAdmin, user } = useAuth();
+  const initialPreset = getNativePreset(readStoredNativePresetId(user?.userId || user?.id));
+  const [resolution, setResolution] = useState(initialPreset.resolution);
+  const [gameFps, setGameFps] = useState(initialPreset.gameFps);
+  const [bitrateMbps, setBitrateMbps] = useState(initialPreset.bitrateMbps);
   const [renderMode, setRenderMode] = useState(initialRenderMode);
   const [skipSplash, setSkipSplash] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -83,6 +85,8 @@ export default function NativeLaunchModal({ game, onClose }) {
   };
 
   const goToSession = (sessionId, mode = renderMode) => {
+    const matched = matchNativePreset({ resolution, gameFps, bitrateMbps });
+    if (matched) writeStoredNativePresetId(user?.userId || user?.id, matched.id);
     try { localStorage.setItem('vnm-native-render-mode', mode); } catch { /* ignore */ }
     onClose();
     navigate(`/play-native/${game.id}?session=${encodeURIComponent(sessionId)}&rm=${encodeURIComponent(mode)}`);

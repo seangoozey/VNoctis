@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { generateGradient, formatRating, getRatingColor, truncate } from '../lib/utils';
+import { cardStatusMark } from '../lib/launchMode';
 
 /**
  * Individual game card for the library grid.
@@ -9,6 +10,7 @@ import { generateGradient, formatRating, getRatingColor, truncate } from '../lib
  */
 export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = true, r2Mode = false, nativeAllowed = false, nativeRunning = false }) {
   const [hovered, setHovered] = useState(false);
+  const statusMark = cardStatusMark(game);
 
   const title = game.vndbTitle || game.extractedTitle || 'Unknown';
   const coverUrl = game.coverPath
@@ -89,13 +91,27 @@ export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = 
           </button>
         )}
 
-        {/* Status overlays — below favorite heart in top-left of image area */}
-        <div className="absolute top-2 left-11 flex flex-col gap-1">
-          {game.metadataSource === 'unmatched' && (
-            <span className="px-2 py-0.5 rounded text-xs font-semibold bg-orange-600 text-white shadow">
-              Unmatched
-            </span>
-          )}
+        {/* Production launch-mode status mark — single row to the right of favorite heart */}
+        <div className="absolute top-2 left-11 flex flex-row items-center gap-1.5 z-10">
+          <span
+            data-testid="card-launch-status"
+            data-mode={statusMark.mode}
+            className={`flex items-center justify-center w-7 h-7 rounded-full shadow ${statusMark.circleClass}`}
+            title={statusMark.title}
+            aria-label={statusMark.label}
+          >
+            {statusMark.glyph === 'check' ? (
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
+              </svg>
+            ) : statusMark.glyph === 'x' ? (
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            ) : (
+              <span className="text-sm font-black leading-none">?</span>
+            )}
+          </span>
           {game.buildStatus === 'building' && (
             <span className="px-2 py-0.5 rounded text-xs font-semibold bg-blue-500 text-white shadow animate-pulse">
               Building…
@@ -106,43 +122,7 @@ export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = 
               Queued
             </span>
           )}
-          {game.buildStatus === 'built' && (
-            <span className="flex items-center justify-center w-6 h-6 rounded-full bg-green-600/80 text-white shadow">
-              {/* Checkmark icon */}
-              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
-              </svg>
-            </span>
-          )}
-          {game.buildStatus === 'failed' && (
-            <span className="flex items-center justify-center w-6 h-6 rounded-full bg-red-600/80 text-white shadow">
-              {/* X icon */}
-              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" strokeWidth={3} stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </span>
-          )}
         </div>
-
-        {/* Native play tags — bottom-left of image area, only for users allowed native streaming */}
-        {nativeAllowed && (nativeRunning || game.nativeCapable === true) && (
-          <div className="absolute bottom-2 left-2 flex items-center gap-1 z-10">
-            {nativeRunning && (
-              <span data-testid="card-native-running" className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-600 text-white shadow">
-                Native running
-              </span>
-            )}
-            {game.nativeCapable === true && (
-              <span
-                data-testid="card-native-tag"
-                title={game.nativeStreamWarning ? 'Playable via Native stream (Windows-only plugin warning)' : 'Playable via Native Linux stream on server'}
-                className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-900/90 text-emerald-100 ring-1 ring-emerald-400/40 shadow"
-              >
-                Native
-              </span>
-            )}
-          </div>
-        )}
 
         {/* Hide/Unhide button — bottom-right of image area, visible on hover (admin only) */}
         {isAdmin && onHide && (
@@ -176,16 +156,30 @@ export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = 
 
       {/* Info section below image */}
       <div className="px-3 py-2 bg-white dark:bg-gray-800">
-        {game.hidden && (
-          <span className="float-right ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-orange-500/20 text-orange-400">
-            Hidden
-          </span>
-        )}
         <h3 className="text-sm font-semibold text-gray-900 dark:text-white leading-tight line-clamp-2">
           {title}
         </h3>
         {game.developer && (
           <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 truncate">{game.developer}</p>
+        )}
+        {(game.hidden || game.metadataSource === 'unmatched' || (nativeAllowed && nativeRunning)) && (
+          <div className="mt-1 flex flex-wrap items-center gap-1.5" data-testid="card-info-tags">
+            {game.hidden && (
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-orange-500/20 text-orange-500 dark:text-orange-400">
+                Hidden
+              </span>
+            )}
+            {game.metadataSource === 'unmatched' && (
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-orange-600/15 text-orange-700 dark:text-orange-300 ring-1 ring-orange-500/30" data-testid="card-unmatched-tag">
+                Unmatched
+              </span>
+            )}
+            {nativeAllowed && nativeRunning && (
+              <span data-testid="card-native-running" className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-green-600/15 text-green-700 dark:text-green-300 ring-1 ring-green-500/30">
+                ● Native running
+              </span>
+            )}
+          </div>
         )}
         {r2Mode && game.buildStatus === 'built' && (
           <span className={`inline-block mt-1 text-[10px] font-medium ${

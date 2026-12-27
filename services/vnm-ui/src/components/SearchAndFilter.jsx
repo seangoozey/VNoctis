@@ -28,6 +28,8 @@ export default function SearchAndFilter({
   onBuildStatusFilterChange,
   metadataFilter,
   onMetadataFilterChange,
+  playModeFilter = 'all',
+  onPlayModeFilterChange,
   selectedTags,
   onToggleTag,
   availableTags,
@@ -93,6 +95,12 @@ export default function SearchAndFilter({
     { value: 'all', label: 'All' },
     { value: 'matched', label: 'Matched' },
     { value: 'unmatched', label: 'Unmatched' },
+  ];
+
+  const playModeOptions = [
+    { value: 'all', label: 'All' },
+    { value: 'web', label: 'Web' },
+    { value: 'native', label: 'Native' },
   ];
 
   return (
@@ -163,6 +171,19 @@ export default function SearchAndFilter({
             />
           ))}
         </FilterGroup>
+        {/* Production play mode group (Native matches launchMode === native-only production games) */}
+        {onPlayModeFilterChange && (
+          <FilterGroup label="Play">
+            {playModeOptions.map((opt) => (
+              <Chip
+                key={opt.value}
+                label={opt.label}
+                active={playModeFilter === opt.value}
+                onClick={() => onPlayModeFilterChange(opt.value)}
+              />
+            ))}
+          </FilterGroup>
+        )}
         {/* Tags toggle button */}
         {availableTags.length > 0 && (
           <TagsToggle

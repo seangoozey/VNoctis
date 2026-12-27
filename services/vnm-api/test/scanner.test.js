@@ -44,11 +44,18 @@ test('startup orphan cleanup preserves installed patches and system directories'
   await prisma.gamePatch.create({ data: { id: packageId, gameId, name: 'incest_patch.zip', position: 0,
     manifest: JSON.stringify({ files: [{ source: 'game/incest_patch.rpy', path: 'game/incest_patch.rpy', size: Buffer.byteLength(text), hash: createHash('sha256').update(text).digest('hex') }] }) } });
 
-  for (const directory of ['logs', '.vnm-staging', '.vnm-jobs', 'orphaned-build']) await mkdir(join(builds, directory), { recursive: true });
+  const nativeStageFile = join(builds, '.vnm-native-stage', 'a1b2c3d4', 'files', 'game', 'mod.rpy');
+  await mkdir(dirname(nativeStageFile), { recursive: true });
+  await writeFile(nativeStageFile, text);
+
+  for (const directory of ['logs', '.vnm-staging', '.vnm-jobs', '.vnm-native-bench', 'orphaned-build']) await mkdir(join(builds, directory), { recursive: true });
+  await writeFile(join(builds, 'stray-artifact'), 'old');
   await scanGamesDirectory(games, prisma, { info() {}, warn() {} });
 
   await access(patchFile);
+  await access(nativeStageFile);
   assert.equal(await prisma.gamePatch.count({ where: { gameId } }), 1);
-  for (const directory of ['logs', '.vnm-staging', '.vnm-jobs']) await access(join(builds, directory));
+  for (const directory of ['logs', '.vnm-staging', '.vnm-jobs', '.vnm-native-stage', '.vnm-native-bench']) await access(join(builds, directory));
   await assert.rejects(access(join(builds, 'orphaned-build')));
+  await assert.rejects(access(join(builds, 'stray-artifact')));
 });

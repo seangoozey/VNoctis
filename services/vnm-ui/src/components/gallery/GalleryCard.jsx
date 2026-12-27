@@ -1,20 +1,24 @@
 import { useState } from 'react';
 import { generateGradient, formatRating, getRatingColor, truncate } from '../../lib/utils';
+import { galleryPlayMode } from '../../lib/launchMode';
+import NativePresetSelect from '../NativePresetSelect';
 
 /**
  * Netflix-style portrait poster card for the gallery.
- * Shows cover image in ~2:3 aspect ratio with hover effects.
- *
- * @param {{
- *   game: object,
- *   onClick: (game: object) => void,
- *   onPlay?: (game: object) => void,
- *   onFavorite?: (gameId: string) => void,
- *   size?: 'normal' | 'large',
- *   fluid?: boolean,
- * }} props
+ * Shows cover image in ~2:3 aspect ratio with hover effects, a mode indicator,
+ * and (for native games) a preset dropdown that launches straight into native play.
  */
-export default function GalleryCard({ game, onClick, onPlay, onFavorite, onPublish, r2Mode = false, size = 'normal', fluid = false }) {
+export default function GalleryCard({
+  game,
+  onClick,
+  onPlay,
+  onFavorite,
+  onPublish,
+  r2Mode = false,
+  size = 'normal',
+  fluid = false,
+  nativePlay,
+}) {
   const [hovered, setHovered] = useState(false);
   const [imgError, setImgError] = useState(false);
 
@@ -27,6 +31,12 @@ export default function GalleryCard({ game, onClick, onPlay, onFavorite, onPubli
 
   const widthClass = fluid ? 'w-full' : (size === 'large' ? 'w-72 sm:w-80' : 'w-56 sm:w-72');
 
+  const nativeAllowed = Boolean(nativePlay?.nativeAllowed);
+  const activeSession = nativePlay?.activeByGame?.[game.id] || null;
+  const mode = galleryPlayMode(game, { nativeAllowed });
+  const isNative = mode === 'native' || Boolean(activeSession);
+  const isStarting = nativePlay?.launchingGameId === game.id;
+
   return (
     <div
       className={`gallery-card-hover relative ${fluid ? '' : 'flex-shrink-0'} ${widthClass} cursor-pointer select-none group`}
@@ -38,14 +48,12 @@ export default function GalleryCard({ game, onClick, onPlay, onFavorite, onPubli
       <div className="relative aspect-[4/3] w-full rounded-md overflow-hidden shadow-lg shadow-black/40">
         {coverUrl ? (
           <>
-            {/* Blurred background fill — prevents empty space for any aspect ratio */}
             <img
               src={coverUrl}
               alt=""
               aria-hidden="true"
               className="absolute inset-0 w-full h-full object-cover scale-110 blur-xl brightness-[0.35]"
             />
-            {/* Actual uncropped image — always fully visible */}
             <img
               src={coverUrl}
               alt={title}
@@ -55,10 +63,7 @@ export default function GalleryCard({ game, onClick, onPlay, onFavorite, onPubli
             />
           </>
         ) : (
-          <div
-            className="absolute inset-0"
-            style={{ background: gradient }}
-          >
+          <div className="absolute inset-0" style={{ background: gradient }}>
             <div className="flex items-center justify-center h-full">
               <span className="text-5xl font-bold text-white/20 select-none">
                 {title.charAt(0).toUpperCase()}
@@ -104,10 +109,19 @@ export default function GalleryCard({ game, onClick, onPlay, onFavorite, onPubli
 
         {/* Rating badge — top-right */}
         {game.vndbRating != null && (
-          <div
-            className={`absolute top-2 right-2 px-2 py-0.5 rounded text-xs font-bold text-white shadow-md ${getRatingColor(game.vndbRating)}`}
-          >
+          <div className={`absolute top-2 right-2 px-2 py-0.5 rounded text-xs font-bold text-white shadow-md ${getRatingColor(game.vndbRating)}`}>
             {formatRating(game.vndbRating)}
+          </div>
+        )}
+
+        {/* Mode indicator — bottom-left, visible without hover */}
+        {(mode || activeSession) && (
+          <div className="absolute bottom-2 left-2 z-10 pointer-events-none" data-testid="gallery-mode-badge">
+            <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shadow ${
+              isNative ? 'bg-green-600 text-white' : 'bg-blue-600 text-white'
+            }`}>
+              {activeSession ? '● Native running' : (isNative ? 'Native' : 'Web')}
+            </span>
           </div>
         )}
 
@@ -129,22 +143,26 @@ export default function GalleryCard({ game, onClick, onPlay, onFavorite, onPubli
             </p>
           )}
           {/* Action buttons row on hover */}
-          <div className="flex items-center gap-2">
-            {/* Play button */}
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               onClick={(e) => {
                 e.stopPropagation();
                 onPlay?.(game);
               }}
-              className="w-8 h-8 flex items-center justify-center rounded-full bg-white text-black hover:bg-gray-200 transition-colors shadow-lg"
-              aria-label={`Play ${title}`}
+              disabled={isStarting}
+              className="h-8 px-3 flex items-center gap-1.5 rounded-full bg-white text-black hover:bg-gray-200 disabled:opacity-60 transition-colors shadow-lg text-xs font-bold"
+              aria-label={activeSession ? `Resume ${title}` : `Play ${title}`}
+              data-testid="gallery-card-play"
             >
-              <svg className="w-4 h-4 ml-0.5" fill="currentColor" viewBox="0 0 24 24">
+              <svg className="w-3.5 h-3.5 ml-0.5" fill="currentColor" viewBox="0 0 24 24">
                 <path d="M8 5v14l11-7z" />
               </svg>
+              <span>{isStarting ? 'Starting…' : (activeSession ? 'Resume' : 'Play')}</span>
             </button>
+            <span className="text-[11px] font-medium text-gray-300" data-testid="gallery-card-action-label">
+              {activeSession ? 'Resume native session' : (isNative ? 'Play · Native' : 'Play · Web')}
+            </span>
 
-            {/* Publish button — admin + R2 mode only */}
             {r2Mode && onPublish && game.buildStatus === 'built' && (
               <button
                 onClick={(e) => {
@@ -164,12 +182,27 @@ export default function GalleryCard({ game, onClick, onPlay, onFavorite, onPubli
         </div>
       </div>
 
-      {/* Title below poster (visible when not hovered) */}
+      {/* Title below poster */}
       <div className={`mt-2 transition-opacity duration-200 ${hovered ? 'opacity-0' : 'opacity-100'}`}>
         <h3 className="text-xs font-medium text-gray-300 leading-tight line-clamp-2">
           {title}
         </h3>
       </div>
+
+      {/* Native preset picker — always visible on native cards so touch users can reach it */}
+      {isNative && nativePlay && (
+        <div
+          className="mt-2 flex items-center gap-2"
+          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <NativePresetSelect
+            value={nativePlay.presetId}
+            onChange={nativePlay.setPresetId}
+            disabled={isStarting}
+          />
+        </div>
+      )}
     </div>
   );
 }

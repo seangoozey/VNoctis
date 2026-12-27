@@ -73,6 +73,8 @@ export default function Library({ r2Mode = false }) {
     setBuildStatusFilter,
     metadataFilter,
     setMetadataFilter,
+    playModeFilter,
+    setPlayModeFilter,
     selectedTags,
     toggleTag,
     sortBy,
@@ -239,6 +241,8 @@ export default function Library({ r2Mode = false }) {
         onBuildStatusFilterChange={setBuildStatusFilter}
         metadataFilter={metadataFilter}
         onMetadataFilterChange={setMetadataFilter}
+        playModeFilter={playModeFilter}
+        onPlayModeFilterChange={setPlayModeFilter}
         selectedTags={selectedTags}
         onToggleTag={toggleTag}
         availableTags={availableTags}

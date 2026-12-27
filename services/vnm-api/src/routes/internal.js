@@ -122,7 +122,10 @@ export default async function internalRoutes(fastify) {
 
     if (status === 'done') {
       const work = await fastify.prisma.workJob.findUnique({ where: { id: jobId } });
-      gameUpdate.builtPatchRevision = work ? (JSON.parse(work.input).patchRevision || 0) : 0;
+      let workInput = {};
+      try { workInput = work?.input ? JSON.parse(work.input) : {}; } catch { workInput = {}; }
+      gameUpdate.builtPatchRevision = workInput.patchRevision || 0;
+      gameUpdate.builtSdkTarget = typeof workInput.sdkTarget === 'string' && workInput.sdkTarget ? workInput.sdkTarget : null;
       gameUpdate.buildStatus = 'built';
       gameUpdate.builtAt = now;
       gameUpdate.webSaveDirectory = saveDirectory;

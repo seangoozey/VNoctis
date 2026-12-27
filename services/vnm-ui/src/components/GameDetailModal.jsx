@@ -9,6 +9,9 @@ import MetadataEditModal from './MetadataEditModal';
 import SaveHistoryModal from './SaveHistoryModal';
 import PatchManagerModal from './PatchManagerModal';
 import NativeLaunchModal from './NativeLaunchModal';
+import LaunchModeSelect from './LaunchModeSelect';
+import BuildStatusSection from './BuildStatusSection';
+import { effectiveLaunchMode, isNativeOnlyGame, MODE_BADGES } from '../lib/launchMode';
 import {
   formatRating,
   formatDate,
@@ -56,6 +59,9 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [showSaveHistory, setShowSaveHistory] = useState(false);
   const [showPatches, setShowPatches] = useState(false);
   const [showNativeLaunch, setShowNativeLaunch] = useState(false);
+  const [modeSaving, setModeSaving] = useState(false);
+  const [modeError, setModeError] = useState(null);
+  const [compression, setCompression] = useState(null);
   const [nativeStatus, setNativeStatus] = useState(null);
   const [activeNativeSession, setActiveNativeSession] = useState(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -105,6 +111,16 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       window.scrollTo(0, scrollY);
     };
   }, []);
+
+  // Fetch on-disk asset compression metadata for the Build Status section.
+  useEffect(() => {
+    if (!gameId) { setCompression(null); return; }
+    let cancelled = false;
+    api.get(`/library/${gameId}/compression`)
+      .then((d) => { if (!cancelled) setCompression(d); })
+      .catch(() => { if (!cancelled) setCompression(null); });
+    return () => { cancelled = true; };
+  }, [gameId, game?.buildStatus]);
 
   // Check whether native container streaming is enabled and permitted for this user.
   useEffect(() => {
@@ -184,6 +200,24 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     onClose();
     navigate(`/play-native/${gameId}?session=${activeNativeSession.id}`);
   }, [activeNativeSession, onClose, navigate, gameId]);
+
+  const handleLaunchModeChange = useCallback(async (nextMode) => {
+    if (!game || modeSaving) return;
+    const previousMode = game.launchMode;
+    setModeError(null);
+    setModeSaving(true);
+    setGame((prev) => (prev ? { ...prev, launchMode: nextMode } : prev));
+    try {
+      const updated = await api.patch(`/library/${gameId}`, { launchMode: nextMode });
+      setGame(updated);
+      window.dispatchEvent(new Event('vnm:library-refresh'));
+    } catch (err) {
+      setGame((prev) => (prev ? { ...prev, launchMode: previousMode } : prev));
+      setModeError(err?.message || 'Failed to save launch mode.');
+    } finally {
+      setModeSaving(false);
+    }
+  }, [game, gameId, modeSaving]);
 
   const handleBuild = useCallback(() => {
     if (buildTriggered) return;
@@ -282,17 +316,18 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   }, [game, gameId]);
 
   // Derived values
-  const buildLogStatuses = ['built', 'stale', 'failed'];
-  const isBuildFailed = game?.buildStatus === 'failed';
-
   const title = game?.vndbTitle || game?.extractedTitle || 'Unknown';
   const coverUrl = game?.coverPath
     ? `/api/v1/covers/${game.id}?t=${encodeURIComponent(game.updatedAt || '')}`
     : null;
   const gradient = generateGradient(title);
-  const buildBadge = game ? getBuildStatusBadge(game.buildStatus) : null;
   const metaBadge = game ? getMetadataSourceBadge(game.metadataSource) : null;
   const isBuilt = game?.buildStatus === 'built';
+  const effMode = effectiveLaunchMode(game);
+  const nativeOnly = isNativeOnlyGame(game);
+  const modeBadge = MODE_BADGES[effMode];
+  const nativePermitted = Boolean(nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false);
+  const nativeKnownUnsupported = game?.nativeCapable === false && !activeNativeSession;
   const screenshots = (game?.screenshots || []).slice(0, 8);
   const nonSpoilerTags = (game?.tags || []).filter((t) => !t.spoiler || t.spoiler === 0);
   const spoilerTags = (game?.tags || []).filter((t) => t.spoiler && t.spoiler > 0);
@@ -402,41 +437,32 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                       ⏱ {formatLength(game.lengthMinutes)}
                     </span>
                   )}
-                  {buildBadge && (
-                    isAdmin && buildLogStatuses.includes(game?.buildStatus) && game?.buildJobId ? (
-                      <Link
-                        to={`/build-log/${game.buildJobId}`}
-                          onClick={onClose}
-                        className={`px-3 py-1 rounded-full text-xs font-medium cursor-pointer hover:ring-2 ${isBuildFailed ? 'hover:ring-red-400/50' : 'hover:ring-gray-400/50'} transition-all ${buildBadge.colorClass} inline-flex items-center gap-1`}
-                        title="View build log"
-                      >
-                        {buildBadge.label}
-                      </Link>
-                    ) : (
-                      <span className={`px-3 py-1 rounded-full text-xs font-medium ${buildBadge.colorClass}`}>
-                        {buildBadge.label}
-                      </span>
-                    )
-                  )}
                   {metaBadge && (
                     <span className={`px-3 py-1 rounded-full text-xs font-medium ${metaBadge.colorClass}`}>
                       {metaBadge.label}
                     </span>
                   )}
-                  {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && game?.nativeCapable === true && (
+                  <span
+                    className={`px-3 py-1 rounded-full text-xs font-medium ${modeBadge.colorClass}`}
+                    title={modeBadge.title}
+                    data-testid="modal-production-mode-badge"
+                  >
+                    {effMode === 'web' ? 'Web' : modeBadge.label}
+                  </span>
+                  {nativePermitted && game?.nativeCapable === true && !nativeOnly && (
                     <span
-                      className="px-3 py-1 rounded-full text-xs font-medium bg-emerald-700/80 text-emerald-50"
+                      className="px-3 py-1 rounded-full text-xs font-medium bg-green-900/80 text-green-100 ring-1 ring-green-400/30"
                       title={game.nativeStreamWarning
-                        ? 'Playable via Native Linux stream on server. Contains Windows-only native plugins; behavior may differ.'
-                        : 'Playable via Native Linux stream on the server (separate saves from web play)'}
+                        ? 'Native-capable for admin testing. Contains Windows-only native plugins; behavior may differ.'
+                        : 'Native-capable for admin testing. Set Gallery launch mode to Native only to publish it that way.'}
                       data-testid="modal-native-capable-tag"
                     >
-                      Native{game.nativeStreamWarning ? ' ⚠' : ''}
+                      Native capable{game.nativeStreamWarning ? ' ⚠' : ''}
                     </span>
                   )}
-                  {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && activeNativeSession && (
+                  {nativePermitted && activeNativeSession && (
                     <span
-                      className="px-3 py-1 rounded-full text-xs font-medium bg-emerald-600 text-white"
+                      className="px-3 py-1 rounded-full text-xs font-medium bg-green-600 text-white"
                       data-testid="modal-native-running-badge"
                     >
                       ● Native session running
@@ -447,26 +473,48 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 {game.patchRevision !== game.builtPatchRevision && <p className="mb-3 text-sm text-amber-700 dark:text-amber-300">Patch configuration changed. Rebuild to apply it.</p>}
                 {/* 4. Action buttons */}
                 <div className="flex flex-wrap gap-3 mb-6">
-                  <button
-                    onClick={handlePlay}
-                    title={activeNativeSession ? 'Web play runs in this browser with separate saves; your native session keeps running on the server' : undefined}
-                    className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
-                  >
-                    {isBuilt ? '▶ Play' : '▶ Build & Play'}
-                  </button>
-                  {nativeStatus?.enabled && nativeStatus?.nativeAllowed !== false && (game?.nativeCapable !== false || activeNativeSession) && (
+                  {/* Admin gets both Play and Native for testing; non-admin gets only production Play */}
+                  {(isAdmin || effMode === 'web') && (
+                    <button
+                      onClick={handlePlay}
+                      disabled={!isAdmin && !isBuilt}
+                      title={!isAdmin && !isBuilt
+                        ? 'Web build is not available yet'
+                        : activeNativeSession
+                          ? 'Web play runs in this browser with separate saves; your native session keeps running on the server'
+                          : (isAdmin ? 'Test Web play in browser' : 'Play in browser')}
+                      className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:bg-blue-900/60 disabled:text-blue-200/70 disabled:cursor-not-allowed text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
+                    >
+                      {isBuilt ? '▶ Play' : (isAdmin ? '▶ Build & Play' : '▶ Play')}
+                    </button>
+                  )}
+                  {(isAdmin || nativeOnly) && nativePermitted && (game?.nativeCapable !== false || activeNativeSession || isAdmin) && (
                     <button
                       onClick={activeNativeSession ? handleResumeNative : () => setShowNativeLaunch(true)}
-                      className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
-                      title={activeNativeSession
-                        ? 'Resume your running native session'
-                        : `Stream native Linux game from server GPU (online only, uses server resources)${game.nativeStreamWarning ? ' — Windows-only plugin warning' : ''}`}
+                      disabled={nativeKnownUnsupported}
+                      className="px-5 py-2.5 bg-green-600 hover:bg-green-500 disabled:bg-green-900/60 disabled:text-green-200/70 disabled:cursor-not-allowed text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
+                      title={nativeKnownUnsupported
+                        ? 'Native stream unavailable: preflight found no Linux runtime for this game'
+                        : activeNativeSession
+                          ? 'Resume your running native session'
+                          : `Stream native Linux game from server GPU (online only, uses server resources)${game.nativeStreamWarning ? ' — Windows-only plugin warning' : ''}`}
                       data-testid={activeNativeSession ? 'native-resume-btn' : 'native-launch-open'}
                     >
                       {activeNativeSession ? '▶ Resume' : '▶ Native'}
                     </button>
                   )}
-                  <button onClick={() => setShowSaveHistory(true)} className="px-4 py-2.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white font-medium rounded-lg transition-colors duration-200 text-sm"><span aria-hidden="true">💾 </span>Save history</button>
+                  {!isAdmin && effMode !== 'web' && !(nativeOnly && nativePermitted && (game?.nativeCapable !== false || activeNativeSession)) && (
+                    <button
+                      disabled
+                      title={nativeOnly ? 'Native streaming is disabled for your account or unavailable on server' : 'This game is not currently available to play'}
+                      className="px-5 py-2.5 bg-gray-300 dark:bg-gray-700 text-gray-500 dark:text-gray-400 font-semibold rounded-lg text-sm cursor-not-allowed"
+                    >
+                      Unavailable
+                    </button>
+                  )}
+                  {!nativeOnly && (
+                    <button onClick={() => setShowSaveHistory(true)} className="px-4 py-2.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white font-medium rounded-lg transition-colors duration-200 text-sm"><span aria-hidden="true">💾 </span>Save history</button>
+                  )}
                   {isAdmin && (
                     (buildTriggered || ['queued', 'building'].includes(game?.buildStatus)) && game?.buildJobId ? (
                       <Link
@@ -584,6 +632,16 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                     </a>
                   )}
                 </div>
+
+                {isAdmin && (
+                  <>
+                    <BuildStatusSection game={game} compression={compression} onClose={onClose} />
+                    <LaunchModeSelect game={game} saving={modeSaving} onChange={handleLaunchModeChange} />
+                    {modeError && (
+                      <p className="mb-4 text-xs text-red-600 dark:text-red-400" data-testid="launch-mode-error">{modeError}</p>
+                    )}
+                  </>
+                )}
 
 
                 {/* 5. Synopsis */}
@@ -850,7 +908,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
 
       {/* Metadata edit modal */}
       {showPatches && isAdmin && game && <PatchManagerModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowPatches(false)} onChanged={async () => { setGame(await api.get(`/library/${gameId}`)); window.dispatchEvent(new Event('vnm:library-refresh')); }} onBuild={handleBuild} hasBuild={Boolean(game.webBuildPath)} />}
-      {showSaveHistory && game && <SaveHistoryModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowSaveHistory(false)} onPlay={handlePlay} />}
+      {showSaveHistory && game && !nativeOnly && <SaveHistoryModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowSaveHistory(false)} onPlay={handlePlay} />}
       {showNativeLaunch && game && (
         <NativeLaunchModal
           game={{ id: gameId, title, nativeStreamWarning: game.nativeStreamWarning, enabledPatchCount: game.enabledPatchCount }}
