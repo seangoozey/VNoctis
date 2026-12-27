@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useParams, Link, useNavigate } from 'react-router-dom';
 import useBuildLog from '../hooks/useBuildLog';
 import api from '../hooks/useApi';
 import { stageLabels } from '../utils/jobLog';
@@ -11,6 +11,7 @@ import { stageLabels } from '../utils/jobLog';
  */
 export default function BuildLog() {
   const { jobId } = useParams();
+  const navigate = useNavigate();
   const { lines, connected, error, stage, status: liveStatus, omitted } = useBuildLog(jobId);
   const [job, setJob] = useState(null);
   const [jobError, setJobError] = useState(null);
@@ -98,8 +99,13 @@ export default function BuildLog() {
         <div className="flex items-center gap-3 min-w-0">
           <Link
             to="/admin/jobs"
+            onClick={(e) => {
+              // Return to the page you opened the log from (e.g. game modal on
+              // Library) when there is SPA history; direct links go to Jobs.
+              if (window.history.state?.idx > 0) { e.preventDefault(); navigate(-1); }
+            }}
             className="text-gray-400 hover:text-white transition-colors shrink-0"
-            title="Back to Jobs"
+            title="Back"
           >
             <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />

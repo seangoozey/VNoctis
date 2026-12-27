@@ -10,6 +10,7 @@ export default function useBuildLog(jobId) {
     setState({ lines: [], connected: false, error: null });
     if (!jobId) return () => controller.abort();
     async function poll() {
+      if (controller.signal.aborted || !active) return;
       let delay = 1000;
       try {
         const response = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/log?offset=${offset}`, {
@@ -34,9 +35,9 @@ export default function useBuildLog(jobId) {
         if (error.permanent) return;
         delay = 2000;
       }
-      if (active) timer = setTimeout(poll, delay);
+      if (active && !controller.signal.aborted) timer = setTimeout(() => { poll().catch(() => {}); }, delay);
     }
-    poll();
+    poll().catch(() => {});
     return () => { active = false; clearTimeout(timer); controller.abort(); };
   }, [jobId]);
   return state;

@@ -47,7 +47,9 @@ export default function Library({ r2Mode = false }) {
         const ids = new Set((d.items || [])
           .filter((s) => s.status === 'running' || s.status === 'starting')
           .map((s) => s.gameId));
-        setRunningNativeIds(ids);
+        // Bail out of state updates when membership hasn't changed so the 15s
+        // native poll never needlessly re-renders Library (and open modals).
+        setRunningNativeIds(prev => (prev.size === ids.size && [...ids].every(id => prev.has(id)) ? prev : ids));
       } catch { /* keep last known state on transient failure */ }
     };
     refresh();
@@ -155,12 +157,12 @@ export default function Library({ r2Mode = false }) {
     refetch({ silent: true });
   }, [refetch]);
 
-  const handleModalClose = () => {
+  const handleModalClose = useCallback(() => {
     setSelectedGameId(null);
     // Silent refetch preserves the current game list (and scroll position)
     // while updating data in the background.
-    refetch({ silent: true });
-  };
+    void refetch({ silent: true })?.catch?.(() => {});
+  }, [refetch]);
 
   // Loading state — show skeleton cards
   if (loading) {

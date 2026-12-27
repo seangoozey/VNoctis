@@ -80,3 +80,24 @@ test('UI contracts for candidate test-play, artifact manager, and folder import 
   assert.match(importModal, /data-testid="import-folder-input"/);
   assert.match(importModal, /uploadFolderToServer/);
 });
+
+test('modal focus stability, Build… replacement of Build & Play, and log polling abort guards', () => {
+  const modal = source('src/components/GameDetailModal.jsx');
+  assert.doesNotMatch(modal, /Build & Play/);
+  assert.match(modal, /🔨 Build…/);
+  assert.match(modal, /onClick=\{!isBuilt && isAdmin \? handleBuild : handlePlay\}/);
+  assert.match(modal, /onCloseRef\.current\?\.\(\)/);
+  assert.match(modal, /\}, \[showSaveHistory, showPatches, showNativeLaunch\]\);/);
+  assert.doesNotMatch(modal, /\[onClose, showSaveHistory/);
+
+  const library = source('src/pages/Library.jsx');
+  assert.match(library, /const handleModalClose = useCallback\(/);
+  assert.match(library, /setRunningNativeIds\(prev =>/);
+
+  const player = source('src/pages/Player.jsx');
+  assert.match(player, /<BuildProgress\s+gameId=\{gameId\}/);
+
+  const logHook = source('src/hooks/useBuildLog.js');
+  assert.doesNotMatch(logHook, /\bpoll\(\);/);
+  assert.match(logHook, /controller\.signal\.aborted/);
+});

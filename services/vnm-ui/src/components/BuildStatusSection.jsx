@@ -277,7 +277,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             <div><dt className="inline text-gray-500 dark:text-gray-400">Job SDK: </dt><dd className="inline text-gray-900 dark:text-gray-100">{bd?.sdkTarget || '—'}</dd></div>
           </dl>
           {game?.buildJobId && (
-            <Link to={`/build-log/${game.buildJobId}`} onClick={onClose} className="inline-block mt-1.5 text-blue-600 dark:text-blue-400 hover:underline font-medium">
+            <Link to={`/build-log/${game.buildJobId}`} className="inline-block mt-1.5 text-blue-600 dark:text-blue-400 hover:underline font-medium">
               View build log
             </Link>
           )}
@@ -368,7 +368,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                     </select>
                   </label>
                   {c.jobId && (
-                    <Link to={`/build-log/${c.jobId}`} onClick={onClose} className="text-blue-600 dark:text-blue-400 hover:underline font-medium">Log</Link>
+                    <Link to={`/build-log/${c.jobId}`} className="text-blue-600 dark:text-blue-400 hover:underline font-medium">Log</Link>
                   )}
                   <button
                     type="button"

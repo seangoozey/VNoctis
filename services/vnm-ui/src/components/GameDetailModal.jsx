@@ -51,7 +51,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       } catch { /* Keep the last known state while reconnecting. */ }
       if (active) timer = setTimeout(poll, 2000);
     }
-    timer = setTimeout(poll, 2000);
+    timer = setTimeout(() => { poll().catch(() => {}); }, 2000);
     return () => { active = false; clearTimeout(timer); controller.abort(); };
   }, [gameId, game?.buildStatus]);
   const [refreshTriggered, setRefreshTriggered] = useState(false);
@@ -147,25 +147,33 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
         const d = await api.get('/native/sessions');
         if (!active) return;
         const match = (d.items || []).find((s) => s.gameId === gameId && (s.status === 'running' || s.status === 'starting'));
-        setActiveNativeSession(match || null);
+        setActiveNativeSession(prev => (prev?.id === match?.id && prev?.status === match?.status ? prev : (match || null)));
       } catch {
         if (active) setActiveNativeSession(null);
       }
     };
-    check();
-    const timer = setInterval(check, 10000);
+    check().catch(() => {});
+    const timer = setInterval(() => { check().catch(() => {}); }, 10000);
     return () => { active = false; clearInterval(timer); };
   }, [gameId, nativeStatus?.enabled, nativeStatus?.nativeAllowed, showNativeLaunch]);
 
-  // Focus trap & Escape key
+  // Keep latest onClose in a ref so parent re-renders (e.g. Library's 15s native
+  // session poll creating a new handler) never re-run the focus effect and
+  // steal focus from open selects or text inputs.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Focus trap & Escape key — only (re)initializes on mount or submodal changes.
   useEffect(() => {
     if (showSaveHistory || showPatches || showNativeLaunch) return;
     previousFocusRef.current = document.activeElement;
-    modalRef.current?.focus();
+    if (modalRef.current && !modalRef.current.contains(document.activeElement)) {
+      modalRef.current.focus();
+    }
 
     const handleKey = (e) => {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current?.();
         return;
       }
       // Focus trap
@@ -189,9 +197,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     window.addEventListener('keydown', handleKey);
     return () => {
       window.removeEventListener('keydown', handleKey);
-      previousFocusRef.current?.focus();
+      const prev = previousFocusRef.current;
+      if (prev && prev.isConnected) prev.focus();
     };
-  }, [onClose, showSaveHistory, showPatches, showNativeLaunch]);
+  }, [showSaveHistory, showPatches, showNativeLaunch]);
 
   // Action handlers
   const handlePlay = useCallback(() => {
@@ -525,16 +534,18 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   {/* Admin gets both Play and Native for testing; non-admin gets only production Play */}
                   {(isAdmin || effMode === 'web') && (
                     <button
-                      onClick={handlePlay}
+                      onClick={!isBuilt && isAdmin ? handleBuild : handlePlay}
                       disabled={!isAdmin && !isBuilt}
                       title={!isAdmin && !isBuilt
                         ? 'Web build is not available yet'
-                        : activeNativeSession
-                          ? 'Web play runs in this browser with separate saves; your native session keeps running on the server'
-                          : (isAdmin ? 'Test Web play in browser' : 'Play in browser')}
+                        : !isBuilt
+                          ? 'Choose build options to create a web build'
+                          : activeNativeSession
+                            ? 'Web play runs in this browser with separate saves; your native session keeps running on the server'
+                            : (isAdmin ? 'Test Web play in browser' : 'Play in browser')}
                       className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:bg-blue-900/60 disabled:text-blue-200/70 disabled:cursor-not-allowed text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
                     >
-                      {isBuilt ? '▶ Play' : (isAdmin ? '▶ Build & Play' : '▶ Play')}
+                      {isBuilt ? '▶ Play' : (isAdmin ? '🔨 Build…' : '▶ Play')}
                     </button>
                   )}
                   {(isAdmin || nativeOnly) && nativePermitted && (game?.nativeCapable !== false || activeNativeSession || isAdmin) && (
@@ -568,7 +579,6 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                     (buildTriggered || ['queued', 'building'].includes(game?.buildStatus)) && game?.buildJobId ? (
                       <Link
                         to={`/build-log/${game?.buildJobId}`}
-                          onClick={onClose}
                         className="px-4 py-2.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white font-medium rounded-lg transition-colors duration-200 text-sm inline-flex items-center gap-1.5"
                       >
                         🔨 View Build Log
