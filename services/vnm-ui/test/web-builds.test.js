@@ -58,9 +58,11 @@ test('BuildLog UI supports full-line viewing and collapsed progress groups', () 
   assert.doesNotMatch(logPage, /<details open/);
 });
 
-test('GameSdkStatus exposes exact SDK target override and 7.6.3 preset', () => {
+test('GameSdkStatus exposes downloaded SDK dropdown with Recommended and Target and no 7.6.3 text preset', () => {
   const sdkStatus = readFileSync(new URL('../src/components/GameSdkStatus.jsx', import.meta.url), 'utf8');
-  assert.match(sdkStatus, /sdk-target-input/);
-  assert.match(sdkStatus, /sdk-target-763/);
-  assert.match(sdkStatus, /savePolicy\('7\.6\.3'\)/);
+  assert.match(sdkStatus, /sdk-target-select/);
+  assert.match(sdkStatus, /buildSdkTargetChoices/);
+  assert.match(sdkStatus, /api\.get\('\/sdk'/);
+  assert.doesNotMatch(sdkStatus, /sdk-target-763/);
+  assert.doesNotMatch(sdkStatus, /sdk-target-input/);
 });
