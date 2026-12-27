@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { generateGradient, formatRating, getRatingColor, truncate } from '../../lib/utils';
+import { galleryPlayMode } from '../../lib/launchMode';
+import NativePresetSelect from '../NativePresetSelect';
 
 /**
  * Auto-rotation interval in ms.
@@ -16,7 +18,7 @@ const ROTATE_INTERVAL = 15000;
  *   onPlay: (game: object) => void,
  * }} props
  */
-export default function GalleryHero({ games, onMoreInfo, onPlay }) {
+export default function GalleryHero({ games, onMoreInfo, onPlay, nativePlay }) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [fadeState, setFadeState] = useState('visible'); // 'visible' | 'fading-out' | 'fading-in'
   const timerRef = useRef(null);
@@ -148,16 +150,40 @@ export default function GalleryHero({ games, onMoreInfo, onPlay }) {
         )}
 
         {/* Action buttons */}
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => onPlay?.(game)}
-            className="flex items-center gap-2 px-6 py-3 bg-white hover:bg-gray-200 text-black font-bold rounded-md text-sm sm:text-base transition-colors shadow-lg"
-          >
-            <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
-              <path d="M8 5v14l11-7z" />
-            </svg>
-            Play
-          </button>
+        <div className="flex flex-wrap items-center gap-3">
+          {(() => {
+            const activeSession = nativePlay?.activeByGame?.[game.id] || null;
+            const isNative = activeSession || galleryPlayMode(game, { nativeAllowed: Boolean(nativePlay?.nativeAllowed) }) === 'native';
+            const starting = nativePlay?.launchingGameId === game.id;
+            return (
+              <>
+                <button
+                  onClick={() => onPlay?.(game)}
+                  disabled={starting}
+                  className="flex items-center gap-2 px-6 py-3 bg-white hover:bg-gray-200 disabled:opacity-60 text-black font-bold rounded-md text-sm sm:text-base transition-colors shadow-lg"
+                  data-testid="gallery-hero-play"
+                >
+                  <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
+                    <path d="M8 5v14l11-7z" />
+                  </svg>
+                  {starting ? 'Starting…' : (activeSession ? 'Resume' : 'Play')}
+                </button>
+                <span
+                  className={`px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider ${isNative ? 'bg-emerald-600 text-white' : 'bg-blue-600 text-white'}`}
+                  data-testid="gallery-hero-mode-badge"
+                >
+                  {isNative ? 'Native' : 'Web'}
+                </span>
+                {isNative && nativePlay && (
+                  <NativePresetSelect
+                    value={nativePlay.presetId}
+                    onChange={nativePlay.setPresetId}
+                    disabled={Boolean(activeSession) || starting}
+                  />
+                )}
+              </>
+            );
+          })()}
           <button
             onClick={() => onMoreInfo?.(game)}
             className="flex items-center gap-2 px-6 py-3 bg-gray-600/70 hover:bg-gray-600 text-white font-semibold rounded-md text-sm sm:text-base transition-colors backdrop-blur-sm"

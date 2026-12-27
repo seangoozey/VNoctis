@@ -8,6 +8,7 @@ import { scanGamesDirectory } from '../services/scanner.js';
 import { runBatchEnrichment } from '../services/enrichment.js';
 import { downloadCover } from '../services/coverDownloader.js';
 import { removeScreenshots } from '../services/screenshotDownloader.js';
+import { LAUNCH_MODES, effectiveLaunchMode, galleryPlayMode } from '../services/launchMode.js';
 
 /**
  * Parse JSON string fields (tags, screenshots) on a game object.
@@ -27,6 +28,8 @@ function parseGameJsonFields(game) {
     screenshots: safeJsonParse(game.screenshots, []),
     nativeCapable: hasFlag ? nativeStream.suitableForNativeStream : null,
     nativeStreamWarning: hasFlag ? Number(nativeStream.windowsOnlyNativePlugins || 0) > 0 : false,
+    launchMode: game.launchMode || 'auto',
+    effectiveLaunchMode: effectiveLaunchMode(game),
   };
 }
 
@@ -101,7 +104,9 @@ export default async function libraryRoutes(fastify) {
       buildStatus,
       metadataSource,
       includeHidden,
+      forGallery,
     } = request.query;
+    const galleryRequest = forGallery === 'true';
 
     // Build the where clause
     const where = {};
@@ -124,8 +129,8 @@ export default async function libraryRoutes(fastify) {
       where.metadataSource = metadataSource;
     }
 
-    // Exclude hidden games by default
-    if (includeHidden !== 'true') {
+    // Exclude hidden games by default (Gallery never includes hidden games)
+    if (includeHidden !== 'true' || galleryRequest) {
       where.hidden = false;
     }
 
@@ -153,10 +158,14 @@ export default async function libraryRoutes(fastify) {
       favoriteSet = new Set(userFavorites.map(f => f.gameId));
     }
 
-    return games.map(g => ({
-      ...parseGameJsonFields(g),
-      favorite: favoriteSet.has(g.id),
-    }));
+    const nativeAllowed = request.user?.nativeStreamAllowed !== false;
+    return games
+      .map(g => ({
+        ...parseGameJsonFields(g),
+        favorite: favoriteSet.has(g.id),
+        galleryPlayMode: galleryPlayMode(g, { nativeAllowed }),
+      }))
+      .filter(g => !galleryRequest || (g.galleryPlayMode !== null && !(buildStatus && g.buildStatus !== buildStatus)));
   });
 
   /**
@@ -307,7 +316,15 @@ export default async function libraryRoutes(fastify) {
       'tags',
       'screenshots',
       'hidden',
+      'launchMode',
     ];
+
+    if ('launchMode' in body && !LAUNCH_MODES.includes(body.launchMode)) {
+      return reply.code(400).send({
+        code: 'INVALID_LAUNCH_MODE',
+        message: `launchMode must be one of: ${LAUNCH_MODES.join(', ')}.`,
+      });
+    }
 
     const updateData = {};
     for (const field of editableFields) {
@@ -362,8 +379,8 @@ export default async function libraryRoutes(fastify) {
       }
     }
 
-    // Mark as manually edited (but not for hide-only toggles)
-    const nonHiddenFields = Object.keys(updateData).filter(k => k !== 'hidden');
+    // Mark as manually edited (but not for hide-only or launch-mode-only changes)
+    const nonHiddenFields = Object.keys(updateData).filter(k => k !== 'hidden' && k !== 'launchMode');
     if (nonHiddenFields.length > 0) {
       updateData.metadataSource = 'manual';
     }

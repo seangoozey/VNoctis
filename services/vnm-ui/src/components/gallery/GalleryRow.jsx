@@ -20,7 +20,7 @@ const MAX_ROW_ITEMS = 12;
  *   onViewMore?: (title: string, games: Array) => void,
  * }} props
  */
-export default function GalleryRow({ title, games, onCardClick, onPlay, onFavorite, onPublish, r2Mode = false, onViewMore }) {
+export default function GalleryRow({ title, games, onCardClick, onPlay, onFavorite, onPublish, r2Mode = false, onViewMore, nativePlay }) {
   const scrollRef = useRef(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
@@ -114,6 +114,7 @@ export default function GalleryRow({ title, games, onCardClick, onPlay, onFavori
                 onFavorite={onFavorite}
                 onPublish={onPublish}
                 r2Mode={r2Mode}
+                nativePlay={nativePlay}
               />
             </div>
           ))}

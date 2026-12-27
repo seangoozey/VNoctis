@@ -1,6 +1,6 @@
-import { useState, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useState, useCallback, useMemo } from 'react';
 import useGallery from '../hooks/useGallery';
+import useGalleryNative from '../hooks/useGalleryNative';
 import useAuth from '../hooks/useAuth';
 import usePublish from '../hooks/usePublish';
 import GalleryNavbar from '../components/gallery/GalleryNavbar';
@@ -21,8 +21,9 @@ import PublishProgressModal from '../components/PublishProgressModal';
  *  3. Category — full grid for a specific tag/category (via "View More" or tag click)
  */
 export default function Gallery({ r2Mode = false }) {
-  const navigate = useNavigate();
   const { isAdmin } = useAuth();
+  const native = useGalleryNative();
+  const { playGame } = native;
   const {
     games,
     loading,
@@ -34,7 +35,7 @@ export default function Gallery({ r2Mode = false }) {
     setSearchQuery,
     searchResults,
     toggleFavorite,
-  } = useGallery();
+  } = useGallery({ nativeAllowed: native.nativeAllowed, nativeReady: native.nativeReady });
 
   const { publishGame, activeJob, clearJob } = usePublish();
 
@@ -61,8 +62,17 @@ export default function Gallery({ r2Mode = false }) {
   }, []);
 
   const handlePlay = useCallback((game) => {
-    navigate(`/gallery/play/${game.id}`);
-  }, [navigate]);
+    playGame(game);
+  }, [playGame]);
+
+  const nativePlay = useMemo(() => ({
+    nativeAllowed: native.nativeAllowed,
+    presetId: native.presetId,
+    setPresetId: native.setPresetId,
+    activeByGame: native.activeByGame,
+    launchingGameId: native.launchingGameId,
+    playGame: native.playGame,
+  }), [native.nativeAllowed, native.presetId, native.setPresetId, native.activeByGame, native.launchingGameId, native.playGame]);
 
   const handleModalClose = useCallback(() => {
     setSelectedGameId(null);
@@ -166,6 +176,14 @@ export default function Gallery({ r2Mode = false }) {
         onSearchChange={handleSearchChange}
       />
 
+      {/* Launch error toast banner (app-styled, never window.alert) */}
+      {native.launchError && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,480px)] rounded-lg bg-red-950/95 border border-red-500/40 shadow-xl px-4 py-3 flex items-center justify-between gap-3 text-sm text-red-100" data-testid="gallery-launch-error">
+          <span>{native.launchError.message}</span>
+          <button onClick={native.clearLaunchError} className="text-xs font-semibold underline text-red-200 shrink-0">Dismiss</button>
+        </div>
+      )}
+
       {/* Content */}
       {isSearching ? (
         /* Search results — flat grid */
@@ -186,6 +204,7 @@ export default function Gallery({ r2Mode = false }) {
                   onFavorite={toggleFavorite}
                   onPublish={isAdmin ? handlePublish : undefined}
                   r2Mode={r2Mode}
+                  nativePlay={nativePlay}
                   fluid
                 />
               ))}
@@ -227,6 +246,7 @@ export default function Gallery({ r2Mode = false }) {
                 onFavorite={toggleFavorite}
                 onPublish={isAdmin ? handlePublish : undefined}
                 r2Mode={r2Mode}
+                nativePlay={nativePlay}
                 fluid
               />
             ))}
@@ -240,6 +260,7 @@ export default function Gallery({ r2Mode = false }) {
             games={featuredGames}
             onMoreInfo={handleCardClick}
             onPlay={handlePlay}
+            nativePlay={nativePlay}
           />
 
           {/* Category rows */}
@@ -255,6 +276,7 @@ export default function Gallery({ r2Mode = false }) {
                 onPublish={isAdmin ? handlePublish : undefined}
                 r2Mode={r2Mode}
                 onViewMore={handleViewMore}
+                nativePlay={nativePlay}
               />
             ))}
           </div>
@@ -268,6 +290,7 @@ export default function Gallery({ r2Mode = false }) {
           onClose={handleModalClose}
           onTagClick={handleTagClick}
           onFavorite={toggleFavorite}
+          nativePlay={nativePlay}
         />
       )}
 

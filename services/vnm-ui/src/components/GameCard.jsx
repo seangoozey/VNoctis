@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { generateGradient, formatRating, getRatingColor, truncate } from '../lib/utils';
+import { effectiveLaunchMode } from '../lib/launchMode';
 
 /**
  * Individual game card for the library grid.
@@ -9,6 +10,8 @@ import { generateGradient, formatRating, getRatingColor, truncate } from '../lib
  */
 export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = true, r2Mode = false, nativeAllowed = false, nativeRunning = false }) {
   const [hovered, setHovered] = useState(false);
+  const effMode = effectiveLaunchMode(game);
+  const nativeOnly = effMode === 'native';
 
   const title = game.vndbTitle || game.extractedTitle || 'Unknown';
   const coverUrl = game.coverPath
@@ -125,22 +128,45 @@ export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = 
         </div>
 
         {/* Native play tags — bottom-left of image area, only for users allowed native streaming */}
-        {nativeAllowed && (nativeRunning || game.nativeCapable === true) && (
+        {nativeAllowed && (nativeRunning || nativeOnly || game.nativeCapable === true) && (
           <div className="absolute bottom-2 left-2 flex items-center gap-1 z-10">
             {nativeRunning && (
               <span data-testid="card-native-running" className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-600 text-white shadow">
                 Native running
               </span>
             )}
-            {game.nativeCapable === true && (
+            {nativeOnly ? (
               <span
                 data-testid="card-native-tag"
-                title={game.nativeStreamWarning ? 'Playable via Native stream (Windows-only plugin warning)' : 'Playable via Native Linux stream on server'}
+                title="Native-only production mode: Gallery plays via Native stream (separate saves from web)"
+                className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-600 text-white shadow"
+              >
+                Native only
+              </span>
+            ) : game.nativeCapable === true ? (
+              <span
+                data-testid="card-native-tag"
+                title={game.nativeStreamWarning ? 'Native-capable (testable in Manager). Preflight warns of Windows-only native plugins.' : 'Native-capable (admin can test Native stream in Manager)'}
                 className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-900/90 text-emerald-100 ring-1 ring-emerald-400/40 shadow"
               >
-                Native
+                Native capable
               </span>
-            )}
+            ) : null}
+          </div>
+        )}
+
+        {/* Gallery visibility state for admins when not on Gallery */}
+        {isAdmin && (effMode === 'untested' || effMode === 'unplayable') && (
+          <div className="absolute bottom-2 right-10 flex items-center gap-1 z-10">
+            <span
+              data-testid="card-gallery-hidden-tag"
+              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shadow ${
+                effMode === 'unplayable' ? 'bg-red-700/90 text-white' : 'bg-amber-600/90 text-white'
+              }`}
+              title="Hidden from Gallery by launch mode"
+            >
+              {effMode === 'unplayable' ? 'Unplayable' : 'Untested'}
+            </span>
           </div>
         )}
 

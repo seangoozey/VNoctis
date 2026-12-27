@@ -41,6 +41,8 @@ model Game {
   patchRevision     Int            @default(0)
   builtPatchRevision Int           @default(0)
   sdkTargetRelease  String?                               // Optional per-game exact SDK target override
+  launchMode        String         @default("auto")       // auto|web|native|unplayable|untested
+  builtSdkTarget    String?                               // SDK release used by the most recent successful build
   webPreflightJson  String?                               // Last static web preflight report (JSON)
   webPreflightAt    DateTime?                             // Last static web preflight run time
   webLintJson       String?                               // Last target-SDK lint result (JSON)

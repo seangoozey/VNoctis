@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import api from '../../hooks/useApi';
 import ScreenshotLightbox from '../ScreenshotLightbox';
 import SaveHistoryModal from '../SaveHistoryModal';
+import NativePresetSelect from '../NativePresetSelect';
+import { isNativeOnlyGame, galleryPlayMode } from '../../lib/launchMode';
 import {
   formatRating,
   formatDate,
@@ -23,7 +25,7 @@ import {
  *   onFavorite?: (gameId: string) => void,
  * }} props
  */
-export default function GalleryDetailModal({ gameId, onClose, galleryPlayPath, onTagClick, onFavorite }) {
+export default function GalleryDetailModal({ gameId, onClose, galleryPlayPath, onTagClick, onFavorite, nativePlay }) {
   const navigate = useNavigate();
   const [game, setGame] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -108,9 +110,13 @@ export default function GalleryDetailModal({ gameId, onClose, galleryPlayPath, o
   }, [onClose, showSaveHistory]);
 
   const handlePlay = useCallback(() => {
+    if (nativePlay && game) {
+      nativePlay.playGame(game, { galleryPlayPath });
+      return;
+    }
     const path = galleryPlayPath || `/gallery/play/${gameId}`;
     navigate(path);
-  }, [navigate, gameId, galleryPlayPath]);
+  }, [nativePlay, game, navigate, gameId, galleryPlayPath]);
 
   // Derived values
   const title = game?.vndbTitle || game?.extractedTitle || 'Unknown';
@@ -223,18 +229,53 @@ export default function GalleryDetailModal({ gameId, onClose, galleryPlayPath, o
                   )}
                 </div>
 
-                {/* Action buttons — Play, Favorite, + VNDB link */}
-                <div className="flex flex-wrap gap-3 mb-6">
-                  <button
-                    onClick={handlePlay}
-                    className="flex items-center gap-2 px-6 py-2.5 bg-white hover:bg-gray-200 text-black font-bold rounded-md text-sm transition-colors"
-                  >
-                    <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
-                      <path d="M8 5v14l11-7z" />
-                    </svg>
-                    Play
-                  </button>
-                  <button onClick={() => setShowSaveHistory(true)} className="flex items-center gap-2 px-4 py-2.5 bg-gray-700 hover:bg-gray-600 text-white font-medium rounded-md text-sm transition-colors"><span aria-hidden="true">💾</span>Save history</button>
+                {/* Action buttons — production Play or Resume, preset picker for native, Favorite, VNDB */}
+                {(() => {
+                  const nativeAllowed = Boolean(nativePlay?.nativeAllowed);
+                  const activeSession = nativePlay?.activeByGame?.[game.id] || null;
+                  const mode = galleryPlayMode(game, { nativeAllowed });
+                  const nativeOnly = isNativeOnlyGame(game);
+                  const isNative = Boolean(activeSession) || mode === 'native';
+                  const canPlay = Boolean(activeSession || mode);
+                  const starting = nativePlay?.launchingGameId === game.id;
+                  return (
+                    <>
+                      <div className="flex flex-wrap items-center gap-3 mb-6">
+                        <button
+                          onClick={handlePlay}
+                          disabled={!canPlay || starting}
+                          className="flex items-center gap-2 px-6 py-2.5 bg-white hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed text-black font-bold rounded-md text-sm transition-colors"
+                          data-testid="gallery-detail-play"
+                        >
+                          <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
+                            <path d="M8 5v14l11-7z" />
+                          </svg>
+                          {starting ? 'Starting…' : (activeSession ? 'Resume' : 'Play')}
+                        </button>
+                        {canPlay && (
+                          <span
+                            className={`px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider ${isNative ? 'bg-emerald-600 text-white' : 'bg-blue-600 text-white'}`}
+                            data-testid="gallery-detail-mode-badge"
+                            title={isNative ? 'Streams from server GPU (Native play, separate saves)' : 'Runs as a web build in this browser'}
+                          >
+                            {isNative ? 'Native' : 'Web'}
+                          </span>
+                        )}
+                        {isNative && nativePlay && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            title={activeSession ? 'Resume uses your already-running session settings' : 'Stream preset for a new native session'}
+                          >
+                            <NativePresetSelect
+                              value={nativePlay.presetId}
+                              onChange={nativePlay.setPresetId}
+                              disabled={Boolean(activeSession) || starting}
+                            />
+                          </div>
+                        )}
+                        {!nativeOnly && (
+                          <button onClick={() => setShowSaveHistory(true)} className="flex items-center gap-2 px-4 py-2.5 bg-gray-700 hover:bg-gray-600 text-white font-medium rounded-md text-sm transition-colors"><span aria-hidden="true">💾</span>Save history</button>
+                        )}
                   {onFavorite && (
                     <button
                       onClick={() => {
@@ -266,7 +307,16 @@ export default function GalleryDetailModal({ gameId, onClose, galleryPlayPath, o
                       </svg>
                     </a>
                   )}
-                </div>
+                      </div>
+                      {nativePlay?.launchError?.gameId === game.id && (
+                        <div className="mb-6 rounded-lg bg-red-500/15 border border-red-500/30 px-4 py-2.5 text-xs text-red-300 flex items-center justify-between gap-3" data-testid="gallery-modal-launch-error">
+                          <span>{nativePlay.launchError.message}</span>
+                          <button onClick={nativePlay.clearLaunchError} className="underline text-red-200">Dismiss</button>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
                 {/* Synopsis */}
                 <div className="mb-6">
@@ -377,7 +427,7 @@ export default function GalleryDetailModal({ gameId, onClose, galleryPlayPath, o
         </div>
       </div>
 
-      {showSaveHistory && game && <SaveHistoryModal gameId={gameId} title={title} onClose={() => setShowSaveHistory(false)} onPlay={handlePlay} />}
+      {showSaveHistory && game && !isNativeOnlyGame(game) && <SaveHistoryModal gameId={gameId} title={title} onClose={() => setShowSaveHistory(false)} onPlay={handlePlay} />}
       {/* Screenshot lightbox */}
       {lightboxIndex != null && screenshots.length > 0 && (
         <ScreenshotLightbox

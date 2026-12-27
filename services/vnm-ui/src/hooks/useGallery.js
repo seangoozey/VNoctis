@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import api from './useApi';
+import { galleryPlayMode } from '../lib/launchMode';
 
 /**
  * Minimum number of games required for a tag-based row to appear.
@@ -13,22 +14,13 @@ const MAX_TAG_ROWS = 8;
 
 /**
  * Read-only hook for the gallery view.
- * Fetches only built, non-hidden games and computes Netflix-style category rows.
+ * Fetches Gallery-eligible production games (Web and Native modes) and computes
+ * Netflix-style category rows. Native-only entries are filtered to users allowed
+ * to stream native games.
  *
- * @returns {{
- *   games: Array,
- *   loading: boolean,
- *   error: string|null,
- *   refetch: () => void,
- *   featuredGame: object|null,
- *   rows: Array<{ title: string, games: Array }>,
- *   searchQuery: string,
- *   setSearchQuery: (q: string) => void,
- *   searchResults: Array,
- *   toggleFavorite: (gameId: string) => Promise<void>,
- * }}
+ * @param {{ nativeAllowed?: boolean, nativeReady?: boolean }} options
  */
-export default function useGallery() {
+export default function useGallery({ nativeAllowed = true, nativeReady = true } = {}) {
   const [games, setGames] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -38,7 +30,7 @@ export default function useGallery() {
     setLoading(true);
     setError(null);
     try {
-      const data = await api.get('/library?buildStatus=built');
+      const data = await api.get('/library?forGallery=true');
       setGames(Array.isArray(data) ? data : []);
     } catch (err) {
       setError(err.message || 'Failed to fetch games');
@@ -74,21 +66,27 @@ export default function useGallery() {
     fetchGames();
   }, [fetchGames]);
 
+  // Production Gallery eligibility for this user (also enforced server-side by forGallery=true)
+  const visibleGames = useMemo(() => {
+    if (!nativeReady) return games;
+    return games.filter((g) => galleryPlayMode(g, { nativeAllowed }) !== null);
+  }, [games, nativeAllowed, nativeReady]);
+
   // Pick featured games for hero rotation: random selection (prefer rated games)
   const featuredGames = useMemo(() => {
-    if (!games.length) return [];
-    const pool = games.filter((g) => g.vndbRating != null);
-    const candidates = pool.length >= 5 ? pool : games;
+    if (!visibleGames.length) return [];
+    const pool = visibleGames.filter((g) => g.vndbRating != null);
+    const candidates = pool.length >= 5 ? pool : visibleGames;
     return shuffle(candidates).slice(0, Math.min(5, candidates.length));
-  }, [games]);
+  }, [visibleGames]);
 
   // Compute Netflix-style category rows
   const rows = useMemo(() => {
-    if (!games.length) return [];
+    if (!visibleGames.length) return [];
     const result = [];
 
     // 1. Recently Added — sorted by createdAt desc
-    const recentlyAdded = [...games]
+    const recentlyAdded = [...visibleGames]
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
       .slice(0, 20);
     if (recentlyAdded.length > 0) {
@@ -96,13 +94,13 @@ export default function useGallery() {
     }
 
     // 2. My Favorites — user-curated list (shuffled)
-    const favorites = games.filter((g) => g.favorite);
+    const favorites = visibleGames.filter((g) => g.favorite);
     if (favorites.length > 0) {
       result.push({ title: '❤️ My Favorites', games: shuffle(favorites) });
     }
 
     // 3. Top Rated — rating ≥ 7, sorted desc
-    const topRated = [...games]
+    const topRated = [...visibleGames]
       .filter((g) => g.vndbRating != null && g.vndbRating >= 7)
       .sort((a, b) => b.vndbRating - a.vndbRating);
     if (topRated.length >= 2) {
@@ -110,7 +108,7 @@ export default function useGallery() {
     }
 
     // 3. Quick Plays — length < 120 min (shuffled)
-    const quickPlays = games.filter(
+    const quickPlays = visibleGames.filter(
       (g) => g.lengthMinutes != null && g.lengthMinutes > 0 && g.lengthMinutes < 120
     );
     if (quickPlays.length >= 2) {
@@ -119,7 +117,7 @@ export default function useGallery() {
 
     // 4. Tag-based rows — group by most common tags
     const tagMap = new Map();
-    for (const game of games) {
+    for (const game of visibleGames) {
       const tags = Array.isArray(game.tags) ? game.tags : safeJsonParse(game.tags, []);
       for (const tag of tags) {
         if (tag.spoiler && tag.spoiler > 0) continue;
@@ -139,7 +137,7 @@ export default function useGallery() {
     }
 
     // 5. All Games — full collection sorted by title
-    const allGames = [...games].sort((a, b) => {
+    const allGames = [...visibleGames].sort((a, b) => {
       const tA = (a.vndbTitle || a.extractedTitle || '').toLowerCase();
       const tB = (b.vndbTitle || b.extractedTitle || '').toLowerCase();
       return tA.localeCompare(tB);
@@ -149,22 +147,22 @@ export default function useGallery() {
     }
 
     return result;
-  }, [games]);
+  }, [visibleGames]);
 
   // Search results — flat filtered list when user is searching
   const searchResults = useMemo(() => {
     if (!searchQuery.trim()) return [];
     const q = searchQuery.toLowerCase();
-    return games.filter((g) => {
+    return visibleGames.filter((g) => {
       const title = (g.vndbTitle || g.extractedTitle || '').toLowerCase();
       const dev = (g.developer || '').toLowerCase();
       const synopsis = (g.synopsis || '').toLowerCase();
       return title.includes(q) || dev.includes(q) || synopsis.includes(q);
     });
-  }, [games, searchQuery]);
+  }, [visibleGames, searchQuery]);
 
   return {
-    games,
+    games: visibleGames,
     loading,
     error,
     refetch: fetchGames,

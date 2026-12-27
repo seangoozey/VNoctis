@@ -1,0 +1,2 @@
+ALTER TABLE "Game" ADD COLUMN "launchMode" TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE "Game" ADD COLUMN "builtSdkTarget" TEXT;

@@ -1,4 +1,5 @@
 import { useState, useMemo, useCallback, useEffect, useRef } from 'react';
+import { effectiveLaunchMode } from '../lib/launchMode';
 
 /**
  * Page size — 6 on iOS / iPadOS (2 rows × 3 columns) so the grid
@@ -65,6 +66,7 @@ export default function useFilterSort(games) {
   const [ratingFilter, setRatingFilter] = useState(saved.ratingFilter ?? 'all');
   const [buildStatusFilter, setBuildStatusFilter] = useState(saved.buildStatusFilter ?? 'all');
   const [metadataFilter, setMetadataFilter] = useState(saved.metadataFilter ?? 'all');
+  const [playModeFilter, setPlayModeFilter] = useState(saved.playModeFilter ?? 'all');
   const [selectedTags, setSelectedTags] = useState(() => new Set(saved.selectedTags ?? []));
   const [sortBy, setSortBy] = useState(saved.sortBy ?? 'title-asc');
   const [currentPage, _setCurrentPage] = useState(() => {
@@ -86,6 +88,7 @@ export default function useFilterSort(games) {
         ratingFilter,
         buildStatusFilter,
         metadataFilter,
+        playModeFilter,
         selectedTags: [...selectedTags],
         sortBy,
         currentPage,
@@ -96,7 +99,7 @@ export default function useFilterSort(games) {
     } catch {
       // sessionStorage may be unavailable; degrade gracefully
     }
-  }, [searchQuery, ratingFilter, buildStatusFilter, metadataFilter, selectedTags, sortBy, currentPage, showAll, showHidden, showFavorites]);
+  }, [searchQuery, ratingFilter, buildStatusFilter, metadataFilter, playModeFilter, selectedTags, sortBy, currentPage, showAll, showHidden, showFavorites]);
 
   // Compute count of hidden games (across unfiltered list)
   const hiddenCount = useMemo(() => {
@@ -141,15 +144,17 @@ export default function useFilterSort(games) {
     if (ratingFilter !== 'all') count++;
     if (buildStatusFilter !== 'all') count++;
     if (metadataFilter !== 'all') count++;
+    if (playModeFilter !== 'all') count++;
     count += selectedTags.size;
     return count;
-  }, [ratingFilter, buildStatusFilter, metadataFilter, selectedTags]);
+  }, [ratingFilter, buildStatusFilter, metadataFilter, playModeFilter, selectedTags]);
 
   const clearFilters = useCallback(() => {
     setSearchQuery('');
     setRatingFilter('all');
     setBuildStatusFilter('all');
     setMetadataFilter('all');
+    setPlayModeFilter('all');
     setSelectedTags(new Set());
     setShowFavorites(false);
     setCurrentPage(1);
@@ -209,6 +214,11 @@ export default function useFilterSort(games) {
             return true;
         }
       });
+    }
+
+    // 3b. Production play mode filter (Native chip matches native-only production games, never game.tags)
+    if (playModeFilter !== 'all') {
+      result = result.filter((game) => effectiveLaunchMode(game) === playModeFilter);
     }
 
     // 4. Metadata filter
@@ -295,7 +305,7 @@ export default function useFilterSort(games) {
     });
 
     return result;
-  }, [games, searchQuery, ratingFilter, buildStatusFilter, metadataFilter, selectedTags, sortBy, showHidden, showFavorites]);
+  }, [games, searchQuery, ratingFilter, buildStatusFilter, metadataFilter, playModeFilter, selectedTags, sortBy, showHidden, showFavorites]);
 
   // Reset to page 1 when filters, search, or sort change (skip initial mount
   // so the page restored from sessionStorage isn't immediately overwritten).
@@ -306,7 +316,7 @@ export default function useFilterSort(games) {
       return;
     }
     setCurrentPage(1);
-  }, [searchQuery, ratingFilter, buildStatusFilter, metadataFilter, selectedTags, sortBy, showFavorites]);
+  }, [searchQuery, ratingFilter, buildStatusFilter, metadataFilter, playModeFilter, selectedTags, sortBy, showFavorites]);
 
   // Pagination derived values
   const totalPages = showAll ? 1 : Math.max(1, Math.ceil(filteredGames.length / PAGE_SIZE));
@@ -331,6 +341,8 @@ export default function useFilterSort(games) {
     setBuildStatusFilter,
     metadataFilter,
     setMetadataFilter,
+    playModeFilter,
+    setPlayModeFilter,
     selectedTags,
     toggleTag,
     sortBy,
