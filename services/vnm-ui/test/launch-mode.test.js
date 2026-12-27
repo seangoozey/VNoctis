@@ -97,6 +97,7 @@ test('Manager GameDetailModal has admin-only mode selector, dual test buttons, a
   assert.match(modal, /data-testid="modal-production-mode-badge"/);
   assert.match(modal, /<BuildStatusSection game=\{game\} compression=\{compression\}/);
   assert.match(modal, /\{isAdmin && \(\s*<>\s*<BuildStatusSection/);
+  assert.doesNotMatch(modal, /setGame\(updated\)/, 'bare PATCH/DELETE responses must never overwrite enriched game with candidates/activeBuildJob');
 });
 
 test('Manager card status mark uses committed blue/green/yellow/red production colors and avoids cover overlays', () => {
@@ -135,7 +136,7 @@ test('Manager card status mark uses committed blue/green/yellow/red production c
   const bsec = source('src/components/BuildStatusSection.jsx');
   assert.match(bsec, /data-testid="build-status-section"/);
   assert.match(bsec, /game\.builtAt/);
-  assert.match(bsec, /bd\?\.jobStartedAt/);
+  assert.match(bsec, /activeJob\.startedAt/);
   assert.match(bsec, /builtSdkTarget/);
   assert.match(bsec, /compressionText/);
   assert.match(bsec, /bd\?\.error/);

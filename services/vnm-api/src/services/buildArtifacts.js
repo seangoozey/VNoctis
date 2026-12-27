@@ -3,7 +3,6 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { renameWithRetry } from './fsMove.js';
-import { activeWebDirName } from './launchMode.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,8 +36,24 @@ export function safeWebBuildPath(relPath) {
   return target;
 }
 
+/**
+ * Resolve the flat active build directory name under /web-builds. Falls back to
+ * the basename of `webBuildPath` for legacy rows that never recorded
+ * `webBuildDirName` (promotion must locate the real active folder to swap it
+ * rather than treating it as missing and dropping the previous build).
+ */
+export function activeDirNameForArtifacts(game) {
+  if (game?.webBuildDirName) return game.webBuildDirName;
+  if (typeof game?.webBuildPath === 'string' && game.webBuildPath.trim()) {
+    const parts = game.webBuildPath.split('/').filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && last !== '.' && last !== '..' && parts[parts.length - 2] !== '.vnm-candidates') return last;
+  }
+  return game?.directoryName;
+}
+
 export function activeBuildRoot(game) {
-  const dirName = activeWebDirName(game);
+  const dirName = activeDirNameForArtifacts(game);
   if (!dirName || dirName === 'logs' || dirName.startsWith('.')) throw Object.assign(new Error('Invalid active web build folder name.'), { statusCode: 400 });
   return safeWebBuildPath(dirName);
 }
@@ -133,7 +148,7 @@ export async function removeWebArtifacts(fastify, game, { state, reason = null, 
  * so promoting again or picking the old candidate swaps back.
  */
 export async function promoteCandidateBuild(fastify, game, candidate, actorUserId = null) {
-  const activeDir = activeWebDirName(game);
+  const activeDir = activeDirNameForArtifacts(game);
   const activeRoot = activeBuildRoot(game);
   const candRoot = safeWebBuildPath(candidate.dirName);
   const expectedPrefix = safeWebBuildPath(`.vnm-candidates/${game.id}/`) + sep;
@@ -195,6 +210,13 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
         sizeBytes: oldActiveSize != null ? BigInt(oldActiveSize) : null,
       },
     });
+    await writeBuildMarker(candRoot, {
+      gameId: game.id,
+      jobId: game.activeBuildJobId || null,
+      builtAt: game.builtAt ? new Date(game.builtAt).toISOString() : null,
+      sdkTarget: game.builtSdkTarget || null,
+      source: game.buildSource || 'builder',
+    }).catch(() => {});
   } else {
     await fastify.prisma.webBuildCandidate.delete({ where: { id: candidate.id } }).catch(() => {});
   }

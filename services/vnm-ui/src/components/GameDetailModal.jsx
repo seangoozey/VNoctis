@@ -213,6 +213,17 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     navigate(`/play-native/${gameId}?session=${activeNativeSession.id}`);
   }, [activeNativeSession, onClose, navigate, gameId]);
 
+  // Refetch enriched game detail (includes candidates, buildDetails, activeBuildJob)
+  const refetchGame = useCallback(async () => {
+    try {
+      const data = await api.get(`/library/${gameId}`);
+      setGame(data);
+      return data;
+    } catch {
+      return null;
+    }
+  }, [gameId]);
+
   const handleLaunchModeChange = useCallback(async (nextMode) => {
     if (!game || modeSaving) return;
     const previousMode = game.launchMode;
@@ -220,12 +231,14 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     setModeSaving(true);
     setGame((prev) => (prev ? { ...prev, launchMode: nextMode } : prev));
     try {
-      const updated = await api.patch(`/library/${gameId}`, { launchMode: nextMode });
-      setGame(updated);
+      await api.patch(`/library/${gameId}`, { launchMode: nextMode });
       window.dispatchEvent(new Event('vnm:library-refresh'));
+      // PATCH returns a bare Game row without candidates/activeBuildJob; refetch enriched detail.
+      const refreshed = await refetchGame();
+      const nextGame = refreshed || { ...game, launchMode: nextMode };
       // Offer explicit, non-blocking choice for web files when switching to a
       // non-Web production mode — never delete automatically.
-      if (['native', 'unplayable'].includes(nextMode) && hasPresentWebArtifact(updated)) {
+      if (['native', 'unplayable'].includes(nextMode) && hasPresentWebArtifact(nextGame)) {
         setModeArtifactPrompt(nextMode);
       } else {
         setModeArtifactPrompt(null);
@@ -236,17 +249,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     } finally {
       setModeSaving(false);
     }
-  }, [game, gameId, modeSaving]);
-
-  // Refetch game data (used after edits, candidate actions and non-clobbering builds)
-  const refetchGame = useCallback(async () => {
-    try {
-      const data = await api.get(`/library/${gameId}`);
-      setGame(data);
-    } catch {
-      // Best-effort
-    }
-  }, [gameId]);
+  }, [game, gameId, modeSaving, refetchGame]);
 
   const handleBuild = useCallback(() => {
     if (buildTriggered) return;
@@ -291,11 +294,11 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     setArtifactActionBusy(true);
     setModeError(null);
     try {
-      const updated = await api.delete(`/library/${gameId}/build-artifacts`, {
+      await api.delete(`/library/${gameId}/build-artifacts`, {
         state: choice === 'abandon' ? 'abandoned' : 'deleted',
         reason: `Switched production mode to ${modeArtifactPrompt || game?.launchMode}`,
       });
-      setGame(updated);
+      await refetchGame();
       setModeArtifactPrompt(null);
       window.dispatchEvent(new Event('vnm:library-refresh'));
     } catch (err) {
@@ -303,7 +306,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     } finally {
       setArtifactActionBusy(false);
     }
-  }, [artifactActionBusy, gameId, modeArtifactPrompt, game?.launchMode]);
+  }, [artifactActionBusy, gameId, modeArtifactPrompt, game?.launchMode, refetchGame]);
 
   const handleRefreshMetadata = useCallback(async () => {
     if (refreshTriggered) return;
@@ -707,7 +710,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                         data-testid="mode-switch-artifact-prompt"
                       >
                         <p className="w-full m-0 text-xs text-gray-700 dark:text-gray-200">
-                          Web build files are still on disk. Gallery now uses <strong>{modeArtifactPrompt === 'native' ? 'Native' : 'Unplayable'}</strong> — what should happen to those web files?
+                          Active web build files are still on disk. Gallery now uses <strong>{modeArtifactPrompt === 'native' ? 'Native' : 'Unplayable'}</strong> — what should happen to the active files? Any other builds in Build Status stay on disk either way.
                         </p>
                         <button
                           type="button"

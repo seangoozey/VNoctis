@@ -407,3 +407,43 @@ test('unmanaged build entries are listed for admins and removed only on explicit
   assert.ok(clean.json().bytesFreed >= 500);
   assert.equal(await exists(join(builds, 'mystery-dir')), false);
 });
+
+test('activeBuildJob tracks promoted job, path fallback finds old active, and launchMode changes never drop build records', async t => {
+  const f = await fixture(t);
+  const { app, prisma, builds } = f;
+  const { id, activeRoot } = await f.seedGame('FallbackDir');
+  // Simulate legacy record where webBuildDirName wasn't recorded and active path lives at webBuildPath basename.
+  await prisma.game.update({ where: { id }, data: { webBuildDirName: null, webBuildPath: '/web-builds/FallbackDir', buildJobId: null } });
+
+  // Create a candidate build and promote it.
+  const q = await app.inject({ method: 'POST', url: `/api/v1/build/${id}`, headers: admin, payload: { slot: 'candidate' } });
+  const cid = q.json().candidateId;
+  const jobId = q.json().jobId;
+  const candDir = join(builds, `.vnm-candidates/${id}/${cid}`);
+  await mkdir(candDir, { recursive: true });
+  await writeFile(join(candDir, 'index.html'), '<html><head></head><body>FROM CANDIDATE</body></html>');
+  await app.inject({ method: 'POST', url: `/api/v1/internal/build/${jobId}/status`, headers: admin, payload: { status: 'done', webBuildPath: `/web-builds/.vnm-candidates/${id}/${cid}` } });
+
+  const p = await app.inject({ method: 'POST', url: `/api/v1/library/${id}/candidates/${cid}/promote`, headers: admin });
+  assert.equal(p.statusCode, 200, p.body);
+  const detail = p.json().game;
+  // Promote response `game` comes from prisma update (no activeBuildJob field); fetch GET /library/:id:
+  const full = await app.inject({ method: 'GET', url: `/api/v1/library/${id}`, headers: admin });
+  const body = full.json();
+  assert.ok(body.activeBuildJob, 'activeBuildJob returned for promoted candidate job');
+  assert.equal(body.activeBuildJob.id, jobId);
+  assert.equal(body.activeBuildJob.status, 'done');
+  assert.equal(body.candidates.length, 1, 'old active build retained as a build card via webBuildPath fallback');
+  assert.equal(body.candidates[0].sdkTarget, '8.5.2');
+
+  // Switching launchMode web -> native -> web never destroys build records or candidate files.
+  for (const mode of ['web', 'native', 'web']) {
+    const r = await app.inject({ method: 'PATCH', url: `/api/v1/library/${id}`, headers: admin, payload: { launchMode: mode } });
+    assert.equal(r.statusCode, 200);
+    const d = await app.inject({ method: 'GET', url: `/api/v1/library/${id}`, headers: admin });
+    assert.equal(d.json().candidates.length, 1, `candidate records intact for launchMode=${mode}`);
+  }
+  assert.equal(await exists(join(builds, 'FallbackDir', 'index.html')), true);
+  assert.ok((await readFile(join(builds, 'FallbackDir', 'index.html'), 'utf8')).includes('FROM CANDIDATE'));
+  assert.ok(activeRoot); // original activeRoot was legacy path; FallbackDir holds promoted content.
+});

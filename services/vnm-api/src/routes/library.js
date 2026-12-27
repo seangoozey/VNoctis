@@ -16,7 +16,7 @@ import { LAUNCH_MODES, effectiveLaunchMode, galleryPlayMode } from '../services/
 import { patchStorage } from '../services/patches.js';
 import { activeWebDirName, hasPresentWebArtifact } from '../services/launchMode.js';
 import {
-  activeBuildRoot, directorySizeBytes, removeWebArtifacts, promoteCandidateBuild,
+  activeBuildRoot, activeDirNameForArtifacts, directorySizeBytes, removeWebArtifacts, promoteCandidateBuild,
   serializeCandidate, serializeArtifactEvent, safeWebBuildPath, recordArtifactEvent,
   writeBuildMarker, webBuildsRoot,
 } from '../services/buildArtifacts.js';
@@ -266,6 +266,17 @@ export default async function libraryRoutes(fastify) {
       };
     }
 
+    let activeBuildJob = null;
+    if (game.activeBuildJobId && typeof fastify.prisma.buildJob?.findUnique === 'function') {
+      const aj = await fastify.prisma.buildJob.findUnique({ where: { id: game.activeBuildJobId } }).catch(() => null);
+      if (aj) {
+        activeBuildJob = {
+          id: aj.id, status: aj.status, createdAt: aj.createdAt, startedAt: aj.startedAt,
+          completedAt: aj.completedAt, error: aj.status === 'failed' ? (aj.error || null) : null,
+        };
+      }
+    }
+
     let candidates = undefined;
     let artifactEvents = undefined;
     if (request.user?.role === 'admin') {
@@ -284,6 +295,7 @@ export default async function libraryRoutes(fastify) {
       favorite: isFavorite,
       enabledPatchCount,
       buildDetails,
+      activeBuildJob,
       ...(candidates !== undefined ? { candidates } : {}),
       ...(artifactEvents !== undefined ? { artifactEvents } : {}),
     };
@@ -548,7 +560,7 @@ export default async function libraryRoutes(fastify) {
     const root = activeBuildRoot(game);
     const exists = await stat(root).then((s) => s.isDirectory()).catch(() => false);
     const bytes = exists ? await directorySizeBytes(root) : 0;
-    return { exists, bytes, webBuildDirName: activeWebDirName(game) };
+    return { exists, bytes, webBuildDirName: activeDirNameForArtifacts(game) };
   });
 
   fastify.delete('/library/:gameId/build-artifacts', async (request, reply) => {

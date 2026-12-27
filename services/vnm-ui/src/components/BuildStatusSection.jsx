@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import { getBuildStatusBadge } from '../lib/utils';
-import { effectiveLaunchMode, hasPresentWebArtifact, MODE_BADGES } from '../lib/launchMode';
+import { hasPresentWebArtifact } from '../lib/launchMode';
+import { collectWebBuilds } from '../lib/webBuilds';
 
 function formatDateTime(value) {
   if (!value) return '—';
@@ -33,26 +34,17 @@ function formatBytes(bytes) {
   return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
 }
 
-const ARTIFACT_STATE_META = {
-  present: { label: 'Present on disk', className: 'bg-blue-600 text-white' },
-  deleted: { label: 'Files removed', className: 'bg-gray-500 text-white' },
-  abandoned: { label: 'Abandoned', className: 'bg-amber-600 text-white' },
-  none: { label: 'No web files', className: 'bg-gray-500 text-white' },
-};
-
-const EVENT_LABELS = {
-  removed: 'Removed web files',
-  abandoned: 'Abandoned web build',
-  'zip-imported': 'Imported prebuilt web ZIP',
-  'candidate-built': 'Built candidate',
-  'candidate-promoted': 'Promoted candidate',
-  'candidate-removed': 'Removed candidate',
-};
-
 const VERDICT_LABELS = {
-  untested: 'Untested',
-  working: 'Working',
-  broken: 'Broken',
+  untested: { label: 'Untested', className: 'bg-yellow-500/20 text-yellow-800 dark:text-yellow-300' },
+  working: { label: 'Working', className: 'bg-green-600/15 text-green-700 dark:text-green-300' },
+  broken: { label: 'Broken', className: 'bg-red-600/15 text-red-700 dark:text-red-300' },
+};
+
+const ARTIFACT_STATE_LABELS = {
+  present: 'Present on disk',
+  deleted: 'Files removed',
+  abandoned: 'Abandoned',
+  none: 'No active web build',
 };
 
 /**
@@ -71,7 +63,7 @@ function ReasonConfirmDialog({ title, message, reason, onReasonChange, confirmLa
               value={reason}
               maxLength={500}
               onChange={(e) => onReasonChange(e.target.value)}
-              placeholder="Optional reason (recorded in artifact history)"
+              placeholder="Optional reason (recorded in build history)"
               className="w-full mt-1 px-3 py-2 rounded-lg bg-white/10 border border-white/15 text-xs text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
             />
           )}
@@ -88,38 +80,30 @@ function ReasonConfirmDialog({ title, message, reason, onReasonChange, confirmLa
 }
 
 /**
- * Admin Build Status manager in GameDetailModal:
- *   1. Last build job outcome (BuildJob status, timing, error, log)
- *   2. Active web files on disk (webArtifactState, SDK target, builtAt, size)
- *   3. Pointer to Gallery production launch mode
- * Plus explicit file removal/abandon, prebuilt web ZIP import, candidate build
- * management (test-play, verdict, reversible promote, remove), and audit history.
+ * Admin web-build manager in GameDetailModal.
+ *
+ * Shows every retained web build as a wide stacked card: active build first,
+ * then all other builds on disk. Each card states clearly which SDK built it,
+ * links to its own build log, and can be used for Web play, test-played, or
+ * individually destroyed. Changing Gallery launch mode never deletes them.
  */
 export default function BuildStatusSection({ game, compression, onClose, onRefresh, onRebuild }) {
   const navigate = useNavigate();
   const bd = game?.buildDetails || null;
-  const statusBadge = getBuildStatusBadge(game?.buildStatus);
-  const activeBadge = ARTIFACT_STATE_META[game?.webArtifactState] || ARTIFACT_STATE_META.none;
-  const effMode = effectiveLaunchMode(game);
-  const effBadge = MODE_BADGES[effMode];
-  const sdkUsed = game?.builtSdkTarget || bd?.sdkTarget || null;
-  const patchChanged = Number(game?.builtPatchRevision || 0) !== Number(game?.patchRevision || 0)
-    && game?.webArtifactState !== 'deleted' && game?.webArtifactState !== 'abandoned';
+  const artifactState = game?.webArtifactState || (game?.buildStatus === 'built' ? 'present' : 'none');
+  const artifactPresent = hasPresentWebArtifact(game);
+  const activeJob = game?.activeBuildJob || null;
+  const lastJobBadge = getBuildStatusBadge(game?.buildStatus);
 
   const [sizeInfo, setSizeInfo] = useState(null);
   const [sizeLoading, setSizeLoading] = useState(false);
-  const [dialog, setDialog] = useState(null); // { kind: 'remove'|'abandon'|'promote', candidate? }
+  const [dialog, setDialog] = useState(null); // { kind, candidate?, build? }
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [zipBusy, setZipBusy] = useState(false);
   const [zipError, setZipError] = useState('');
-  const [candidates, setCandidates] = useState(Array.isArray(game?.candidates) ? game.candidates : []);
   const zipInputRef = useRef(null);
-
-  useEffect(() => {
-    setCandidates(Array.isArray(game?.candidates) ? game.candidates : []);
-  }, [game?.candidates]);
 
   const loadSize = useCallback(async () => {
     if (!game?.id) return;
@@ -131,7 +115,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
     finally { setSizeLoading(false); }
   }, [game?.id]);
 
-  useEffect(() => { loadSize(); }, [loadSize, game?.webArtifactState, game?.builtAt]);
+  useEffect(() => { loadSize(); }, [loadSize, artifactState, game?.builtAt]);
 
   const refreshAll = useCallback(async () => {
     await loadSize();
@@ -143,17 +127,16 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
     if (bd?.compressAssets === true) parts.push('Asset compression requested');
     else if (bd?.compressAssets === false) parts.push('Uncompressed build requested');
     else parts.push('Build options not recorded');
-
     if (compression?.compressed === true) parts.push(`compressed on disk (${compression.reusableImages} reusable images)`);
     else if (compression?.compressed === false) parts.push('uncompressed on disk');
     if (bd?.forceRecompress) parts.push('force recompress');
     return parts.join(' · ');
   })();
 
-  const openDialog = (kind, candidate = null) => {
+  const openDialog = (kind, build = null) => {
     setReason('');
     setActionError('');
-    setDialog({ kind, candidate });
+    setDialog({ kind, build });
   };
 
   const runDialogAction = async () => {
@@ -165,9 +148,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
         const state = dialog.kind === 'remove' ? 'deleted' : 'abandoned';
         await api.delete(`/library/${game.id}/build-artifacts`, { state, reason: reason.trim() || null });
       } else if (dialog.kind === 'promote') {
-        await api.post(`/library/${game.id}/candidates/${dialog.candidate.id}/promote`);
-      } else if (dialog.kind === 'delete-candidate') {
-        await api.delete(`/library/${game.id}/candidates/${dialog.candidate.id}`);
+        await api.post(`/library/${game.id}/candidates/${dialog.build.candidateId}/promote`);
+      } else if (dialog.kind === 'destroy-candidate') {
+        await api.delete(`/library/${game.id}/candidates/${dialog.build.candidateId}`);
       }
       setDialog(null);
       await refreshAll();
@@ -179,10 +162,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
   };
 
   const handleVerdictChange = async (candidateId, verdict) => {
-    setCandidates(prev => prev.map(c => c.id === candidateId ? { ...c, verdict } : c));
     try {
-      const updated = await api.post(`/library/${game.id}/candidates/${candidateId}/verdict`, { verdict });
-      setCandidates(prev => prev.map(c => c.id === candidateId ? updated : c));
+      await api.post(`/library/${game.id}/candidates/${candidateId}/verdict`, { verdict });
+      await onRefresh?.();
     } catch (err) {
       setActionError(err.message || 'Could not save verdict.');
     }
@@ -206,7 +188,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
     }
   };
 
-  const artifactPresent = hasPresentWebArtifact(game);
+  const builds = collectWebBuilds(game);
+  const otherBuilds = builds.filter(b => !b.isActive);
+  const patchChanged = Number(game?.builtPatchRevision || 0) !== Number(game?.patchRevision || 0) && artifactPresent;
 
   return (
     <section
@@ -214,8 +198,14 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
       data-testid="build-status-section"
       aria-label="Build status"
     >
+      {/* Header & global build actions */}
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 m-0">Build &amp; web artifacts</h3>
+        <div className="flex items-center gap-2.5">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 m-0">Web builds on disk</h3>
+          <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${artifactPresent ? 'bg-blue-600 text-white' : lastJobBadge.colorClass}`} data-testid="build-status-result-badge">
+            {artifactPresent ? '1 active for Web play' : lastJobBadge.label}
+          </span>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           {onRebuild && (
             <button
@@ -223,9 +213,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               onClick={onRebuild}
               disabled={['queued', 'building'].includes(game?.buildStatus)}
               data-testid="build-status-rebuild"
-              className="px-2.5 py-1 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
+              className="px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
             >
-              Rebuild web…
+              {artifactPresent ? 'Rebuild web…' : 'Build web…'}
             </button>
           )}
           <input ref={zipInputRef} type="file" accept=".zip" className="hidden" data-testid="zip-import-input" onChange={handleZipSelected} />
@@ -234,206 +224,223 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             onClick={() => zipInputRef.current?.click()}
             disabled={zipBusy}
             data-testid="artifact-action-zip"
-            className="px-2.5 py-1 rounded-md text-xs font-medium bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-100 disabled:opacity-50"
+            className="px-3 py-1.5 rounded-md text-xs font-medium bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-100 disabled:opacity-50"
           >
             {zipBusy ? 'Importing ZIP…' : 'Import prebuilt web ZIP'}
           </button>
-          {artifactPresent && (
-            <>
-              <button
-                type="button"
-                onClick={() => openDialog('remove')}
-                data-testid="artifact-action-remove"
-                className="px-2.5 py-1 rounded-md text-xs font-medium bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20"
-              >
-                Remove build files
-              </button>
-              <button
-                type="button"
-                onClick={() => openDialog('abandon')}
-                data-testid="artifact-action-abandon"
-                className="px-2.5 py-1 rounded-md text-xs font-medium bg-amber-600/15 text-amber-800 dark:text-amber-300 hover:bg-amber-600/25"
-              >
-                Abandon web build
-              </button>
-            </>
-          )}
         </div>
       </div>
 
-      {/* 3-fact summary */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
-        {/* 1. Last build job */}
-        <div className="rounded-md border border-gray-200 dark:border-gray-700/70 p-2.5">
-          <div className="flex items-center justify-between gap-2 mb-1.5">
-            <span className="font-semibold text-gray-700 dark:text-gray-200">Last build job</span>
-            <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${statusBadge.colorClass}`} data-testid="build-status-result-badge">
-              {statusBadge.label}
-            </span>
-          </div>
-          <dl className="space-y-1 m-0">
-            <div><dt className="inline text-gray-500 dark:text-gray-400">Finished: </dt><dd className="inline text-gray-900 dark:text-gray-100">{formatDateTime(bd?.jobCompletedAt)}</dd></div>
-            <div><dt className="inline text-gray-500 dark:text-gray-400">Duration: </dt><dd className="inline text-gray-900 dark:text-gray-100" title={bd?.jobStartedAt ? `Started ${formatDateTime(bd.jobStartedAt)}` : undefined}>{formatDuration(bd?.jobStartedAt, bd?.jobCompletedAt)}</dd></div>
-            <div><dt className="inline text-gray-500 dark:text-gray-400">Job SDK: </dt><dd className="inline text-gray-900 dark:text-gray-100">{bd?.sdkTarget || '—'}</dd></div>
-          </dl>
-          {game?.buildJobId && (
-            <Link to={`/build-log/${game.buildJobId}`} className="inline-block mt-1.5 text-blue-600 dark:text-blue-400 hover:underline font-medium">
-              View build log
-            </Link>
-          )}
-          {bd?.error && (
-            <div className="mt-2 rounded-md bg-red-500/10 border border-red-500/30 px-2 py-1.5 text-[11px] text-red-700 dark:text-red-300 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto" data-testid="build-status-error">
-              {String(bd.error).slice(0, 800)}
+      {/* Active build card */}
+      <div
+        className={`rounded-lg border p-3.5 ${artifactPresent ? 'border-blue-500/40 bg-blue-500/5' : 'border-gray-200 dark:border-gray-700 bg-gray-50/60 dark:bg-gray-800/30'}`}
+        data-testid="active-web-build-card"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-gray-900 dark:text-white">
+                {artifactPresent
+                  ? (game?.buildSource === 'prebuilt-zip' ? 'Prebuilt web ZIP (SDK not recorded)' : `Built with SDK ${game.builtSdkTarget || 'unknown'}`)
+                  : 'No active web build on disk'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${artifactPresent ? 'bg-blue-600 text-white' : 'bg-gray-500 text-white'}`}
+                data-testid="active-web-artifact-state"
+                data-state={artifactPresent ? 'present' : artifactState}
+              >
+                {artifactPresent ? 'Active for Web play' : (ARTIFACT_STATE_LABELS[artifactState] || 'No active web build')}
+              </span>
             </div>
-          )}
-          {game?.buildStatus === 'failed' && effMode === 'native' && (
-            <p className="mt-2 mb-0 text-[11px] text-amber-700 dark:text-amber-300" data-testid="build-failed-native-note">
-              Web build failed — production is Native-only; Gallery is unaffected.
-            </p>
-          )}
+            {artifactPresent ? (
+              <p className="m-0 text-xs text-gray-600 dark:text-gray-300">
+                Built {formatDateTime(game.builtAt)}
+                {' · '}<span data-testid="active-web-artifact-size">{sizeLoading && !sizeInfo ? 'Measuring…' : sizeInfo ? formatBytes(sizeInfo.bytes) : '—'}</span>
+                <button type="button" onClick={loadSize} className="ml-1 text-blue-600 dark:text-blue-400 hover:underline" title="Refresh measured size">↻</button>
+                {' · '}Patches: {game.builtPatchRevision === -1 ? 'built without patches' : `rev ${game.builtPatchRevision ?? 0} / rev ${game.patchRevision ?? 0} current`}{patchChanged ? ' (changed)' : ''}
+              </p>
+            ) : (
+              <p className="m-0 text-xs text-gray-500 dark:text-gray-400">
+                {game?.webArtifactReason ? `Reason: ${game.webArtifactReason}` : 'Use another build below for Web play, or start a rebuild.'}
+                {game?.webArtifactFreedBytes != null ? ` · previously reclaimed ${formatBytes(game.webArtifactFreedBytes)}` : ''}
+                <span className="hidden" data-testid="active-web-artifact-size">0 B</span>
+              </p>
+            )}
+            {artifactPresent && (
+              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">{compressionText}</p>
+            )}
+          </div>
+
+          {/* Job & actions */}
+          <div className="flex flex-wrap items-center gap-2">
+            {artifactPresent && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => { onClose?.(); navigate(`/play/${game.id}`); }}
+                  className="px-3 py-1.5 rounded-md text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white"
+                >
+                  ▶ Play
+                </button>
+                {activeJob?.id && (
+                  <Link to={`/build-log/${activeJob.id}`} className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline px-1.5 py-1.5">
+                    View build log{activeJob.status === 'failed' ? ' (failed job)' : ''}
+                  </Link>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openDialog('remove')}
+                  data-testid="artifact-action-remove"
+                  className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20"
+                >
+                  Remove build files
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openDialog('abandon')}
+                  data-testid="artifact-action-abandon"
+                  className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-amber-600/15 text-amber-800 dark:text-amber-300 hover:bg-amber-600/25"
+                >
+                  Abandon web build
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
-        {/* 2. Active web build on disk */}
-        <div className="rounded-md border border-gray-200 dark:border-gray-700/70 p-2.5">
-          <div className="flex items-center justify-between gap-2 mb-1.5">
-            <span className="font-semibold text-gray-700 dark:text-gray-200">Active web build on disk</span>
-            <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${activeBadge.className}`} data-testid="active-web-artifact-state" data-state={game?.webArtifactState || 'none'}>
-              {activeBadge.label}
-            </span>
-          </div>
-          <dl className="space-y-1 m-0">
-            <div><dt className="inline text-gray-500 dark:text-gray-400">Built at: </dt><dd className="inline text-gray-900 dark:text-gray-100">{game.builtAt ? formatDateTime(game.builtAt) : 'No successful build'}</dd></div>
-            <div><dt className="inline text-gray-500 dark:text-gray-400">SDK target: </dt><dd className="inline text-gray-900 dark:text-gray-100">{game?.builtSdkTarget || (game?.buildSource === 'prebuilt-zip' ? 'Prebuilt ZIP (untracked SDK)' : sdkUsed || '—')}</dd></div>
-            <div><dt className="inline text-gray-500 dark:text-gray-400">Size on disk: </dt><dd className="inline text-gray-900 dark:text-gray-100" data-testid="active-web-artifact-size">{sizeLoading && !sizeInfo ? 'Measuring…' : sizeInfo ? formatBytes(sizeInfo.bytes) : '—'}</dd>
-              <button type="button" onClick={loadSize} className="ml-1.5 text-blue-600 dark:text-blue-400 hover:underline" title="Refresh measured size">↻</button>
-            </div>
-            <div><dt className="inline text-gray-500 dark:text-gray-400">Patches: </dt><dd className={`inline font-medium ${patchChanged ? 'text-amber-600 dark:text-amber-400' : 'text-gray-900 dark:text-gray-100'}`}>
-              {game?.builtPatchRevision === -1 ? 'built without patches' : `rev ${game?.builtPatchRevision ?? 0} / rev ${game?.patchRevision ?? 0} current`}{patchChanged ? ' (changed)' : ''}
-            </dd></div>
-          </dl>
-          <p className="mt-1.5 mb-0 text-[11px] text-gray-500 dark:text-gray-400">{compressionText}</p>
-          {!artifactPresent && game?.webArtifactReason && (
-            <p className="mt-1 mb-0 text-[11px] text-gray-500 dark:text-gray-400">Reason: {game.webArtifactReason}{game?.webArtifactFreedBytes != null ? ` · reclaimed ${formatBytes(game.webArtifactFreedBytes)}` : ''}</p>
-          )}
-        </div>
-
-        {/* 3. Gallery production mode */}
-        <div className="rounded-md border border-gray-200 dark:border-gray-700/70 p-2.5">
-          <div className="flex items-center justify-between gap-2 mb-1.5">
-            <span className="font-semibold text-gray-700 dark:text-gray-200">Gallery production</span>
-            <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${effBadge.colorClass}`}>{effBadge.label}</span>
-          </div>
-          <p className="m-0 text-[11px] text-gray-600 dark:text-gray-300 leading-relaxed">
-            Gallery uses the Gallery launch mode set below — it is independent of candidate test builds and last job status.
+        {/* Active build's own build job result — never an unrelated older job */}
+        {artifactPresent && activeJob && (
+          <p className="mt-2 mb-0 text-[11px] text-gray-500 dark:text-gray-400">
+            Build job for these files: <span className="font-medium text-gray-700 dark:text-gray-300">{activeJob.status}</span>
+            {activeJob.completedAt ? ` · finished ${formatDateTime(activeJob.completedAt)}` : ''}
+            {' · duration '}{formatDuration(activeJob.startedAt, activeJob.completedAt)}
           </p>
-          {game?.sourceMissing && (
-            <p className="mt-2 mb-0 text-[11px] text-amber-700 dark:text-amber-300 font-medium">Source folder missing on last scan (marked sourceMissing; source, patches and build history retained).</p>
-          )}
-        </div>
+        )}
+        {artifactPresent && activeJob?.status === 'failed' && activeJob.error && (
+          <div className="mt-2 rounded-md bg-red-500/10 border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto" data-testid="build-status-error">
+            {String(activeJob.error).slice(0, 800)}
+          </div>
+        )}
+        {!artifactPresent && bd?.error && (
+          <div className="mt-2 rounded-md bg-red-500/10 border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto" data-testid="build-status-error">
+            {String(bd.error).slice(0, 800)}
+          </div>
+        )}
       </div>
+
+      {game?.buildStatus === 'failed' && game?.launchMode === 'native' && (
+        <p className="mt-2 mb-0 text-[11px] text-amber-700 dark:text-amber-300" data-testid="build-failed-native-note">
+          Latest web build job failed — production is Native-only; Gallery is unaffected.
+        </p>
+      )}
 
       {actionError && <p role="alert" className="mt-2 mb-0 text-xs text-red-600 dark:text-red-400">{actionError}</p>}
       {zipError && <p role="alert" className="mt-2 mb-0 text-xs text-red-600 dark:text-red-400 break-words" data-testid="zip-import-error">{zipError}</p>}
 
-      {/* Candidate build slots */}
-      <div className="mt-4 pt-3 border-t border-gray-200 dark:border-gray-700/70" data-testid="candidates-list">
+      {/* Other retained builds — wide stacked cards */}
+      <div className="mt-4" data-testid="candidates-list">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-          <h4 className="text-xs font-semibold text-gray-700 dark:text-gray-200 m-0">Candidate builds ({candidates.length})</h4>
-          <span className="text-[11px] text-gray-500 dark:text-gray-400">Test SDK or patch builds without replacing the active web build</span>
+          <h4 className="text-xs font-semibold text-gray-700 dark:text-gray-200 m-0">Other builds retained ({otherBuilds.length})</h4>
+          <span className="text-[11px] text-gray-500 dark:text-gray-400">Each is independent — promote any of them or destroy it on its own</span>
         </div>
-        {candidates.length === 0 ? (
-          <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">No candidates yet. In Build Options choose Candidate slot (or Auto with a different SDK target / patches disabled).</p>
+        {otherBuilds.length === 0 ? (
+          <p className="m-0 rounded-md border border-dashed border-gray-200 dark:border-gray-700 p-3 text-[11px] text-gray-500 dark:text-gray-400">
+            No other builds yet. In Build Options choose <strong>Candidate slot</strong>, or change the SDK target (Auto), to build alongside the current one instead of replacing it.
+          </p>
         ) : (
-          <ul className="space-y-2 m-0 p-0 list-none">
-            {candidates.map((c) => (
-              <li key={c.id} data-candidate-id={c.id} className="candidate-row rounded-md border border-gray-200 dark:border-gray-700 p-2.5 text-xs flex flex-wrap items-center gap-2 justify-between">
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-gray-900 dark:text-gray-100">SDK {c.sdkTarget || 'unknown'}</span>
-                    <span className="text-gray-500 dark:text-gray-400">· {formatBytes(c.sizeBytes)}</span>
-                    <span className="text-gray-500 dark:text-gray-400">· {formatDateTime(c.builtAt || c.createdAt)}</span>
+          <ul className="space-y-3 m-0 p-0 list-none" data-testid="other-builds-list">
+            {otherBuilds.map((b) => {
+              const v = VERDICT_LABELS[b.verdict] || VERDICT_LABELS.untested;
+              return (
+                <li
+                  key={b.candidateId}
+                  data-candidate-id={b.candidateId}
+                  className="candidate-row rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/40 p-3.5 w-full"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-gray-900 dark:text-white">Built with {b.sdkLabel}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${v.className}`}>{v.label}</span>
+                      </div>
+                      <p className="m-0 text-xs text-gray-600 dark:text-gray-300">
+                        Built {formatDateTime(b.builtAt)}
+                        {' · '}{formatBytes(b.sizeBytes)}
+                        {b.patchRevision != null ? ` · patches rev ${b.patchRevision}` : ''}
+                      </p>
+                      <p className="m-0 text-[11px] font-mono text-gray-400 dark:text-gray-500 break-all">{b.webBuildPath}</p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-1 text-[11px] text-gray-500 dark:text-gray-400 mr-1">
+                        Verdict
+                        <select
+                          value={b.verdict}
+                          data-testid="candidate-verdict-select"
+                          onChange={(e) => handleVerdictChange(b.candidateId, e.target.value)}
+                          className="px-1.5 py-1 rounded bg-white dark:bg-gray-900 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
+                        >
+                          {Object.entries(VERDICT_LABELS).map(([val, o]) => <option key={val} value={val}>{o.label}</option>)}
+                        </select>
+                      </label>
+                      {b.jobId && (
+                        <Link to={`/build-log/${b.jobId}`} className="px-2.5 py-1.5 rounded-md text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-500/10">
+                          View build log
+                        </Link>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => { onClose?.(); navigate(`/play/${game.id}?candidate=${b.candidateId}`); }}
+                        data-testid="candidate-test-play"
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white"
+                      >
+                        Test Play
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openDialog('promote', b)}
+                        data-testid="candidate-promote"
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white"
+                      >
+                        Use for Web play
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openDialog('destroy-candidate', b)}
+                        data-testid="candidate-delete"
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20"
+                      >
+                        Destroy
+                      </button>
+                    </div>
                   </div>
-                  <p className="m-0 text-[11px] font-mono text-gray-500 dark:text-gray-400 break-all">{c.webBuildPath}</p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="flex items-center gap-1 text-[11px] text-gray-500 dark:text-gray-400">
-                    Verdict
-                    <select
-                      value={c.verdict || 'untested'}
-                      data-testid="candidate-verdict-select"
-                      onChange={(e) => handleVerdictChange(c.id, e.target.value)}
-                      className="px-1.5 py-1 rounded bg-white dark:bg-gray-900 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
-                    >
-                      {Object.entries(VERDICT_LABELS).map(([val, label]) => <option key={val} value={val}>{label}</option>)}
-                    </select>
-                  </label>
-                  {c.jobId && (
-                    <Link to={`/build-log/${c.jobId}`} className="text-blue-600 dark:text-blue-400 hover:underline font-medium">Log</Link>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => { onClose?.(); navigate(`/play/${game.id}?candidate=${c.id}`); }}
-                    data-testid="candidate-test-play"
-                    className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white font-medium"
-                  >
-                    Test Play
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openDialog('promote', c)}
-                    data-testid="candidate-promote"
-                    className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium"
-                  >
-                    Promote
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openDialog('delete-candidate', c)}
-                    data-testid="candidate-delete"
-                    className="px-2.5 py-1 rounded bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20 font-medium"
-                  >
-                    Remove
-                  </button>
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>
 
-      {/* Audit events */}
-      {Array.isArray(game?.artifactEvents) && game.artifactEvents.length > 0 && (
-        <details className="mt-3 text-xs">
-          <summary className="cursor-pointer font-medium text-gray-600 dark:text-gray-300">Artifact history ({game.artifactEvents.length})</summary>
-          <ul className="mt-2 space-y-1 m-0 p-0 list-none text-[11px] text-gray-500 dark:text-gray-400">
-            {game.artifactEvents.map((ev) => (
-              <li key={ev.id} className="flex flex-wrap gap-x-2">
-                <span className="font-medium text-gray-700 dark:text-gray-300">{EVENT_LABELS[ev.action] || ev.action}</span>
-                <span>{formatDateTime(ev.createdAt)}</span>
-                {ev.bytesFreed > 0 && <span>· reclaimed {formatBytes(ev.bytesFreed)}</span>}
-                {ev.reason && <span className="w-full">“{ev.reason}”</span>}
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
+      <p className="mt-3 mb-0 text-[11px] text-gray-500 dark:text-gray-400">
+        Gallery launch mode below decides whether Gallery uses Web (the <strong>Active for Web play</strong> build above) or Native. Switching modes never deletes these builds.
+      </p>
 
       {dialog && (
         <ReasonConfirmDialog
-          title={dialog.kind === 'remove' ? 'Remove web build files?'
-            : dialog.kind === 'abandon' ? 'Abandon web build?'
-              : dialog.kind === 'promote' ? 'Promote candidate to active web build?'
-                : 'Remove candidate build?'}
+          title={dialog.kind === 'remove' ? 'Remove active web build files?'
+            : dialog.kind === 'abandon' ? 'Abandon active web build?'
+              : dialog.kind === 'promote' ? `Use ${dialog.build.sdkLabel} build for Web play?`
+                : `Destroy ${dialog.build.sdkLabel} build?`}
           message={dialog.kind === 'remove'
-            ? 'Deletes the active web build files from disk. Build history, logs, builtAt, and SDK target are kept. Gallery web play stops until a new build finishes.'
+            ? 'Deletes only the active web build files from disk. Build history, logs, and all other builds on disk are kept. Gallery web play stops until another build is set active or rebuilt.'
             : dialog.kind === 'abandon'
-              ? 'Removes the web build files and records this web build as abandoned. Switch to Native only to keep Gallery play active.'
+              ? 'Removes the active web build files and records this web build as abandoned. Other retained builds are unaffected.'
               : dialog.kind === 'promote'
-                ? 'The current active web build moves into this candidate slot, so promotion is reversible by promoting again.'
-                : 'Deletes this candidate folder from disk. Active web build is unaffected.'}
+                ? `Makes this build (${formatDateTime(dialog.build.builtAt)}) the active web build. The previous active build moves into this slot, so you can switch back at any time. Gallery launch mode is unchanged.`
+                : `Permanently deletes only this build (${bLabel(dialog.build)}) from disk. Active web build and other builds stay untouched.`}
           reason={reason}
           onReasonChange={dialog.kind === 'remove' || dialog.kind === 'abandon' ? setReason : undefined}
-          confirmLabel={dialog.kind === 'remove' ? 'Remove files' : dialog.kind === 'abandon' ? 'Mark abandoned' : dialog.kind === 'promote' ? 'Promote' : 'Remove candidate'}
+          confirmLabel={dialog.kind === 'remove' ? 'Remove files' : dialog.kind === 'abandon' ? 'Mark abandoned' : dialog.kind === 'promote' ? 'Use for Web play' : 'Destroy build'}
           danger={dialog.kind !== 'promote'}
           busy={busy}
           onConfirm={runDialogAction}
@@ -442,4 +449,8 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
       )}
     </section>
   );
+}
+
+function bLabel(b) {
+  return `${b.sdkLabel}, built ${formatDateTime(b.builtAt)}`;
 }
