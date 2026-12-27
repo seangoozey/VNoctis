@@ -111,7 +111,7 @@ test('PATCH launchMode validates enum, persists, preserves metadataSource and se
 });
 
 test('GET /library?forGallery=true filters by production mode and native permission', async t => {
-  const { send } = await fixture(t);
+  const { prisma, send } = await fixture(t);
 
   const gal = (await send('GET', '/api/v1/library?forGallery=true', undefined, { 'x-native': '1' })).json();
   const galIds = gal.map((g) => g.id);
@@ -135,6 +135,20 @@ test('GET /library?forGallery=true filters by production mode and native permiss
   assert.ok(noNative.some((g) => g.id === ids.AutoWeb));
 
   // Manager default listing still includes non-production and failed-build games
+  // Detail endpoint exposes buildDetails (when/how/result) for the modal Build Status section
+  const jobId = 'job-detail-1';
+  await prisma.buildJob.create({ data: { id: jobId, gameId: ids.NativeOnly, status: 'failed', startedAt: new Date('2026-12-20T10:00:00Z'), completedAt: new Date('2026-12-20T10:02:30Z'), error: 'boom in packaging' } });
+  await prisma.workJob.create({
+    data: { id: jobId, kind: 'build', title: 'Build', status: 'failed', input: JSON.stringify({ compressAssets: true, forceRecompress: false, sdkTarget: '8.5.2', patchRevision: 2, patches: [{ id: 'p1', name: 'mod-a.zip' }] }) },
+  });
+  await prisma.game.update({ where: { id: ids.NativeOnly }, data: { buildJobId: jobId } });
+  const detail = (await send('GET', `/api/v1/library/${ids.NativeOnly}`)).json();
+  assert.equal(detail.buildDetails.sdkTarget, '8.5.2');
+  assert.equal(detail.buildDetails.compressAssets, true);
+  assert.deepEqual(detail.buildDetails.patchNames, ['mod-a.zip']);
+  assert.equal(detail.buildDetails.error, 'boom in packaging');
+  assert.equal(detail.buildDetails.jobStatus, 'failed');
+
   const lib = (await send('GET', '/api/v1/library')).json();
   assert.equal(lib.length, 7); // all except HiddenNative
   assert.ok(lib.some((g) => g.id === ids.Unplayable));

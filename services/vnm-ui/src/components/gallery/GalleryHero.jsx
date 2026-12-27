@@ -169,7 +169,7 @@ export default function GalleryHero({ games, onMoreInfo, onPlay, nativePlay }) {
                   {starting ? 'Starting…' : (activeSession ? 'Resume' : 'Play')}
                 </button>
                 <span
-                  className={`px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider ${isNative ? 'bg-emerald-600 text-white' : 'bg-blue-600 text-white'}`}
+                  className={`px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider ${isNative ? 'bg-green-600 text-white' : 'bg-blue-600 text-white'}`}
                   data-testid="gallery-hero-mode-badge"
                 >
                   {isNative ? 'Native' : 'Web'}

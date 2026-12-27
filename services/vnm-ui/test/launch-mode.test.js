@@ -10,6 +10,7 @@ import {
   effectiveLaunchMode,
   galleryPlayMode,
   isNativeOnlyGame,
+  cardStatusMark,
   getNativePreset,
   matchNativePreset,
   readStoredNativePresetId,
@@ -87,13 +88,57 @@ test('native presets cover desktop/mobile 30/60 and persist last choice per user
 
 test('Manager GameDetailModal has admin-only mode selector, dual test buttons, and hides Save History on native-only', () => {
   const modal = source('src/components/GameDetailModal.jsx');
-  assert.match(modal, /\{isAdmin && \(\s*<>\s*<LaunchModeSelect/);
+  assert.match(modal, /\{isAdmin && \(\s*<>\s*<BuildStatusSection[\s\S]{0,250}<LaunchModeSelect/);
   assert.match(modal, /\{\(isAdmin \|\| effMode === 'web'\) && \(/);
   assert.match(modal, /\{\(isAdmin \|\| nativeOnly\) && nativePermitted/);
   assert.match(modal, /disabled=\{nativeKnownUnsupported\}/);
   assert.match(modal, /\{!nativeOnly && \(\s*<button onClick=\{\(\) => setShowSaveHistory\(true\)\}/);
   assert.match(modal, /\{showSaveHistory && game && !nativeOnly && <SaveHistoryModal/);
   assert.match(modal, /data-testid="modal-production-mode-badge"/);
+  assert.match(modal, /<BuildStatusSection game=\{game\} compression=\{compression\}/);
+  assert.match(modal, /\{isAdmin && \(\s*<>\s*<BuildStatusSection/);
+});
+
+test('Manager card status mark uses committed blue/green/yellow/red production colors and avoids cover overlays', () => {
+  assert.deepEqual(
+    [cardStatusMark({ launchMode: 'auto', buildStatus: 'built', builtSdkTarget: '8.5.2' }).mode,
+      cardStatusMark({ launchMode: 'auto', buildStatus: 'built', builtSdkTarget: '8.5.2' }).glyph],
+    ['web', 'check'],
+  );
+  const web = cardStatusMark({ launchMode: 'web', buildStatus: 'built' });
+  assert.match(web.circleClass, /bg-blue-600/);
+  assert.equal(web.glyph, 'check');
+
+  const nat = cardStatusMark({ launchMode: 'native', buildStatus: 'failed' });
+  assert.match(nat.circleClass, /bg-green-600/);
+  assert.equal(nat.glyph, 'check');
+
+  const unt = cardStatusMark({ launchMode: 'untested', buildStatus: 'built' });
+  assert.match(unt.circleClass, /bg-yellow-500/);
+  assert.equal(unt.glyph, 'question');
+
+  const unp = cardStatusMark({ launchMode: 'unplayable', buildStatus: 'built' });
+  assert.match(unp.circleClass, /bg-red-600/);
+  assert.equal(unp.glyph, 'x');
+
+  const autoLegacy = cardStatusMark({ launchMode: 'auto', buildStatus: 'built', builtSdkTarget: '7.4.11' });
+  assert.equal(autoLegacy.mode, 'untested');
+  assert.equal(autoLegacy.glyph, 'question');
+
+  const card = source('src/components/GameCard.jsx');
+  assert.match(card, /data-testid="card-launch-status"/);
+  assert.match(card, /flex-row items-center gap-1\.5 z-10/);
+  assert.match(card, /data-testid="card-unmatched-tag"/);
+  assert.doesNotMatch(card, /card-gallery-hidden-tag/);
+  assert.doesNotMatch(card, /absolute bottom-2 left-2/);
+
+  const bsec = source('src/components/BuildStatusSection.jsx');
+  assert.match(bsec, /data-testid="build-status-section"/);
+  assert.match(bsec, /game\.builtAt/);
+  assert.match(bsec, /bd\?\.jobStartedAt/);
+  assert.match(bsec, /builtSdkTarget/);
+  assert.match(bsec, /compressionText/);
+  assert.match(bsec, /bd\?\.error/);
 });
 
 test('Gallery UI filters by production eligibility, uses Play/Resume with direct preset launch, no mode editor or NativeLaunchModal', () => {

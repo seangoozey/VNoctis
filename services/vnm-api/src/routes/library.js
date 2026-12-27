@@ -220,10 +220,35 @@ export default async function libraryRoutes(fastify) {
       enabledPatchCount = await fastify.prisma.gamePatch.count({ where: { gameId, enabled: true } }).catch(() => 0);
     }
 
+    let buildDetails = null;
+    if (game.buildJobId && typeof fastify.prisma.buildJob?.findUnique === 'function') {
+      const job = await fastify.prisma.buildJob.findUnique({ where: { id: game.buildJobId } }).catch(() => null);
+      let input = {};
+      if (typeof fastify.prisma.workJob?.findUnique === 'function') {
+        const work = await fastify.prisma.workJob.findUnique({ where: { id: game.buildJobId } }).catch(() => null);
+        try { input = work?.input ? JSON.parse(work.input) : {}; } catch { input = {}; }
+      }
+      const patches = Array.isArray(input.patches) ? input.patches : null;
+      buildDetails = {
+        jobStatus: job?.status || null,
+        jobCreatedAt: job?.createdAt || null,
+        jobStartedAt: job?.startedAt || null,
+        jobCompletedAt: job?.completedAt || null,
+        error: job?.error || null,
+        compressAssets: typeof input.compressAssets === 'boolean' ? input.compressAssets : null,
+        forceRecompress: typeof input.forceRecompress === 'boolean' ? input.forceRecompress : null,
+        sdkTarget: input.sdkTarget || game.builtSdkTarget || null,
+        patchRevision: typeof input.patchRevision === 'number' ? input.patchRevision : null,
+        patchNames: patches ? patches.map(p => (typeof p?.name === 'string' ? p.name : '')).filter(Boolean).slice(0, 30) : null,
+        patchCount: patches ? patches.length : null,
+      };
+    }
+
     return {
       ...parseGameJsonFields(game),
       favorite: isFavorite,
       enabledPatchCount,
+      buildDetails,
     };
   });
 

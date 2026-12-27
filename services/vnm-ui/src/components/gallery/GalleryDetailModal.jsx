@@ -254,7 +254,7 @@ export default function GalleryDetailModal({ gameId, onClose, galleryPlayPath, o
                         </button>
                         {canPlay && (
                           <span
-                            className={`px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider ${isNative ? 'bg-emerald-600 text-white' : 'bg-blue-600 text-white'}`}
+                            className={`px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider ${isNative ? 'bg-green-600 text-white' : 'bg-blue-600 text-white'}`}
                             data-testid="gallery-detail-mode-badge"
                             title={isNative ? 'Streams from server GPU (Native play, separate saves)' : 'Runs as a web build in this browser'}
                           >

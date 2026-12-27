@@ -10,6 +10,7 @@ import SaveHistoryModal from './SaveHistoryModal';
 import PatchManagerModal from './PatchManagerModal';
 import NativeLaunchModal from './NativeLaunchModal';
 import LaunchModeSelect from './LaunchModeSelect';
+import BuildStatusSection from './BuildStatusSection';
 import { effectiveLaunchMode, isNativeOnlyGame, MODE_BADGES } from '../lib/launchMode';
 import {
   formatRating,
@@ -60,6 +61,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [showNativeLaunch, setShowNativeLaunch] = useState(false);
   const [modeSaving, setModeSaving] = useState(false);
   const [modeError, setModeError] = useState(null);
+  const [compression, setCompression] = useState(null);
   const [nativeStatus, setNativeStatus] = useState(null);
   const [activeNativeSession, setActiveNativeSession] = useState(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -109,6 +111,16 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       window.scrollTo(0, scrollY);
     };
   }, []);
+
+  // Fetch on-disk asset compression metadata for the Build Status section.
+  useEffect(() => {
+    if (!gameId) { setCompression(null); return; }
+    let cancelled = false;
+    api.get(`/library/${gameId}/compression`)
+      .then((d) => { if (!cancelled) setCompression(d); })
+      .catch(() => { if (!cancelled) setCompression(null); });
+    return () => { cancelled = true; };
+  }, [gameId, game?.buildStatus]);
 
   // Check whether native container streaming is enabled and permitted for this user.
   useEffect(() => {
@@ -304,15 +316,11 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   }, [game, gameId]);
 
   // Derived values
-  const buildLogStatuses = ['built', 'stale', 'failed'];
-  const isBuildFailed = game?.buildStatus === 'failed';
-
   const title = game?.vndbTitle || game?.extractedTitle || 'Unknown';
   const coverUrl = game?.coverPath
     ? `/api/v1/covers/${game.id}?t=${encodeURIComponent(game.updatedAt || '')}`
     : null;
   const gradient = generateGradient(title);
-  const buildBadge = game ? getBuildStatusBadge(game.buildStatus) : null;
   const metaBadge = game ? getMetadataSourceBadge(game.metadataSource) : null;
   const isBuilt = game?.buildStatus === 'built';
   const effMode = effectiveLaunchMode(game);
@@ -429,22 +437,6 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                       ⏱ {formatLength(game.lengthMinutes)}
                     </span>
                   )}
-                  {buildBadge && (
-                    isAdmin && buildLogStatuses.includes(game?.buildStatus) && game?.buildJobId ? (
-                      <Link
-                        to={`/build-log/${game.buildJobId}`}
-                          onClick={onClose}
-                        className={`px-3 py-1 rounded-full text-xs font-medium cursor-pointer hover:ring-2 ${isBuildFailed ? 'hover:ring-red-400/50' : 'hover:ring-gray-400/50'} transition-all ${buildBadge.colorClass} inline-flex items-center gap-1`}
-                        title="View build log"
-                      >
-                        {buildBadge.label}
-                      </Link>
-                    ) : (
-                      <span className={`px-3 py-1 rounded-full text-xs font-medium ${buildBadge.colorClass}`}>
-                        {buildBadge.label}
-                      </span>
-                    )
-                  )}
                   {metaBadge && (
                     <span className={`px-3 py-1 rounded-full text-xs font-medium ${metaBadge.colorClass}`}>
                       {metaBadge.label}
@@ -459,7 +451,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   </span>
                   {nativePermitted && game?.nativeCapable === true && !nativeOnly && (
                     <span
-                      className="px-3 py-1 rounded-full text-xs font-medium bg-emerald-900/80 text-emerald-100 ring-1 ring-emerald-400/30"
+                      className="px-3 py-1 rounded-full text-xs font-medium bg-green-900/80 text-green-100 ring-1 ring-green-400/30"
                       title={game.nativeStreamWarning
                         ? 'Native-capable for admin testing. Contains Windows-only native plugins; behavior may differ.'
                         : 'Native-capable for admin testing. Set Gallery launch mode to Native only to publish it that way.'}
@@ -470,7 +462,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   )}
                   {nativePermitted && activeNativeSession && (
                     <span
-                      className="px-3 py-1 rounded-full text-xs font-medium bg-emerald-600 text-white"
+                      className="px-3 py-1 rounded-full text-xs font-medium bg-green-600 text-white"
                       data-testid="modal-native-running-badge"
                     >
                       ● Native session running
@@ -500,7 +492,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                     <button
                       onClick={activeNativeSession ? handleResumeNative : () => setShowNativeLaunch(true)}
                       disabled={nativeKnownUnsupported}
-                      className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-900/60 disabled:text-emerald-200/70 disabled:cursor-not-allowed text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
+                      className="px-5 py-2.5 bg-green-600 hover:bg-green-500 disabled:bg-green-900/60 disabled:text-green-200/70 disabled:cursor-not-allowed text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
                       title={nativeKnownUnsupported
                         ? 'Native stream unavailable: preflight found no Linux runtime for this game'
                         : activeNativeSession
@@ -643,6 +635,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
 
                 {isAdmin && (
                   <>
+                    <BuildStatusSection game={game} compression={compression} onClose={onClose} />
                     <LaunchModeSelect game={game} saving={modeSaving} onChange={handleLaunchModeChange} />
                     {modeError && (
                       <p className="mb-4 text-xs text-red-600 dark:text-red-400" data-testid="launch-mode-error">{modeError}</p>

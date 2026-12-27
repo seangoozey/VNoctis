@@ -77,12 +77,33 @@ export function isNativeOnlyGame(game) {
   return effectiveLaunchMode(game) === 'native';
 }
 
+/**
+ * Committed color system:
+ *   Web = blue · Native = green · Untested = yellow · Unplayable = red
+ */
 export const MODE_BADGES = {
-  web: { label: 'Web', colorClass: 'bg-blue-700/80 text-blue-50', title: 'Production mode: Web (browser)' },
-  native: { label: 'Native', colorClass: 'bg-emerald-700/80 text-emerald-50', title: 'Production mode: Native stream' },
-  untested: { label: 'Untested', colorClass: 'bg-amber-600/80 text-amber-50', title: 'Untested — hidden from Gallery' },
-  unplayable: { label: 'Unplayable', colorClass: 'bg-red-700/80 text-red-50', title: 'Unplayable — hidden from Gallery' },
+  web: { label: 'Web', colorClass: 'bg-blue-600 text-white', title: 'Production mode: Web (browser)' },
+  native: { label: 'Native', colorClass: 'bg-green-600 text-white', title: 'Production mode: Native stream' },
+  untested: { label: 'Untested', colorClass: 'bg-yellow-500 text-gray-950', title: 'Untested — hidden from Gallery' },
+  unplayable: { label: 'Unplayable', colorClass: 'bg-red-600 text-white', title: 'Unplayable — hidden from Gallery' },
 };
+
+/** Top-left Manager card status mark descriptor for a game. */
+export function cardStatusMark(game) {
+  const eff = effectiveLaunchMode(game);
+  const mark = MODE_BADGES[eff];
+  const label =
+    eff === 'web' ? 'Web playable' :
+    eff === 'native' ? 'Native playable' :
+    eff === 'unplayable' ? 'Unplayable' : 'Untested';
+  return {
+    mode: eff,
+    glyph: (eff === 'web' || eff === 'native') ? 'check' : (eff === 'unplayable' ? 'x' : 'question'),
+    circleClass: `${mark.colorClass} ring-1 ring-black/20`,
+    label,
+    title: `${label} — ${mark.title}`,
+  };
+}
 
 export const NATIVE_PRESETS = [
   { id: 'desktop-1080-30', label: '1080p · 30 fps · 12 Mbps', shortLabel: '1080p 30fps', resolution: '1920x1080', gameFps: 30, bitrateMbps: 12 },

@@ -118,7 +118,7 @@ export default function GalleryCard({
         {(mode || activeSession) && (
           <div className="absolute bottom-2 left-2 z-10 pointer-events-none" data-testid="gallery-mode-badge">
             <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shadow ${
-              isNative ? 'bg-emerald-600 text-white' : 'bg-blue-600 text-white'
+              isNative ? 'bg-green-600 text-white' : 'bg-blue-600 text-white'
             }`}>
               {activeSession ? '● Native running' : (isNative ? 'Native' : 'Web')}
             </span>

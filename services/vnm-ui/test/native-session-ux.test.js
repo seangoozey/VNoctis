@@ -96,7 +96,7 @@ test('Web/native capability and running tags only render for users with native p
   assert.match(modal, /nativePermitted && game\?\.nativeCapable === true && !nativeOnly/);
   assert.match(modal, /data-testid="modal-native-capable-tag"/);
   assert.match(modal, /data-testid="modal-native-running-badge"/);
-  assert.match(card, /nativeAllowed && \(nativeRunning \|\| nativeOnly \|\| game\.nativeCapable === true\)/);
+  assert.match(card, /nativeAllowed && nativeRunning/);
   assert.match(card, /data-testid="card-native-running"/);
   assert.match(library, /Boolean\(d\?\.enabled && d\?\.nativeAllowed !== false\)/);
   assert.match(library, /nativeAllowed=\{nativeAllowed\} nativeRunning=\{runningNativeIds\.has\(game\.id\)\}/);
