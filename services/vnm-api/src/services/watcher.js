@@ -1,5 +1,6 @@
 import { watch } from 'node:fs';
-import { readdir } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 
 /**
  * File system watcher that monitors a games directory for changes.
@@ -15,7 +16,7 @@ export class DirectoryWatcher {
   constructor(gamesPath, onChangeCallback, options = {}) {
     this.gamesPath = gamesPath;
     this.onChangeCallback = onChangeCallback;
-    this.debounceMs = options.debounceMs ?? 5000;
+    this.debounceMs = options.debounceMs ?? 12000;
     this.pollIntervalMs = options.pollIntervalMs ?? 60000;
     this.logger = options.logger || console;
 
@@ -45,7 +46,7 @@ export class DirectoryWatcher {
     // Try native fs.watch
     try {
       this._fsWatcher = watch(this.gamesPath, { recursive: true }, (eventType, filename) => {
-        if (filename && String(filename).split(/[/\\]/)[0] === '.vnm-staging') return;
+        if (filename && String(filename).split(/[/\\]/)[0].startsWith('.vnm-')) return;
         // Only trigger on 'rename' events (file/dir added/removed)
         if (eventType === 'rename') {
           this._scheduleCallback();
@@ -163,15 +164,24 @@ export class DirectoryWatcher {
   }
 
   /**
-   * Get a snapshot of top-level directory names in the games path.
+   * Get a snapshot of top-level game directories plus their mtimes so content
+   * changes inside a game (not only top-level add/remove) trigger rescans.
+   * `.vnm-*` staging/system folders are ignored.
    * @returns {Promise<Set<string>>}
    */
   async _getDirectorySnapshot() {
     try {
       const entries = await readdir(this.gamesPath, { withFileTypes: true });
-      return new Set(
-        entries.filter((e) => e.isDirectory() && e.name !== '.vnm-staging').map((e) => e.name)
-      );
+      const result = new Set();
+      await Promise.all(entries
+        .filter((e) => e.isDirectory() && !e.name.startsWith('.vnm-'))
+        .map(async (e) => {
+          try {
+            const info = await stat(join(this.gamesPath, e.name));
+            result.add(`${e.name}:${Math.floor(info.mtimeMs)}`);
+          } catch { /* vanished mid-snapshot */ }
+        }));
+      return result;
     } catch {
       return new Set();
     }

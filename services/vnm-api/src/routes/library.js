@@ -1,14 +1,25 @@
-import { rm, readdir, access, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { rm, readdir, access, readFile, stat, lstat, mkdir } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+import { join, sep as sepPath } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 import { scanGamesDirectory } from '../services/scanner.js';
 import { runBatchEnrichment } from '../services/enrichment.js';
+import { importPrebuiltWebZip } from '../services/webZipImport.js';
 import { downloadCover } from '../services/coverDownloader.js';
 import { removeScreenshots } from '../services/screenshotDownloader.js';
 import { LAUNCH_MODES, effectiveLaunchMode, galleryPlayMode } from '../services/launchMode.js';
+import { patchStorage } from '../services/patches.js';
+import { activeWebDirName, hasPresentWebArtifact } from '../services/launchMode.js';
+import {
+  activeBuildRoot, directorySizeBytes, removeWebArtifacts, promoteCandidateBuild,
+  serializeCandidate, serializeArtifactEvent, safeWebBuildPath, recordArtifactEvent,
+  writeBuildMarker, webBuildsRoot,
+} from '../services/buildArtifacts.js';
 
 /**
  * Parse JSON string fields (tags, screenshots) on a game object.
@@ -30,6 +41,9 @@ function parseGameJsonFields(game) {
     nativeStreamWarning: hasFlag ? Number(nativeStream.windowsOnlyNativePlugins || 0) > 0 : false,
     launchMode: game.launchMode || 'auto',
     effectiveLaunchMode: effectiveLaunchMode(game),
+    webArtifactState: game.webArtifactState || (game.buildStatus === 'built' ? 'present' : 'none'),
+    webArtifactFreedBytes: game.webArtifactFreedBytes != null ? Number(game.webArtifactFreedBytes) : null,
+    webBuildDirName: activeWebDirName(game),
   };
 }
 
@@ -67,6 +81,13 @@ const VALID_METADATA_SOURCES = ['auto', 'manual', 'unmatched'];
  *
  * @param {import('fastify').FastifyInstance} fastify
  */
+async function findGameCandidate(fastify, gameId, candidateId) {
+  if (typeof candidateId !== 'string' || !/^[a-f0-9-]{36}$/.test(candidateId)) return null;
+  if (typeof fastify.prisma.webBuildCandidate?.findUnique !== 'function') return null;
+  const row = await fastify.prisma.webBuildCandidate.findUnique({ where: { id: candidateId } }).catch(() => null);
+  return row && row.gameId === gameId ? row : null;
+}
+
 export default async function libraryRoutes(fastify) {
   const gamesPath = process.env.GAMES_PATH || '/games';
 
@@ -75,7 +96,7 @@ export default async function libraryRoutes(fastify) {
     if (!game) return reply.code(404).send({ message: 'Game not found.' });
     reply.header('Cache-Control', 'no-store');
     try {
-      const root = join(process.env.WEB_BUILDS_PATH || '/web-builds', game.directoryName);
+      const root = join(process.env.WEB_BUILDS_PATH || '/web-builds', activeWebDirName(game));
       const info = JSON.parse(await readFile(join(root, '.vnm-compression.json'), 'utf8'));
       if (info.version !== 1 || typeof info.compressed !== 'boolean' || !Number.isSafeInteger(info.reusableImages) || info.reusableImages < 0) throw new Error('Invalid compression metadata.');
       await access(join(root, '.vnm-assets.json'));
@@ -241,7 +262,21 @@ export default async function libraryRoutes(fastify) {
         patchRevision: typeof input.patchRevision === 'number' ? input.patchRevision : null,
         patchNames: patches ? patches.map(p => (typeof p?.name === 'string' ? p.name : '')).filter(Boolean).slice(0, 30) : null,
         patchCount: patches ? patches.length : null,
+        usePatches: input.usePatches !== false,
       };
+    }
+
+    let candidates = undefined;
+    let artifactEvents = undefined;
+    if (request.user?.role === 'admin') {
+      if (typeof fastify.prisma.webBuildCandidate?.findMany === 'function') {
+        const rows = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId }, orderBy: { createdAt: 'desc' } }).catch(() => []);
+        candidates = rows.map(serializeCandidate);
+      }
+      if (typeof fastify.prisma.gameArtifactEvent?.findMany === 'function') {
+        const rows = await fastify.prisma.gameArtifactEvent.findMany({ where: { gameId }, orderBy: { createdAt: 'desc' }, take: 10 }).catch(() => []);
+        artifactEvents = rows.map(serializeArtifactEvent);
+      }
     }
 
     return {
@@ -249,6 +284,8 @@ export default async function libraryRoutes(fastify) {
       favorite: isFavorite,
       enabledPatchCount,
       buildDetails,
+      ...(candidates !== undefined ? { candidates } : {}),
+      ...(artifactEvents !== undefined ? { artifactEvents } : {}),
     };
   });
 
@@ -453,8 +490,8 @@ export default async function libraryRoutes(fastify) {
       });
     }
 
-    const webBuildsPath = process.env.WEB_BUILDS_PATH || '/web-builds';
-    const webBuildDir = join(webBuildsPath, game.directoryName);
+    const webBuildDirName = activeWebDirName(game);
+    const webBuildDir = safeWebBuildPath(webBuildDirName);
     const indexPath = join(webBuildDir, 'index.html');
 
     // Verify a valid web build exists on disk
@@ -463,21 +500,28 @@ export default async function libraryRoutes(fastify) {
     } catch {
       return reply.code(422).send({
         code: 'NO_WEB_BUILD',
-        message: `No valid web build found. Expected index.html at: /web-builds/${game.directoryName}/index.html`,
+        message: `No valid web build found. Expected index.html at: /web-builds/${webBuildDirName}/index.html`,
       });
     }
 
+    const now = new Date();
+    await writeBuildMarker(webBuildDir, { gameId: game.id, jobId: game.buildJobId || null, builtAt: now.toISOString(), source: 'manual' }).catch(() => {});
     const updated = await fastify.prisma.game.update({
       where: { id: gameId },
       data: {
         buildStatus: 'built',
-        webBuildPath: `/web-builds/${game.directoryName}`,
-        builtAt: new Date(),
+        webBuildPath: `/web-builds/${webBuildDirName}`,
+        webBuildDirName,
+        builtAt: game.builtAt || now,
+        activeBuildJobId: game.activeBuildJobId || game.buildJobId || null,
+        webArtifactState: 'present',
+        webArtifactUpdatedAt: now,
+        webArtifactReason: null,
       },
     });
 
     request.log.info(
-      { gameId, webBuildPath: `/web-builds/${game.directoryName}` },
+      { gameId, webBuildPath: `/web-builds/${webBuildDirName}` },
       'Game manually marked as playable'
     );
 
@@ -489,6 +533,184 @@ export default async function libraryRoutes(fastify) {
    * Fully removes a game: source directory, web-build assets, covers,
    * legacy build logs/records and the Game database record. Jobs-page history is retained.
    */
+  const requireAdmin = (request, reply) => {
+    if (request.user?.role !== 'admin') {
+      reply.code(403).send({ code: 'FORBIDDEN', message: 'Admin access required' });
+      return false;
+    }
+    return true;
+  };
+
+  fastify.get('/library/:gameId/build-artifact-size', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const game = await fastify.prisma.game.findUnique({ where: { id: request.params.gameId } });
+    if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
+    const root = activeBuildRoot(game);
+    const exists = await stat(root).then((s) => s.isDirectory()).catch(() => false);
+    const bytes = exists ? await directorySizeBytes(root) : 0;
+    return { exists, bytes, webBuildDirName: activeWebDirName(game) };
+  });
+
+  fastify.delete('/library/:gameId/build-artifacts', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const game = await fastify.prisma.game.findUnique({ where: { id: request.params.gameId } });
+    if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
+    const { state = 'deleted', reason = null } = request.body || {};
+    if (!['deleted', 'abandoned'].includes(state)) {
+      return reply.code(400).send({ code: 'INVALID_ARTIFACT_STATE', message: "state must be 'deleted' or 'abandoned'." });
+    }
+    if (reason !== null && (typeof reason !== 'string' || reason.length > 500)) {
+      return reply.code(400).send({ code: 'INVALID_REASON', message: 'reason must be a string up to 500 characters.' });
+    }
+    const updated = await removeWebArtifacts(fastify, game, { state, reason, actorUserId: request.user?.userId || null });
+    return parseGameJsonFields(updated);
+  });
+
+  fastify.get('/library/:gameId/candidates', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const rows = typeof fastify.prisma.webBuildCandidate?.findMany === 'function'
+      ? await fastify.prisma.webBuildCandidate.findMany({ where: { gameId: request.params.gameId }, orderBy: { createdAt: 'desc' } }).catch(() => [])
+      : [];
+    return rows.map(serializeCandidate);
+  });
+
+  fastify.get('/library/:gameId/candidates/:candidateId', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
+    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    return serializeCandidate(row);
+  });
+
+  fastify.post('/library/:gameId/candidates/:candidateId/verdict', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const { verdict } = request.body || {};
+    if (!['untested', 'working', 'broken'].includes(verdict)) {
+      return reply.code(400).send({ code: 'INVALID_VERDICT', message: "verdict must be untested, working, or broken." });
+    }
+    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
+    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    const updated = await fastify.prisma.webBuildCandidate.update({ where: { id: row.id }, data: { verdict } });
+    return serializeCandidate(updated);
+  });
+
+  fastify.post('/library/:gameId/candidates/:candidateId/promote', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const game = await fastify.prisma.game.findUnique({ where: { id: request.params.gameId } });
+    if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
+    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
+    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    const updated = await promoteCandidateBuild(fastify, game, row, request.user?.userId || null);
+    return { game: parseGameJsonFields(updated) };
+  });
+
+  fastify.delete('/library/:gameId/candidates/:candidateId', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
+    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    const candRoot = safeWebBuildPath(row.dirName);
+    const expectedPrefix = safeWebBuildPath(`.vnm-candidates/${request.params.gameId}/`) + sepPath;
+    if (!candRoot.startsWith(expectedPrefix)) return reply.code(400).send({ code: 'INVALID_CANDIDATE_PATH', message: 'Candidate path is invalid.' });
+    const bytes = await directorySizeBytes(candRoot);
+    await rm(candRoot, { recursive: true, force: true });
+    await fastify.prisma.webBuildCandidate.delete({ where: { id: row.id } });
+    await recordArtifactEvent(fastify.prisma, {
+      gameId: request.params.gameId, action: 'candidate-removed', actorUserId: request.user?.userId || null,
+      bytesFreed: BigInt(bytes), previousSdkTarget: row.sdkTarget || null, reason: `Removed candidate ${row.id}`,
+    });
+    return { ok: true, bytesFreed: bytes };
+  });
+
+  /**
+   * Unmanaged entries directly under /web-builds (no VNoctis build marker, not
+   * referenced by any Game). Preserved by the scanner; listed and removed here
+   * only by explicit admin action.
+   */
+  async function listUnmanagedBuildEntries(prisma) {
+    const games = await prisma.game.findMany({ select: { directoryName: true, webBuildDirName: true } });
+    const protectedNames = new Set(['logs']);
+    for (const g of games) {
+      if (g.directoryName) protectedNames.add(g.directoryName);
+      if (activeWebDirName(g)) protectedNames.add(activeWebDirName(g));
+    }
+    const root = webBuildsRoot();
+    let entries = [];
+    try { entries = await readdir(root, { withFileTypes: true }); } catch { return []; }
+    const result = [];
+    for (const e of entries) {
+      if (!e.name || e.name === 'logs' || e.name.startsWith('.') || protectedNames.has(e.name) || e.name.includes('/') || e.name.includes('\\')) continue;
+      const full = safeWebBuildPath(e.name);
+      let bytes = 0, isDirectory = e.isDirectory();
+      try {
+        const st = await lstat(full);
+        isDirectory = st.isDirectory();
+        bytes = st.isFile() ? st.size : await directorySizeBytes(full);
+      } catch { continue; }
+      result.push({ name: e.name, sizeBytes: bytes, isDirectory });
+    }
+    return result;
+  }
+
+  /**
+   * POST /library/:gameId/web-build-zip (admin, multipart)
+   * Explicit atomic prebuilt web ZIP import. Extracts and validates in staging
+   * before swapping with the active web build. Non-web ZIPs fail without
+   * modifying the current active build.
+   */
+  fastify.post('/library/:gameId/web-build-zip', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const game = await fastify.prisma.game.findUnique({ where: { id: request.params.gameId } });
+    if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
+    if (typeof request.isMultipart !== 'function' || !request.isMultipart()) {
+      return reply.code(406).send({ code: 'MULTIPART_REQUIRED', message: 'Upload a .zip file as multipart/form-data.' });
+    }
+    const maxZipBytes = (Number(process.env.MAX_IMPORT_SIZE_MB) || 24576) * 1024 * 1024;
+    const data = await request.file({ limits: { fileSize: maxZipBytes } });
+    if (!data) return reply.code(400).send({ code: 'ZIP_REQUIRED', message: 'Select a web build .zip file.' });
+    if (!String(data.filename || '').toLowerCase().endsWith('.zip')) {
+      data.file.resume();
+      return reply.code(400).send({ code: 'ZIP_REQUIRED', message: 'Only .zip files are accepted for web build import.' });
+    }
+    const uploadDir = join(webBuildsRoot(), '.vnm-staging', `zip-upload-${randomUUID()}`);
+    const zipPath = join(uploadDir, 'upload.zip');
+    try {
+      await mkdir(uploadDir, { recursive: true });
+      await pipeline(data.file, createWriteStream(zipPath));
+      if (data.file.truncated) {
+        return reply.code(413).send({ code: 'ZIP_TOO_LARGE', message: 'ZIP exceeds the upload size limit.' });
+      }
+      const result = await importPrebuiltWebZip(fastify, game, zipPath, { actorUserId: request.user?.userId || null, logger: request.log });
+      return { ok: true, game: parseGameJsonFields(result.game), sizeBytes: result.sizeBytes };
+    } finally {
+      await rm(uploadDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  fastify.get('/library/unmanaged-build-entries', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    return { entries: await listUnmanagedBuildEntries(fastify.prisma) };
+  });
+
+  fastify.post('/library/unmanaged-build-entries/cleanup', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const names = request.body?.names;
+    if (!Array.isArray(names) || !names.length || names.length > 500) {
+      return reply.code(400).send({ code: 'INVALID_NAMES', message: 'names must be a non-empty array (max 500).' });
+    }
+    const listed = new Set((await listUnmanagedBuildEntries(fastify.prisma)).map((e) => e.name));
+    const removed = [], skipped = [];
+    let bytesFreed = 0;
+    for (const name of names) {
+      if (typeof name !== 'string' || !listed.has(name)) { skipped.push(String(name)); continue; }
+      const full = safeWebBuildPath(name);
+      const st = await lstat(full).catch(() => null);
+      if (!st) { skipped.push(name); continue; }
+      bytesFreed += st.isFile() ? st.size : await directorySizeBytes(full);
+      await rm(full, { recursive: true, force: true });
+      removed.push(name);
+    }
+    return { ok: true, removed, skipped, bytesFreed };
+  });
+
   fastify.delete('/library/:gameId', async (request, reply) => {
     const { gameId } = request.params;
 
@@ -535,12 +757,16 @@ export default async function libraryRoutes(fastify) {
       });
     }
 
-    // 2. Delete web-build directory: /web-builds/<directoryName>/
+    // 2. Delete active web-build directory and candidate slots
     try {
-      await rm(join(webBuildsPath, game.directoryName), { recursive: true, force: true });
-      request.log.info({ path: join(webBuildsPath, game.directoryName) }, 'Deleted web-build directory');
+      await rm(safeWebBuildPath(activeWebDirName(game)), { recursive: true, force: true });
+      request.log.info({ path: activeWebDirName(game) }, 'Deleted web-build directory');
     } catch (err) {
       request.log.warn({ err: err.message }, 'Failed to delete web-build directory');
+    }
+    try { await rm(safeWebBuildPath(`.vnm-candidates/${gameId}`), { recursive: true, force: true }); } catch { /* best-effort */ }
+    if (typeof fastify.prisma.webBuildCandidate?.deleteMany === 'function') {
+      await fastify.prisma.webBuildCandidate.deleteMany({ where: { gameId } }).catch(() => {});
     }
 
     // 3. Delete web-build zip: /web-builds/<directoryName>.zip
@@ -592,7 +818,7 @@ export default async function libraryRoutes(fastify) {
     // 8. Delete the Game DB record
     await fastify.prisma.game.delete({ where: { id: gameId } });
     // Explicit library deletion also removes private patch packages and drafts.
-    try { await rm(join(webBuildsPath, '.vnm-patches', gameId), { recursive: true, force: true }); }
+    try { await rm(join(patchStorage(), gameId), { recursive: true, force: true }); }
     catch (error) { request.log.warn({ gameId, err: error.message }, 'Could not clean up patch packages'); }
 
     request.log.info({ gameId, title: game.extractedTitle }, 'Game fully deleted');

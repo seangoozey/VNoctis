@@ -80,6 +80,9 @@ export default async function jobsRoutes(app) {
     if (!input.publishedResult && input.archive && !await import('node:fs/promises').then(fs => fs.access(input.archive).then(() => true, () => false))) {
       return reply.code(409).send({ message: 'The staged archive is no longer available. Upload it again.' });
     }
+    if (!input.publishedResult && input.folderStaging && !await import('node:fs/promises').then(fs => fs.access(input.folderStaging).then(() => true, () => false))) {
+      return reply.code(409).send({ message: 'The staged folder upload is no longer available. Upload the folder again.' });
+    }
     const job = await app.jobRunner.create({ kind: 'import', ownerId: request.user.userId, title: source.title, input });
     app.jobRunner.wake(); return reply.code(202).send({ jobId: job.id, status: 'queued' });
   });
@@ -98,6 +101,7 @@ export default async function jobsRoutes(app) {
     await rm(join(logs, '.vnm-jobs', `${job.id}.json`), { force: true });
     await app.prisma.$transaction([
       app.prisma.game.updateMany({ where: { buildJobId: job.id }, data: { buildJobId: null } }),
+      app.prisma.game.updateMany({ where: { activeBuildJobId: job.id }, data: { activeBuildJobId: null } }),
       app.prisma.buildJob.deleteMany({ where: { id: job.id } }),
       app.prisma.workJob.deleteMany({ where: { id: job.id } }),
     ]);

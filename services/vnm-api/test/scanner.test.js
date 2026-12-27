@@ -49,13 +49,91 @@ test('startup orphan cleanup preserves installed patches and system directories'
   await writeFile(nativeStageFile, text);
 
   for (const directory of ['logs', '.vnm-staging', '.vnm-jobs', '.vnm-native-bench', 'orphaned-build']) await mkdir(join(builds, directory), { recursive: true });
+  await writeFile(join(builds, 'orphaned-build', '.vnm-build.json'), JSON.stringify({ version: 1, gameId: 'f'.repeat(32), source: 'builder' }));
   await writeFile(join(builds, 'stray-artifact'), 'old');
-  await scanGamesDirectory(games, prisma, { info() {}, warn() {} });
+  const result = await scanGamesDirectory(games, prisma, { info() {}, warn() {} });
 
   await access(patchFile);
   await access(nativeStageFile);
   assert.equal(await prisma.gamePatch.count({ where: { gameId } }), 1);
   for (const directory of ['logs', '.vnm-staging', '.vnm-jobs', '.vnm-native-stage', '.vnm-native-bench']) await access(join(builds, directory));
-  await assert.rejects(access(join(builds, 'orphaned-build')));
-  await assert.rejects(access(join(builds, 'stray-artifact')));
+  await assert.rejects(access(join(builds, 'orphaned-build')), 'marker-owned orphan directory is cleaned');
+  await access(join(builds, 'stray-artifact'));
+  assert.deepEqual(result.unmanaged, ['stray-artifact'], 'unmarked unmanaged entry is preserved and reported');
+});
+
+test('scanner marks sourceMissing without deleting rows, detects .rpa-only games, and guards empty mounts and ZIPs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'vnm-scanner-lifecycle-'));
+  const database = new DatabaseSync(join(root, 'test.db'));
+  for (const name of readdirSync('prisma/migrations').sort()) {
+    if (name !== 'migration_lock.toml') database.exec(readFileSync(join('prisma/migrations', name, 'migration.sql'), 'utf8'));
+  }
+  database.exec('ALTER TABLE Game ADD COLUMN publishStatus TEXT NOT NULL DEFAULT "not_published"; ALTER TABLE Game ADD COLUMN publishedAt DATETIME; ALTER TABLE Game ADD COLUMN publishedVersion TEXT;');
+  database.close();
+
+  const prisma = new PrismaClient({ datasources: { db: { url: `file:${join(root, 'test.db').replaceAll('\\', '/')}` } } });
+  const previousStorage = process.env.WEB_BUILDS_PATH;
+  const games = join(root, 'games'), builds = join(root, 'web-builds');
+  process.env.WEB_BUILDS_PATH = builds;
+  t.after(async () => {
+    if (previousStorage === undefined) delete process.env.WEB_BUILDS_PATH;
+    else process.env.WEB_BUILDS_PATH = previousStorage;
+    await prisma.$disconnect();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const mkGame = async (dirName) => {
+    const p = join(games, dirName);
+    await mkdir(join(p, 'game'), { recursive: true });
+    return p;
+  };
+  const pA = await mkGame('GameA');
+  await writeFile(join(pA, 'game', 'archive.rpa'), 'RPA-3.0 fake archive');
+  const pB = await mkGame('GameB');
+  await writeFile(join(pB, 'game', 'script.rpy'), 'label start:\n    return');
+  // A stray prebuilt web ZIP inside a game folder must never be auto-imported.
+  await writeFile(join(pB, 'web.zip'), 'not a real zip');
+
+  const silent = { info() {}, warn() {} };
+  const first = await scanGamesDirectory(games, prisma, silent);
+  assert.equal(first.found, 2, '.rpa-only folder is a valid Ren\'Py project');
+  assert.equal(first.imported, 0);
+  assert.equal(await prisma.game.count(), 2);
+  assert.ok((await prisma.game.findMany()).every((g) => !g.sourceMissing));
+
+  const activeDir = join(builds, 'GameB');
+  await mkdir(activeDir, { recursive: true });
+  await writeFile(join(builds, 'GameB', 'index.html'), '<html><head></head></html>');
+  await prisma.game.updateMany({ where: { directoryName: 'GameB' }, data: { buildStatus: 'built', webArtifactState: 'present', webBuildPath: '/web-builds/GameB' } });
+
+  // Remove GameB's source folder: DB row, patch row, build files must survive.
+  const gameB = await prisma.game.findFirstOrThrow({ where: { directoryName: 'GameB' } });
+  await prisma.gamePatch.create({ data: { id: '11111111-1111-1111-1111-111111111111', gameId: gameB.id, name: 'p.zip', position: 0, manifest: '{"files":[]}' } });
+  await rm(pB, { recursive: true, force: true });
+  const second = await scanGamesDirectory(games, prisma, silent);
+  assert.equal(second.removed, 1);
+  const afterMissing = await prisma.game.findUnique({ where: { id: gameB.id } });
+  assert.equal(afterMissing.sourceMissing, true);
+  assert.equal(afterMissing.buildStatus, 'built');
+  assert.equal(await prisma.gamePatch.count({ where: { gameId: gameB.id } }), 1);
+  await access(join(builds, 'GameB', 'index.html'));
+
+  // Restore GameB -> sourceMissing cleared.
+  const restored = await mkGame('GameB');
+  await writeFile(join(restored, 'game', 'script.rpy'), 'label start:\n    return');
+  await scanGamesDirectory(games, prisma, silent);
+  assert.equal((await prisma.game.findUnique({ where: { id: gameB.id } })).sourceMissing, false);
+
+  // Empty mount guard: deleting all game folders must NOT mark everything missing.
+  await rm(pA, { recursive: true, force: true });
+  await rm(restored, { recursive: true, force: true });
+  const guard = await scanGamesDirectory(games, prisma, silent);
+  assert.equal(guard.skipped, true);
+  assert.equal(guard.removed, 0);
+  assert.ok((await prisma.game.findMany()).every((g) => !g.sourceMissing));
+
+  // Completely unreadable games path also skips without deleting.
+  const missing = await scanGamesDirectory(join(root, 'does-not-exist'), prisma, silent);
+  assert.equal(missing.skipped, true);
+  assert.equal(await prisma.game.count(), 2);
 });
