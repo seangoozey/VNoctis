@@ -66,3 +66,47 @@ test('GameSdkStatus exposes downloaded SDK dropdown with Recommended and Target 
   assert.doesNotMatch(sdkStatus, /sdk-target-763/);
   assert.doesNotMatch(sdkStatus, /sdk-target-input/);
 });
+
+test('Candidate test play disables Ren\'Py offline service worker and uses candidate build identity', () => {
+  const player = readFileSync(new URL('../src/pages/Player.jsx', import.meta.url), 'utf8');
+  assert.match(player, /candidate\.builtAt \|\| candidate\.id/);
+  assert.match(player, /vnmBuild=\$\{encodeURIComponent\(iframeBuildVersion\)\}/);
+  assert.doesNotMatch(player, /vnmBuild=\$\{encodeURIComponent\(game\.builtAt/);
+
+  const nginx = readFileSync(new URL('../nginx.conf', import.meta.url), 'utf8');
+  const candBlock = nginx.match(/location \^~ \/web-builds\/\.vnm-candidates\/ \{([\s\S]*?)\n    \}/);
+  assert.ok(candBlock, 'candidate nginx location present');
+  assert.match(candBlock[1], /\/candidate-play\.js\?v=VNM_SAVE_SYNC_VERSION/);
+  assert.match(candBlock[1], /\/save-sync\.js\?v=VNM_SAVE_SYNC_VERSION/);
+  assert.match(candBlock[1], /Cache-Control "no-store"/);
+  assert.match(nginx, /location = \/candidate-play\.js/);
+});
+
+test('candidate-play.js suppresses RenPy offline SW, delegates other registrations, and unregisters old candidate SWs', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const code = readFileSync(new URL('../public/candidate-play.js', import.meta.url), 'utf8');
+  const unregistered = [];
+  const nativeCalls = [];
+  const regs = [
+    { scope: 'https://example.test/web-builds/.vnm-candidates/g/c1/', unregister: async () => { unregistered.push('candidate'); } },
+    { scope: 'https://example.test/web-builds/SomeGame/', unregister: async () => { unregistered.push('active'); } },
+  ];
+  const nativeRegister = (url, opts) => { nativeCalls.push([url, opts]); return Promise.resolve('native-reg'); };
+  const mockNavigator = { serviceWorker: {
+    getRegistrations: async () => regs,
+    register: nativeRegister,
+  } };
+  runInNewContext(code, { navigator: mockNavigator, Promise });
+
+  const sw = mockNavigator.serviceWorker;
+  const pending = sw.register('./service-worker.js', { updateViaCache: 'all' });
+  assert.ok(pending instanceof Promise);
+  const raced = await Promise.race([pending.then(() => 'resolved'), new Promise(r => setTimeout(() => r('pending'), 50))]);
+  assert.equal(raced, 'pending', 'RenPy offline SW registration never resolves or rejects');
+
+  const other = await sw.register('/other-worker.js');
+  assert.equal(other, 'native-reg');
+  assert.deepEqual(nativeCalls, [['/other-worker.js', undefined]]);
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(unregistered, ['candidate'], 'only candidate-scope workers unregistered, active worker untouched');
+});

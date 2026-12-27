@@ -227,6 +227,11 @@ export default function Player() {
     return () => { cancelled = true; };
   }, [wantsIframe, launchKey, isOffline, isCandidateMode, candidate]);
   const iframeReady = wantsIframe && cacheLaunch?.key === launchKey;
+  // Candidate test-play must carry the candidate's own build identity to save-sync.js,
+  // never the active build's builtAt (which would adopt the active save catalog).
+  const iframeBuildVersion = isCandidateMode && candidate
+    ? (candidate.builtAt || candidate.id)
+    : (game?.builtAt || '');
 
   // ------------------------------------------------------------------
   // Fullscreen helpers (disabled on iOS where the API is unsupported)
@@ -430,7 +435,7 @@ export default function Player() {
           <>
             <iframe
               ref={iframeRef}
-              src={`${cacheLaunch.src}${cacheLaunch.src.includes('?') ? '&' : '?'}vnmGame=${encodeURIComponent(gameId)}&vnmUser=${encodeURIComponent(user?.userId || '')}&vnmBuild=${encodeURIComponent(game.builtAt || '')}&vnmBridge=${__SAVE_SYNC_VERSION__}`}
+              src={`${cacheLaunch.src}${cacheLaunch.src.includes('?') ? '&' : '?'}vnmGame=${encodeURIComponent(gameId)}&vnmUser=${encodeURIComponent(user?.userId || '')}&vnmBuild=${encodeURIComponent(iframeBuildVersion)}&vnmBridge=${__SAVE_SYNC_VERSION__}`}
               title={title}
               sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-downloads"
               allow="autoplay; fullscreen"
