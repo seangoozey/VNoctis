@@ -1,5 +1,6 @@
-import { mkdir, rename, rm, access, readdir } from 'node:fs/promises';
+import { mkdir, rm, access, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { renameWithRetry } from './fsMove.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -103,12 +104,12 @@ export async function importPrebuiltWebZip(fastify, game, zipPath, { actorUserId
     // 4. Reversible swap into active web build folder.
     const previousExisted = await pathExists(dest);
     if (previousExisted) {
-      await rename(dest, previousDir);
+      await renameWithRetry(dest, previousDir);
     }
     try {
-      await rename(webRoot, dest);
+      await renameWithRetry(webRoot, dest);
     } catch (err) {
-      if (previousExisted) await rename(previousDir, dest).catch(() => {});
+      if (previousExisted) await renameWithRetry(previousDir, dest).catch(() => {});
       throw err;
     }
     if (previousExisted) {

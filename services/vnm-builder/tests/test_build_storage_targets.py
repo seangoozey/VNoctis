@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,9 +63,19 @@ class BuildStorageTargetTests(unittest.TestCase):
         (out / "index.html").write_text("<html><head></head><body>v1</body></html>", encoding="utf-8")
         previous = self.root / "staging" / "previous"
 
-        publish_build(out, target, previous)
+        publish_build(out, target, previous, web_builds_root=self.web_builds)
         self.assertTrue((target / "index.html").is_file())
         self.assertEqual(rel_norm, rel)
+
+        if os.name == "posix":
+            import stat as stat_mod
+            for d in [
+                target,
+                self.web_builds / ".vnm-candidates",
+                self.web_builds / ".vnm-candidates" / self.game_id,
+            ]:
+                mode = stat_mod.S_IMODE(d.stat().st_mode)
+                self.assertTrue(mode & stat_mod.S_IWOTH, f"{d} writable by non-owner API (mode {oct(mode)})")
 
         write_build_marker(target, self.game_id, "job-1", sdk_target="7.4.11")
         marker = json.loads((target / ".vnm-build.json").read_text(encoding="utf-8"))

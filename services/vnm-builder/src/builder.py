@@ -17,7 +17,7 @@ from compatibility import (
 )
 from save_metadata import prepare_save_metadata, read_save_metadata
 from patches import apply_patches
-from build_storage import create_source_overlay, publish_build, materialize_mutable_files, resolve_target_dir, write_build_marker, directory_size_bytes
+from build_storage import create_source_overlay, publish_build, materialize_mutable_files, resolve_target_dir, write_build_marker, directory_size_bytes, ensure_shared_dir
 from published_assets import write_assets
 from lazy_saves import prepare_lazy_saves, publish_lazy_marker
 from progressive import DEFAULT_PROGRESSIVE_RULES
@@ -311,7 +311,12 @@ class RenPyBuilder:
         log_file = self.logs_dir / f"{job_id}.log"
         target_dir, target_rel_path = resolve_target_dir(self.web_builds_path, game_path, target_subdir)
         target_dir.parent.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(target_dir.parent)
+        if target_subdir and target_dir.parent.parent != self.web_builds_path:
+            ensure_shared_dir(target_dir.parent.parent)
         staging_dir = self.web_builds_path / ".vnm-staging" / job_id
+        staging_dir.parent.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(staging_dir.parent)
         output_dir = staging_dir / "output"
         previous_dir = staging_dir / "previous"
         start_time = time.monotonic()
@@ -519,7 +524,7 @@ class RenPyBuilder:
             write_build_marker(output_dir, game_id, job_id, sdk_version, "builder")
             self.publishing_jobs.add(job_id)
             await self._notify_api_status(job_id, "building", stage="publishing")
-            publish_build(output_dir, target_dir, previous_dir)
+            publish_build(output_dir, target_dir, previous_dir, web_builds_root=self.web_builds_path)
             size_bytes = directory_size_bytes(target_dir)
             elapsed = time.monotonic() - start_time
             web_build_path = f"/web-builds/{target_rel_path}"

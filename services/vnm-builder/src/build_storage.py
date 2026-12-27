@@ -70,7 +70,61 @@ def create_source_overlay(source, overlay):
                 target.symlink_to(original)
 
 
-def publish_build(output, target, previous):
+def ensure_shared_dir(path):
+    """Ensure a directory root (builder) and non-root API can both create/move in it."""
+    try:
+        p = Path(path)
+        st = p.stat()
+        os.chmod(p, st.st_mode & 0o777 | 0o777)
+    except OSError:
+        pass
+
+
+def _shared_mode(current, is_dir):
+    # Directories: keep existing bits plus rwx for everyone so non-root vnm-api
+    # can rename/remove candidate folders across users; files: add rw for all
+    # while preserving any execute bits.
+    return (current | 0o777) if is_dir else (current | 0o666)
+
+
+def make_shared_with_api(path, web_builds_root=None):
+    """Builder runs as root while vnm-api runs as PUID:PGID.
+
+    Normalize permissions on a published build tree (and candidate parent
+    directories) so vnm-api can rename/promote/delete candidates built after
+    API startup without EPERM errors.
+    """
+    path = Path(path)
+    for root, _, files in os.walk(path):
+        root_path = Path(root)
+        try:
+            os.chmod(root_path, _shared_mode(root_path.stat().st_mode & 0o777, True))
+        except OSError:
+            pass
+        for name in files:
+            fp = root_path / name
+            try:
+                if not fp.is_symlink():
+                    os.chmod(fp, _shared_mode(fp.stat().st_mode & 0o777, False))
+            except OSError:
+                pass
+
+    if web_builds_root:
+        # Every intermediate directory between target and /web-builds root
+        # (e.g. .vnm-candidates and .vnm-candidates/<gameId>) must be writable
+        # by vnm-api, otherwise rename/rm of entries inside fails with EPERM.
+        root_resolved = Path(web_builds_root).resolve()
+        cur = path.resolve().parent
+        while cur != root_resolved and root_resolved in cur.parents:
+            try:
+                os.chmod(cur, _shared_mode(cur.stat().st_mode & 0o777, True))
+            except OSError:
+                pass
+            cur = cur.parent
+        ensure_shared_dir(root_resolved / ".vnm-staging")
+
+
+def publish_build(output, target, previous, web_builds_root=None):
     output, target, previous = Path(output), Path(target), Path(previous)
     if not (output / "index.html").is_file():
         raise RuntimeError("Build output has no index.html")
@@ -82,9 +136,10 @@ def publish_build(output, target, previous):
     try:
         output.rename(target)
     except BaseException:
-        if previous.exists():
+        if previous.exists() and not target.exists():
             previous.rename(target)
         raise
+    make_shared_with_api(target, web_builds_root=web_builds_root)
 
 
 def materialize_mutable_files(overlay):

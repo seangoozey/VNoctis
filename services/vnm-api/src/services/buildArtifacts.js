@@ -1,6 +1,30 @@
-import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { lstat, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve, sep } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { renameWithRetry } from './fsMove.js';
 import { activeWebDirName } from './launchMode.js';
+
+const execFileAsync = promisify(execFile);
+
+async function bestEffortChmod(targetPath, recursive = true) {
+  try { await execFileAsync('chmod', recursive ? ['-R', 'a+rwX', targetPath] : ['a+rwX', targetPath]); }
+  catch { /* non-owner on cross-user files; builder chmod handles new builds */ }
+}
+
+function toSwapError(err) {
+  if (err?.code === 'EPERM' || err?.code === 'EACCES') {
+    const wrapped = new Error(
+      'Could not swap build folders because of file permissions on the candidate or active build directory. ' +
+      'Restart vnm-api (its startup chown normalizes existing build folders) and rebuild or retry promotion.'
+    );
+    wrapped.statusCode = 409;
+    wrapped.code = 'BUILD_SWAP_PERMISSION_DENIED';
+    wrapped.cause = err;
+    return wrapped;
+  }
+  return err;
+}
 
 export function webBuildsRoot() {
   return process.env.WEB_BUILDS_PATH || '/web-builds';
@@ -125,20 +149,43 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
   // 3-step swap on the same /web-builds filesystem through staging dir.
   const stagingSwap = safeWebBuildPath(join('.vnm-staging', `promote-${candidate.id}`));
   await rm(stagingSwap, { recursive: true, force: true });
-  await mkdir(join(stagingSwap, '..'), { recursive: true });
+  await mkdir(dirname(stagingSwap), { recursive: true });
+  // Ensure parent dirs and trees allow cross-user rename (best-effort when non-owner).
+  await bestEffortChmod(dirname(candRoot), false);
+  await bestEffortChmod(candRoot, true);
   if (oldActiveExisted) {
-    await rename(activeRoot, stagingSwap);
+    await bestEffortChmod(activeRoot, true);
   }
   try {
-    await rename(candRoot, activeRoot);
+    if (oldActiveExisted) {
+      await renameWithRetry(activeRoot, stagingSwap);
+    }
+    try {
+      await renameWithRetry(candRoot, activeRoot);
+      if (oldActiveExisted) {
+        await renameWithRetry(stagingSwap, candRoot);
+      }
+    } catch (err) {
+      // Restore prior layout best-effort so a failed swap never strands or loses builds.
+      if (oldActiveExisted) {
+        const candMoved = await stat(activeRoot).then((s) => s.isDirectory()).catch(() => false);
+        const candBack = await stat(candRoot).then(() => true).catch(() => false);
+        if (candMoved && !candBack) {
+          await renameWithRetry(activeRoot, candRoot).catch(() => {});
+        }
+        const prevAtStaging = await stat(stagingSwap).then((s) => s.isDirectory()).catch(() => false);
+        if (prevAtStaging) {
+          await renameWithRetry(stagingSwap, activeRoot).catch(() => {});
+        }
+      }
+      throw err;
+    }
   } catch (err) {
-    if (oldActiveExisted) await rename(stagingSwap, activeRoot).catch(() => {});
-    throw err;
+    throw toSwapError(err);
   }
 
   const now = new Date();
   if (oldActiveExisted) {
-    await rename(stagingSwap, candRoot);
     await fastify.prisma.webBuildCandidate.update({
       where: { id: candidate.id },
       data: {
