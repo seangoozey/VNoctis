@@ -308,19 +308,16 @@ export async function scanGamesDirectory(gamesPath, prisma, logger) {
   });
   const activeGameIds = new Set(activeGames.map((g) => g.id));
   const validDirNames = new Set(activeGames.map((g) => g.directoryName));
-  // 'logs' is the build-log directory — always keep it
+  // 'logs' and all .vnm-* service-owned directories are never orphaned game builds
+  // (.vnm-patches, .vnm-staging, .vnm-native-stage, future system dirs, etc.).
   validDirNames.add('logs');
-  // Private service-owned directories are not orphaned game builds.
-  validDirNames.add('.vnm-staging');
-  validDirNames.add('.vnm-jobs');
-  validDirNames.add('.vnm-patches');
 
   // Clean up orphaned web-build directories (e.g. old hash-named folders)
   let orphansRemoved = 0;
   try {
     const webBuildEntries = await readdir(webBuildsPath, { withFileTypes: true });
     for (const wbEntry of webBuildEntries) {
-      if (!validDirNames.has(wbEntry.name)) {
+      if (wbEntry.name !== 'logs' && !wbEntry.name.startsWith('.vnm-') && !validDirNames.has(wbEntry.name)) {
         const orphanPath = join(webBuildsPath, wbEntry.name);
         try {
           await rm(orphanPath, { recursive: true, force: true });
