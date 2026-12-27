@@ -11,7 +11,7 @@ import StarBackground from '../components/StarBackground';
  */
 export default function UserManagement() {
   const { user: currentUser } = useAuth();
-  const { users, loading, error, refetch, createUser, updateUserRole, deleteUser, resetPassword } = useUsers();
+  const { users, loading, error, refetch, createUser, updateUserRole, updateUserNative, deleteUser, resetPassword } = useUsers();
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [resetPasswordUser, setResetPasswordUser] = useState(null);
   const [deletingUserId, setDeletingUserId] = useState(null);
@@ -25,6 +25,15 @@ export default function UserManagement() {
       setActionError(err.message || 'Failed to update role');
     }
   }, [updateUserRole]);
+
+  const handleNativeChange = useCallback(async (userId, checked) => {
+    setActionError(null);
+    try {
+      await updateUserNative(userId, checked);
+    } catch (err) {
+      setActionError(err.message || 'Failed to update native streaming permission');
+    }
+  }, [updateUserNative]);
 
   const handleDelete = useCallback(async (userId) => {
     setActionError(null);
@@ -134,9 +143,10 @@ export default function UserManagement() {
           /* Users table */
           <div className="bg-white dark:bg-gray-800/50 rounded-xl border border-gray-200 dark:border-gray-700/50 shadow-lg overflow-hidden">
             {/* Table header */}
-            <div className="hidden sm:grid sm:grid-cols-[1fr_auto_auto_auto_auto] gap-4 px-5 py-3 bg-gray-50 dark:bg-gray-800/80 border-b border-gray-200 dark:border-gray-700/50 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+            <div className="hidden sm:grid sm:grid-cols-[1fr_auto_auto_auto_auto_auto] gap-4 px-5 py-3 bg-gray-50 dark:bg-gray-800/80 border-b border-gray-200 dark:border-gray-700/50 text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
               <span>User</span>
               <span className="w-24 text-center">Role</span>
+              <span className="w-20 text-center" title="Allow native GPU container streaming">Native</span>
               <span className="w-28 text-center">Created</span>
               <span className="w-20 text-center">Favorites</span>
               <span className="w-32 text-center">Actions</span>
@@ -151,7 +161,7 @@ export default function UserManagement() {
                 return (
                   <div
                     key={user.id}
-                    className="grid grid-cols-1 sm:grid-cols-[1fr_auto_auto_auto_auto] gap-3 sm:gap-4 px-5 py-4 items-center hover:bg-gray-50 dark:hover:bg-gray-800/40 transition-colors"
+                    className="grid grid-cols-1 sm:grid-cols-[1fr_auto_auto_auto_auto_auto] gap-3 sm:gap-4 px-5 py-4 items-center hover:bg-gray-50 dark:hover:bg-gray-800/40 transition-colors"
                   >
                     {/* Username */}
                     <div className="flex items-center gap-2 min-w-0">
@@ -191,6 +201,19 @@ export default function UserManagement() {
                           <option value="viewer">viewer</option>
                         </select>
                       )}
+                    </div>
+
+                    {/* Native streaming allowed */}
+                    <div className="w-20 flex justify-center items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={user.nativeStreamAllowed !== false}
+                        onChange={(e) => handleNativeChange(user.id, e.target.checked)}
+                        title={`Allow native GPU container streaming for ${user.username}`}
+                        aria-label={`Allow native streaming for ${user.username}`}
+                        className="w-4 h-4 cursor-pointer accent-blue-500"
+                      />
+                      <span className="text-xs text-gray-400 sm:hidden">Native streaming</span>
                     </div>
 
                     {/* Created date */}

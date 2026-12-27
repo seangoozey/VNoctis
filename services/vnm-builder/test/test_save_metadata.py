@@ -14,7 +14,7 @@ from compatibility import create_uncompressed_overlay, prepare_build_overlay
 
 
 class Define:
-    def __init__(self, expression='"Lewd Town Adventures"', filename="game/options.rpy", linenumber=1):
+    def __init__(self, expression='"ExampleSaveFolder"', filename="game/options.rpy", linenumber=1):
         self.store = "store.config"
         self.varname = "save_directory"
         self.code = SimpleNamespace(source=expression)
@@ -25,10 +25,10 @@ class Define:
 
 
 class MetadataTests(unittest.TestCase):
-    def capture(self, root, nodes=None, directory="Lewd Town Adventures", savedir=None, line=None):
+    def capture(self, root, nodes=None, directory="ExampleSaveFolder", savedir=None, line=None):
         source = root / "game/options.rpy"
         source.parent.mkdir(exist_ok=True)
-        source.write_text(line or 'define config.save_directory = "Lewd Town Adventures"\n', encoding="utf-8")
+        source.write_text(line or 'define config.save_directory = "ExampleSaveFolder"\n', encoding="utf-8")
         build = SimpleNamespace(dump=lambda: {"base_patterns": [("game/**", ["all"])]})
         config = SimpleNamespace(basedir=str(root), gamedir=str(root / "game"), save_directory=directory,
                                  savedir=savedir or f"/home/build/.renpy/{directory}")
@@ -46,14 +46,14 @@ class MetadataTests(unittest.TestCase):
 
     def test_literal_destination_and_export_exclusions(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(self.capture(Path(tmp)), "Lewd Town Adventures")
+            self.assertEqual(self.capture(Path(tmp)), "ExampleSaveFolder")
 
     def test_computed_conditional_and_overridden_settings_remain_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.assertIsNone(self.capture(root, nodes=[Define('"Game" + str(123)')]))
             self.assertIsNone(self.capture(root, nodes=[Define(), Define('"Other"')]))
-            self.assertIsNone(self.capture(root, line='    define config.save_directory = "Lewd Town Adventures"\n'))
+            self.assertIsNone(self.capture(root, line='    define config.save_directory = "ExampleSaveFolder"\n'))
             custom = Define(); custom.varname = "savedir"
             self.assertIsNone(self.capture(root, nodes=[Define(), custom]))
             python = SimpleNamespace(filename="game/custom.rpy", code=SimpleNamespace(source='config.savedir = "/custom"'))

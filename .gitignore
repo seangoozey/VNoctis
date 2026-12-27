@@ -41,3 +41,4 @@ test-data
 .tmp-build-repro/
 *.log
 server-compose-review.txt
+.tmp-native-test/

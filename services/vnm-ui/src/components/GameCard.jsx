@@ -7,7 +7,7 @@ import { generateGradient, formatRating, getRatingColor, truncate } from '../lib
  *
  * @param {{ game: object, onClick: (game: object) => void, onHide?: (game: object) => void, onFavorite?: (game: object) => void }} props
  */
-export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = true, r2Mode = false }) {
+export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = true, r2Mode = false, nativeAllowed = false, nativeRunning = false }) {
   const [hovered, setHovered] = useState(false);
 
   const title = game.vndbTitle || game.extractedTitle || 'Unknown';
@@ -123,6 +123,26 @@ export default function GameCard({ game, onClick, onHide, onFavorite, isAdmin = 
             </span>
           )}
         </div>
+
+        {/* Native play tags — bottom-left of image area, only for users allowed native streaming */}
+        {nativeAllowed && (nativeRunning || game.nativeCapable === true) && (
+          <div className="absolute bottom-2 left-2 flex items-center gap-1 z-10">
+            {nativeRunning && (
+              <span data-testid="card-native-running" className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-600 text-white shadow">
+                Native running
+              </span>
+            )}
+            {game.nativeCapable === true && (
+              <span
+                data-testid="card-native-tag"
+                title={game.nativeStreamWarning ? 'Playable via Native stream (Windows-only plugin warning)' : 'Playable via Native Linux stream on server'}
+                className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-emerald-900/90 text-emerald-100 ring-1 ring-emerald-400/40 shadow"
+              >
+                Native
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Hide/Unhide button — bottom-right of image area, visible on hover (admin only) */}
         {isAdmin && onHide && (

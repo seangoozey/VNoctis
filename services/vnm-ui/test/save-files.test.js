@@ -62,7 +62,7 @@ test('renamed desktop folders never determine the web save destination', async (
     const plan = await readSaveFolder([file(path, [1])]);
     assert.equal(plan.folder, '');
     assert.throws(() => importSnapshot(plan, plan.folder), /valid/);
-    const known = await readSaveFolder([file(path, [1])], 'Lewd Town Adventures');
-    assert.equal(importSnapshot(known, known.folder).files[0].path, 'Lewd Town Adventures/1.save');
+    const known = await readSaveFolder([file(path, [1])], 'ExampleSaveFolder');
+    assert.equal(importSnapshot(known, known.folder).files[0].path, 'ExampleSaveFolder/1.save');
   }
 });

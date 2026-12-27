@@ -153,6 +153,9 @@ relying on `latest` for reproducibility.
 - Use `git fetch --prune origin` to refresh remote-tracking state. Pruning does
   not authorize deleting local branches.
 - Keep unrelated worktrees and local experiments out of the branch's diff.
+- Do not publish private library game titles (especially adult game names) or
+  machine-specific private paths in commits, public repo docs, issues, or PR
+  text/comments; use abbreviations or code names (e.g. LTA, AC).
 - Preserve `pre-independent-main-2026-10-18` and release tags as historical and
   deployment rollback references.
 - Before any cleanup or destructive operation, explain what will be affected and

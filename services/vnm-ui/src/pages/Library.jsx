@@ -12,17 +12,48 @@ import useFilterSort from '../hooks/useFilterSort';
 import useLibrary from '../hooks/useLibrary';
 import useAuth from '../hooks/useAuth';
 import usePublish from '../hooks/usePublish';
+import api from '../hooks/useApi';
 
 /**
  * Library page — Netflix-style poster wall with search, filter, sort, and detail modal.
  * Owns its own data via useLibrary (fetches games, handles scanning).
  */
 export default function Library({ r2Mode = false }) {
-  const { isAdmin } = useAuth();
+  const { isAdmin, isOffline } = useAuth();
   const { games, loading, error, refetch, scanning, triggerScan, hideGame, unhideAll, favoriteGame } = useLibrary();
   const { publishGame, unpublishGame, activeJob, clearJob } = usePublish();
   const [selectedGameId, setSelectedGameId] = useState(null);
   const [pendingUnpublishGame, setPendingUnpublishGame] = useState(null);
+  const [nativeAllowed, setNativeAllowed] = useState(false);
+  const [runningNativeIds, setRunningNativeIds] = useState(() => new Set());
+
+  // Only show Native tags to users allowed to stream native games.
+  useEffect(() => {
+    if (isOffline) { setNativeAllowed(false); return undefined; }
+    let active = true;
+    api.get('/native/status')
+      .then((d) => { if (active) setNativeAllowed(Boolean(d?.enabled && d?.nativeAllowed !== false)); })
+      .catch(() => { if (active) setNativeAllowed(false); });
+    return () => { active = false; };
+  }, [isOffline]);
+
+  useEffect(() => {
+    if (!nativeAllowed || isOffline) { setRunningNativeIds(new Set()); return undefined; }
+    let active = true;
+    const refresh = async () => {
+      try {
+        const d = await api.get('/native/sessions');
+        if (!active) return;
+        const ids = new Set((d.items || [])
+          .filter((s) => s.status === 'running' || s.status === 'starting')
+          .map((s) => s.gameId));
+        setRunningNativeIds(ids);
+      } catch { /* keep last known state on transient failure */ }
+    };
+    refresh();
+    const timer = setInterval(refresh, 15000);
+    return () => { active = false; clearInterval(timer); };
+  }, [nativeAllowed, isOffline]);
 
   // Listen for external refresh events (e.g., after game import from Navbar modal)
   useEffect(() => {
@@ -284,7 +315,7 @@ export default function Library({ r2Mode = false }) {
         <>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {paginatedGames.map((game) => (
-              <GameCard key={game.id} game={game} onClick={handleCardClick} onHide={handleHide} onFavorite={handleFavorite} isAdmin={isAdmin} r2Mode={r2Mode} />
+              <GameCard key={game.id} game={game} onClick={handleCardClick} onHide={handleHide} onFavorite={handleFavorite} isAdmin={isAdmin} r2Mode={r2Mode} nativeAllowed={nativeAllowed} nativeRunning={runningNativeIds.has(game.id)} />
             ))}
           </div>
 

@@ -37,10 +37,17 @@ export default function useUsers() {
     fetchUsers();
   }, [fetchUsers]);
 
-  const createUser = useCallback(async ({ username, password, role }) => {
-    const user = await api.post('/users', { username, password, role });
+  const createUser = useCallback(async ({ username, password, role, nativeStreamAllowed }) => {
+    const user = await api.post('/users', { username, password, role, nativeStreamAllowed });
     setUsers((prev) => [...prev, { ...user, favoriteCount: 0 }]);
     return user;
+  }, []);
+
+  const updateUserNative = useCallback(async (userId, nativeStreamAllowed) => {
+    const updated = await api.patch(`/users/${userId}`, { nativeStreamAllowed });
+    setUsers((prev) =>
+      prev.map((u) => (u.id === userId ? { ...u, nativeStreamAllowed: updated.nativeStreamAllowed } : u))
+    );
   }, []);
 
   const updateUserRole = useCallback(async (userId, role) => {
@@ -66,6 +73,7 @@ export default function useUsers() {
     refetch: fetchUsers,
     createUser,
     updateUserRole,
+    updateUserNative,
     deleteUser,
     resetPassword,
   };
