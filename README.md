@@ -213,6 +213,7 @@ Set **`VNM_ROOT`** to a single root directory and all sub-paths are derived auto
 ```
 ${VNM_ROOT}/
 ├── games/          # Ren'Py visual novel game directories
+├── patches/        # Installed patch packages (mounted at /patches-store)
 ├── renpy-sdk/      # Ren'Py SDK (auto-downloaded on first start)
 ├── data/           # SQLite database, keys, logs and job/backup staging
 │   ├── logs/       # vnm-api.log + vnm-builder.log
@@ -407,16 +408,18 @@ preparation features. Those features target same-origin games served by VNoctis.
 
 ---
 
-## 📤 Game Import (Upload Archive or URL)
+## 📤 Game Import (Archive, Unpacked Folder, or URL)
 
-You can import a Ren'Py game directly from the UI — either by uploading a local archive file or by pasting a remote URL.
+You can import a Ren'Py game directly from the UI by uploading an archive, uploading an unpacked folder, or pasting a remote archive URL.
 
 **Supported archive formats:** `.zip`, `.tar.bz2`, `.rar`
 
-### Method 1: Upload File
+All three paths converge on the same import finalization pipeline: permission normalization, `game/*.rpa` archive extraction policy (via `unrpa`), Ren'Py project validation, exclusive folder creation in `/games` (an existing folder is **never** overwritten), and direct database registration.
+
+### Method 1: Archive File
 
 1. Click the green **Import Game** button in the top navigation bar.
-2. Select the **Upload File** tab (default).
+2. Select the **Archive File** tab (default).
 3. **Drag and drop** an archive file (`.zip`, `.tar.bz2`, or `.rar`) onto the drop zone, or click to browse.
 4. Click **Upload & Import**. VNoctis creates a job and uploads bounded chunks through a small pipeline, verifying chunks alongside transfer without a full-file pre-scan. Progress distinguishes bytes sent from bytes confirmed by the server.
 5. Keep the browser open to transfer the file, or **Pause & close**. To resume, reopen **Import Game** (or **Jobs → Resume upload**) and reselect the same archive. Confirmed chunks survive browser reloads and API restarts and are retained for 24 hours after the last confirmed progress.
@@ -428,7 +431,17 @@ authentication tokens. If all bytes arrived but final acceptance was interrupted
 **Jobs → Finish upload** queues processing without selecting the file again.
 See [resumable imports](docs/resumable-imports.md) for recovery and deployment details.
 
-### Method 2: From URL
+### Method 2: Upload Unpacked Folder
+
+If a game is already extracted on your computer (for example a folder with `game/` containing `.rpy`, `.rpyc`, or `.rpa` files):
+
+1. Open **Import Game** and select the **Unpacked Folder** tab.
+2. Drop the unpacked folder onto the drop area, or click it to pick a directory.
+3. Click **Upload & Import Folder**. Files upload in small batches with their relative paths intact to `/games/.vnm-staging/folder-<uuid>/`, then a background import job runs the shared finalization pipeline and registers the game directly in the library.
+
+The relative-path transfer preserves subfolder structure without requiring you to zip first. Upload batches whose filenames traverse outside staging are rejected and cleaned up.
+
+### Method 3: From URL
 
 1. Click the green **Import Game** button in the top navigation bar.
 2. Select the **From URL** tab.
@@ -506,24 +519,23 @@ The bundled Nginx permits 24 GiB requests for legacy game uploads. New browser i
 
 ## 📦 Pre-built ZIP Import
 
-If you have already built a game's web distribution on another machine (or don't want to use the built-in builder), you can import the pre-built output directly:
+If you have already built a game's web distribution on another machine (or don't want to use the built-in builder), you can import the pre-built web output explicitly.
 
-### Method 1: Automatic (ZIP in game directory)
+> The library scanner **no longer auto-imports `.zip` files** dropped inside game folders. Prebuilt web builds enter VNoctis only through the explicit admin import below (or manual extraction + Mark as Playable), so a stray archive or game-data ZIP can never silently overwrite a working web build.
 
-1. **Build the game** on another machine using Ren'Py's "Build Distributions → Web" option.
-2. **Place the resulting `.zip` file** into the game's directory on the host:
-   ```
-   /your/games/path/MyVisualNovel/
-   ├── game/
-   │   ├── script.rpy
-   │   └── ...
-   └── MyVisualNovel-web.zip    ← drop the ZIP here
-   ```
-3. **Trigger a scan** — the scanner runs automatically on container startup, or you can trigger one manually via `POST /api/v1/library/scan`.
-4. **Automatic extraction** — the scanner detects the ZIP, extracts it to `/web-builds/<game-directory-name>/`, verifies that `index.html` exists in the output, and marks the game as built.
-5. **Play immediately** — the UI will show **▶ Play** instead of **▶ Build & Play**, and the game is ready to play in the browser.
+### Method 1: Explicit Web ZIP Import (Recommended)
 
-> **Tip:** This is useful for games that require specific Ren'Py SDK versions or custom build configurations that differ from the builder's environment.
+1. **Build the game** on another machine using Ren'Py's **Build Distributions → Web** option.
+2. In Manager, open the game's card to open `GameDetailModal` and find **Build & web artifacts**.
+3. Click **Import prebuilt web ZIP** and choose the `.zip` file.
+4. The server uploads to staging and validates **before** touching your current active build:
+   - Path safety: no absolute paths, `..` traversal, backslashes, symlinks, or encrypted entries.
+   - Layout: `index.html` at the ZIP root or inside a single top-level folder (flattened to root automatically).
+   - Runtime check: `renpy.js`, `renpy.wasm`, `index.js`, `game.zip`, or a `game/` folder is present.
+5. If validation fails, an inline error is shown and **the previous active web build is left completely untouched**.
+6. On success, the files atomically swap into the active web build folder and the game is tagged `buildSource: "prebuilt-zip"`.
+
+Because prebuilt ZIPs did not pass through VNoctis's tracked SDK builder pipeline, they start **Untested** under `auto` launch mode and stay off Gallery until an admin explicitly sets Gallery launch mode to **Web only**.
 
 ### Method 2: Manual Extraction + Mark as Playable
 
@@ -545,6 +557,50 @@ If the automatic ZIP import fails (e.g., very large archives, nested ZIP structu
 4. **Play immediately** — the game loads in the in-browser player.
 
 > If the web build files aren't in the right location, the button shows an error message indicating the expected path.
+
+---
+
+## 🧩 Web Build Artifacts, Candidate Builds, and Scanner Safety
+
+### Last build job vs active web files
+
+VNoctis separates **what the last build job did** from **what web files are on disk**:
+
+- `buildStatus` is the last build-job outcome (`not_built`, `queued`, `building`, `built`, `failed`, `stale`).
+- `webArtifactState` describes the active web build files (`none`, `present`, `deleted`, `abandoned`).
+- `activeBuildJobId` points to the job whose output is currently active, while `buildDetails` / `buildJobId` describe the last job.
+- Removing or abandoning web files (`Remove build files` or `Abandon web build` in Build Status) deletes the files from disk and records `webArtifactState`, `webArtifactFreedBytes`, `webArtifactReason`, and an audit row — while **keeping** `builtAt`, `builtSdkTarget`, patch/build history, and `/web-builds/logs/*.log`. A failed rebuild on a game that already has playable files keeps those files present and active.
+
+In the Manager game modal, **Build & web artifacts** shows three separate facts side by side: **Last build job**, **Active web build on disk** (including measured size on disk), and **Gallery production** mode.
+
+### Mode-switch artifact prompt
+
+When an admin changes Gallery launch mode to `Native only` or `Unplayable` on a game that still has web files on disk, VNoctis never deletes them automatically. An inline prompt offers three explicit choices:
+
+- **Keep web files** — leave them on disk (admins can still test web play; Gallery ignores them).
+- **Remove web files** — delete files and set `webArtifactState: "deleted"`.
+- **Mark abandoned** — remove files and record `webArtifactState: "abandoned"`.
+
+### Candidate build slots
+
+SDK experiments and patch tests do not need to overwrite a working web build:
+
+- `POST /build/:gameId` accepts `slot: "auto" | "active" | "candidate"` and `usePatches` (default `true`). Build Options in the UI exposes both.
+- `auto` resolves to `candidate` when an active web build is present and either the target SDK release differs from `builtSdkTarget` or `usePatches` is `false`; otherwise `active`.
+- Candidate builds write to `/web-builds/.vnm-candidates/<gameId>/<candidateId>/` and **never** modify the active `Game` build state, `webSaveDirectory`, or offline cache.
+- Completed candidates appear in Build Status with SDK target, size, and a verdict selector (`untested`, `working`, `broken`).
+- **Test Play** opens `/play/<gameId>?candidate=<candidateId>` (admin-only metadata endpoint), served by nginx from the candidate slot with `save-sync.js`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cache-Control: no-store`. `.vnm-*` marker files inside candidate folders are not publicly served.
+- **Promote** swaps the candidate with the active web build folder **reversibly** — the old active build moves into the candidate slot so promoting again restores it.
+- **Remove** deletes a candidate's folder and record.
+
+### Library scanner & watcher hardening
+
+- Missing source folders are marked `sourceMissing: true` (`sourceLastSeenAt` tracks last sighting). The scanner **never** deletes `Game`, `GamePatch`, or `BuildJob` database rows or logs for missing sources.
+- Mount-empty / unreadable mount guard: if `/games` cannot be read or yields zero projects while the database knows present games, missing-source marking and orphan cleanup passes are skipped (`skipped: true`).
+- Ren'Py detection recognizes `.rpy`, `.rpyc`, and `.rpa`-only `game/` folders (plus `renpy/` runtime indicator).
+- Orphaned `/web-builds/<dir>` cleanup only removes directories carrying a valid `.vnm-build.json` ownership marker and never touches `.vnm-*` or `logs`. Unmarked unknown entries are preserved and listed in `GET /library/unmanaged-build-entries`, removable only via explicit admin `POST /library/unmanaged-build-entries/cleanup`.
+- The directory watcher ignores `.vnm-*` staging/system folders, debounces 12 seconds, and snapshots top-level directory mtimes so content changes inside games also trigger rescans.
+- Dedicated build slots do not implement game version update staging/swap; game version updates are tracked separately.
 
 ---
 
@@ -570,8 +626,13 @@ checks paths, collisions, integrity and limits, but cannot establish game/versio
 compatibility. Test the rebuilt game before relying on it.
 
 Patch metadata lives in the application database and package files in
-`${VNM_ROOT}/web-builds/.vnm-patches/`, which Nginx blocks from public access. Include
-both in a full application backup; save backup ZIPs do not include patches.
+`/patches-store/` (`PATCH_STORAGE_PATH`, host `${VNM_ROOT}/patches/`), mounted
+read-write on `vnm-api` and **read-only** on `vnm-builder`. On startup, VNoctis
+automatically migrates legacy `${VNM_ROOT}/web-builds/.vnm-patches/` packages into
+`/patches-store`, verifies manifest sizes and SHA-256 hashes at the destination
+before removing legacy copies, and leaves legacy data intact if verification fails.
+Package files live outside `/web-builds` and are never served by Nginx. Include both
+in a full application backup; save backup ZIPs do not include patches.
 Removing a patch removes its package files after the configuration update;
 unfinished previews are cleaned on later uploads after 24 hours. Failed build
 retries capture the current patch configuration.
@@ -854,7 +915,20 @@ are documented in the linked feature guides and route implementations.
 | `PATCH` | `/library/:gameId` | admin | Update game metadata (manual overrides); also accepts `hidden` (Boolean) and `launchMode` (`auto`\|`web`\|`native`\|`unplayable`\|`untested` — launch-mode-only updates do not set `metadataSource` to `manual`) |
 | `POST` | `/library/:gameId/mark-playable` | admin | Manually mark a game as playable (verifies `index.html` exists in `/web-builds/<dir>/`) |
 | `POST` | `/library/unhide-all` | admin | Bulk unhide all hidden games; returns `{ unhiddenCount }` |
-| `DELETE` | `/library/:gameId` | admin | Delete game source, output, covers/screenshots and library entry; saves and durable job/log records remain independently managed |
+| `GET` | `/library/:gameId/build-artifact-size` | admin | Measure active web build folder size on disk (`{ exists, bytes, webBuildDirName }`) |
+| `DELETE` | `/library/:gameId/build-artifacts` | admin | Remove active web files and record `{ state: "deleted"\|"abandoned", reason? }` without clearing build history |
+| `POST` | `/library/:gameId/web-build-zip` | admin | Explicit prebuilt web `.zip` multipart upload (field `file`); validates in staging and swaps atomically into active build |
+| `GET` | `/library/:gameId/candidates` | admin | List candidate builds (admin `GET /library/:gameId` also embeds `candidates` and recent `artifactEvents`) |
+| `GET` | `/library/:gameId/candidates/:candidateId` | admin | Candidate metadata (used by admin `Test Play` in Player) |
+| `POST` | `/library/:gameId/candidates/:candidateId/verdict` | admin | Set candidate `verdict` to `untested`, `working`, or `broken` |
+| `POST` | `/library/:gameId/candidates/:candidateId/promote` | admin | Reversibly swap candidate into active web build slot |
+| `DELETE` | `/library/:gameId/candidates/:candidateId` | admin | Delete candidate folder and record |
+| `GET` | `/library/unmanaged-build-entries` | admin | List unmarked, unreferenced entries directly under `/web-builds` |
+| `POST` | `/library/unmanaged-build-entries/cleanup` | admin | Explicitly remove listed unmarked entries by `{ names: [...] }` |
+| `POST` | `/library/import-folder/:uploadId` | admin | Upload a batch of unpacked folder files as multipart parts (`filename` = URL-encoded relative path) |
+| `POST` | `/library/import-folder/:uploadId/complete` | admin | Queue staged folder upload finalization with `{ rootName }` (returns `202` and `jobId`) |
+| `DELETE` | `/library/import-folder/:uploadId` | admin | Discard staged folder upload files |
+| `DELETE` | `/library/:gameId` | admin | Delete game source, output, patch package files, covers/screenshots and library entry; saves and durable job/log records remain independently managed |
 | `POST` | `/library/import` | admin | Upload `.zip`, `.tar.bz2` or `.rar` (multipart field `file`); returns `202` and `{ jobId, status }` after staging the complete upload |
 | `GET` | `/library/import-uploads/limits` | admin | Total archive limit, chunk size and retention |
 | `GET`, `POST` | `/library/import-uploads` | admin | List own unfinished uploads; create an idempotent upload/job with `{ uploadId, name, size, protocol: 2 }` |
@@ -872,7 +946,7 @@ are documented in the linked feature guides and route implementations.
 | `GET` | `/metadata/steam/search?q=` | admin | Search Steam metadata |
 | `GET` | `/library/:gameId/compression` | any | Inspect published compression/reuse metadata |
 | `POST` | `/metadata/:gameId/refresh` | admin | Re-fetch VNDB metadata (optional body: `{ "vndbId": "v12345" }` to force-link) |
-| `POST` | `/build/:gameId` | admin | Accept a background build (`compressAssets`, `forceRecompress`); returns `202` and a job ID |
+| `POST` | `/build/:gameId` | admin | Accept a background build (`compressAssets`, `forceRecompress`, `slot`: `auto`\|`active`\|`candidate`, `usePatches`); returns `202` and `{ jobId, status, slot, candidateId?, sdkJobId }` |
 | `GET` | `/build/:jobId` | any | Get build job status |
 | `GET` | `/build/:jobId/log` | admin | Legacy authenticated SSE build-log stream; current UI uses `/jobs/:id/log` |
 | `DELETE` | `/build/:jobId` | admin | Cancel a queued or in-progress build |

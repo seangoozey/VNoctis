@@ -286,7 +286,7 @@ its files using a new account's token.
 
 The verified runtime is Ren'Py 8.5.2 with its standard HTML shell and IDBFS globals.
 Compatible prebuilt ZIPs receive the same injection when served by VNoctis;
-importing a prebuilt ZIP still uses existing import/scan/register behavior.
+importing a prebuilt ZIP via Build Status installs files into the active web-build folder, which Nginx serves with the same `save-sync.js` injection.
 Custom HTML without a `<head>` tag, different runtime storage, a bridge blocked
 by CSP, or cross-origin game hosting displays the player fallback status. Such
 builds keep their original browser-local storage behavior and do not synchronize.
