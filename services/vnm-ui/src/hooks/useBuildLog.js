@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
 import { appendLogChunk } from '../utils/jobLog';
 
+export const MAX_RETAINED_LOG_LINES = 100000;
+
 /** Resume from the durable file cursor; a reconnect never clears existing output. */
 export default function useBuildLog(jobId) {
   const [state, setState] = useState({ lines: [], connected: false, error: null });
@@ -24,8 +26,8 @@ export default function useBuildLog(jobId) {
         pending = next.pending; offset = data.offset;
         setState(previous => {
           const lines = [...(data.reset ? [] : previous.lines), ...next.lines];
-          const omitted = (data.reset ? 0 : previous.omitted || 0) + Math.max(0, lines.length - 5000);
-          return { lines: lines.slice(-5000), connected: !data.done, error: null, stage: data.stage, status: data.status, omitted };
+          const omitted = (data.reset ? 0 : previous.omitted || 0) + Math.max(0, lines.length - MAX_RETAINED_LOG_LINES);
+          return { lines: lines.slice(-MAX_RETAINED_LOG_LINES), connected: !data.done, error: null, stage: data.stage, status: data.status, omitted };
         });
         if (data.done && data.offset >= data.size) return;
         if (data.offset < data.size) delay = 100;

@@ -24,6 +24,7 @@ export default function GameSdkStatus({ gameId }) {
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [policySaving, setPolicySaving] = useState(false);
+  const [targetInput, setTargetInput] = useState('');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -63,11 +64,22 @@ export default function GameSdkStatus({ gameId }) {
     try {
       const result = await api.put(`/games/${gameId}/sdk/policy`, { targetRelease });
       setSdk(result);
+      return true;
     } catch (reason) {
       setError(reason.message || 'SDK policy override could not be saved.');
+      return false;
     } finally {
       setPolicySaving(false);
     }
+  }
+
+  async function applyCustomTarget() {
+    const value = targetInput.trim();
+    if (!/^\d+\.\d+\.\d+$/.test(value)) {
+      setError('Enter an SDK version like 7.6.3 (major.minor.patch).');
+      return;
+    }
+    if (await savePolicy(value)) setTargetInput('');
   }
 
   const state = sdk?.status;
@@ -111,6 +123,42 @@ export default function GameSdkStatus({ gameId }) {
           </div>
         )}
       </dl>
+      {isAdmin && (
+        <div className="mt-3 border-t border-white/10 pt-2.5">
+          <label htmlFor={`sdk-target-${gameId}`} className="block text-xs font-medium text-gray-300">Build target override</label>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <input
+              id={`sdk-target-${gameId}`}
+              type="text"
+              value={targetInput}
+              onChange={(e) => setTargetInput(e.target.value)}
+              placeholder={targetRelease || 'e.g. 7.6.3'}
+              data-testid="sdk-target-input"
+              className="w-28 rounded-md bg-gray-800 border border-white/15 px-2 py-1 text-xs font-mono text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+            <button
+              type="button"
+              onClick={applyCustomTarget}
+              disabled={policySaving || !targetInput.trim()}
+              data-testid="sdk-target-apply"
+              className="px-2.5 py-1 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
+            >
+              Set target
+            </button>
+            <button
+              type="button"
+              onClick={() => { setTargetInput('7.6.3'); savePolicy('7.6.3'); }}
+              disabled={policySaving || targetRelease === '7.6.3'}
+              data-testid="sdk-target-763"
+              title="Latest 7-series web-capable SDK target; compatible with many 7.4 / 7.5 games"
+              className="px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/80 hover:bg-indigo-500 text-white disabled:opacity-50"
+            >
+              {targetRelease === '7.6.3' ? 'Target: 7.6.3 ✓' : 'Use 7.6.3'}
+            </button>
+          </div>
+          <p className="mt-1.5 mb-0 text-[11px] text-gray-400">Applies to the next build and downloads that SDK automatically if not cached. With an existing web build, a different target builds into a separate slot by default.</p>
+        </div>
+      )}
       {state === 'missing' && (
         <p className="mt-2 text-xs text-gray-400">Start Build will queue the download automatically.</p>
       )}

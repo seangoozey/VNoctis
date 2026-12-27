@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
-import useBuildLog from '../hooks/useBuildLog';
+import useBuildLog, { MAX_RETAINED_LOG_LINES } from '../hooks/useBuildLog';
 import api from '../hooks/useApi';
-import { stageLabels } from '../utils/jobLog';
+import { stageLabels, groupLogLines } from '../utils/jobLog';
+
+const DEFAULT_VISIBLE_ITEMS = 5000;
 
 /**
  * Standalone retained job log viewer, linked from Jobs and game launchers.
@@ -18,6 +20,8 @@ export default function BuildLog() {
   const [autoScroll, setAutoScroll] = useState(true);
   const [copied, setCopied] = useState(false);
   const [filter, setFilter] = useState('');
+  const [showAllLines, setShowAllLines] = useState(false);
+  const [expandGroups, setExpandGroups] = useState(false);
   const logEndRef = useRef(null);
   const logContainerRef = useRef(null);
 
@@ -53,12 +57,18 @@ export default function BuildLog() {
     });
   }, [lines]);
 
-  // Filtered lines
-  const filteredLines = filter
-    ? lines.map((line, i) => ({ line, num: i + 1 })).filter(({ line }) =>
-        line.toLowerCase().includes(filter.toLowerCase())
-      )
-    : lines.map((line, i) => ({ line, num: i + 1 }));
+  // Filtered lines and collapsed progress groups (computed once per lines/filter change)
+  const { filteredLines, groupedItems } = useMemo(() => {
+    const numbered = lines.map((line, i) => ({ line, num: i + 1 }));
+    const filtered = filter
+      ? numbered.filter(({ line }) => line.toLowerCase().includes(filter.toLowerCase()))
+      : numbered;
+    return { filteredLines: filtered, groupedItems: groupLogLines(filtered) };
+  }, [lines, filter]);
+
+  const visibleItems = showAllLines ? groupedItems : groupedItems.slice(-DEFAULT_VISIBLE_ITEMS);
+  const hiddenItemCount = groupedItems.length - visibleItems.length;
+  const groupCount = useMemo(() => groupedItems.reduce((n, item) => n + (item.type === 'group' ? 1 : 0), 0), [groupedItems]);
 
   // Status styling
   const statusConfig = {
@@ -91,6 +101,17 @@ export default function BuildLog() {
     }
     return 'text-gray-300';
   };
+
+  const renderRow = ({ line, num }) => (
+    <div key={num} className="flex hover:bg-gray-900/50 group">
+      <div className="py-0 px-3 text-right text-gray-600 select-none text-xs w-14 shrink-0 align-top sticky left-0 bg-gray-950 group-hover:bg-gray-900 border-r border-gray-800/50 leading-6">
+        {num}
+      </div>
+      <div className={`py-0 px-4 flex-1 min-w-0 whitespace-pre-wrap break-all leading-6 ${getLineClass(line)}`}>
+        {line}
+      </div>
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-gray-950 text-gray-100 flex flex-col">
@@ -134,7 +155,7 @@ export default function BuildLog() {
               setTimeout(() => URL.revokeObjectURL(url), 1000);
             } catch (error) { setJobError(error.message); }
           }}>Download full log</button>
-          {omitted > 0 && <span className="text-xs text-gray-400">Showing the latest 5,000 lines. Download for earlier output.</span>}
+          {omitted > 0 && <span className="text-xs text-gray-400">Retaining the latest {MAX_RETAINED_LOG_LINES.toLocaleString()} lines in memory. Download full log for complete output.</span>}
           {/* Status badge */}
           {job && (
             <span className={`px-3 py-1 rounded-full text-xs font-semibold ring-1 ${status.color} ${status.bg} ${status.ring}`}>
@@ -192,7 +213,7 @@ export default function BuildLog() {
 
           {/* Line count */}
           <span className="text-xs text-gray-500">
-            {filteredLines.length}{filter ? ` / ${lines.length}` : ''} lines
+            {lines.length.toLocaleString()}{filter ? ` (${filteredLines.length.toLocaleString()} match)` : ''} lines
           </span>
         </div>
       </header>
@@ -253,20 +274,55 @@ export default function BuildLog() {
           </div>
         )}
 
-        <table className="w-full border-collapse">
-          <tbody>
-            {filteredLines.map(({ line, num }) => (
-              <tr key={num} className="hover:bg-gray-900/50 group">
-                <td className="py-0 px-3 text-right text-gray-600 select-none text-xs w-12 align-top sticky left-0 bg-gray-950 group-hover:bg-gray-900/50 border-r border-gray-800/50">
-                  {num}
-                </td>
-                <td className={`py-0 px-4 whitespace-pre-wrap break-all ${getLineClass(line)}`}>
-                  {line}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        {(groupedItems.length > 0) && (
+          <div className="sticky top-0 z-10 bg-gray-900/95 backdrop-blur border-b border-gray-800 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 font-sans text-xs text-gray-400">
+            <span>
+              Viewing {visibleItems.length.toLocaleString()} of {groupedItems.length.toLocaleString()} entries ({filteredLines.length.toLocaleString()} log lines)
+              {hiddenItemCount > 0 ? ` · ${hiddenItemCount.toLocaleString()} earlier entries hidden` : ''}
+              {groupCount > 0 ? ` · ${groupCount} progress group${groupCount === 1 ? '' : 's'} collapsed` : ''}
+            </span>
+            <div className="flex items-center gap-2">
+              {groupCount > 0 && (
+                <button
+                  type="button"
+                  data-testid="log-expand-groups-toggle"
+                  onClick={() => setExpandGroups(value => !value)}
+                  className="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+                >
+                  {expandGroups ? 'Collapse progress groups' : 'Expand progress groups'}
+                </button>
+              )}
+              {(hiddenItemCount > 0 || showAllLines) && (
+                <button
+                  type="button"
+                  data-testid="log-show-all-toggle"
+                  onClick={() => setShowAllLines(value => !value)}
+                  className="px-2.5 py-1 rounded bg-blue-600/80 hover:bg-blue-500 text-white"
+                >
+                  {showAllLines ? 'Show latest 5,000 entries' : 'Show all entries'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div data-testid="build-log-lines">
+          {visibleItems.map((item) => item.type === 'group' ? (
+            <details
+              key={item.key}
+              open={expandGroups || undefined}
+              data-testid="log-progress-group"
+              className="my-1 mx-3 rounded-lg border border-gray-800 bg-gray-900/50"
+            >
+              <summary className="cursor-pointer px-3 py-1.5 text-xs font-sans text-blue-300 hover:text-blue-200 select-none">
+                {item.label} — {item.count.toLocaleString()} progress lines ({item.firstProgress}–{item.lastProgress} of {item.total}; log lines {item.firstNum.toLocaleString()}–{item.lastNum.toLocaleString()}) · click to expand
+              </summary>
+              <div className="border-t border-gray-800 py-1">
+                {item.lines.map(renderRow)}
+              </div>
+            </details>
+          ) : renderRow(item))}
+        </div>
 
         {error && (
           <div className="px-4 py-2 text-red-400 text-sm">

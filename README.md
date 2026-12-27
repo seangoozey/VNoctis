@@ -571,7 +571,7 @@ VNoctis separates **what the last build job did** from **what web files are on d
 - `activeBuildJobId` points to the job whose output is currently active, while `buildDetails` / `buildJobId` describe the last job.
 - Removing or abandoning web files (`Remove build files` or `Abandon web build` in Build Status) deletes the files from disk and records `webArtifactState`, `webArtifactFreedBytes`, `webArtifactReason`, and an audit row — while **keeping** `builtAt`, `builtSdkTarget`, patch/build history, and `/web-builds/logs/*.log`. A failed rebuild on a game that already has playable files keeps those files present and active.
 
-In the Manager game modal, **Build & web artifacts** shows three separate facts side by side: **Last build job**, **Active web build on disk** (including measured size on disk), and **Gallery production** mode.
+In the Manager game modal, **Build Status** shows every retained web build as a wide stacked card: the **Active for Web play** card first (with SDK version, built date, measured size on disk, patches/compression info, and the job result and log link for *those specific files* via `activeBuildJob` — never an unrelated newer failed job), followed by **Other builds retained**. Each card states clearly which SDK built it, links to its own build log, and has its own verdict selector, **Test Play**, **Use for Web play** (promote), and individual **Destroy** button. Switching Gallery launch mode (`Web` / `Native` / etc.) never deletes build records or build files on disk, and removing active web files leaves all other retained builds listed and promotable.
 
 ### Mode-switch artifact prompt
 
@@ -581,17 +581,22 @@ When an admin changes Gallery launch mode to `Native only` or `Unplayable` on a 
 - **Remove web files** — delete files and set `webArtifactState: "deleted"`.
 - **Mark abandoned** — remove files and record `webArtifactState: "abandoned"`.
 
-### Candidate build slots
+### Candidate build slots & build target override
 
 SDK experiments and patch tests do not need to overwrite a working web build:
 
 - `POST /build/:gameId` accepts `slot: "auto" | "active" | "candidate"` and `usePatches` (default `true`). Build Options in the UI exposes both.
 - `auto` resolves to `candidate` when an active web build is present and either the target SDK release differs from `builtSdkTarget` or `usePatches` is `false`; otherwise `active`.
+- **Build target override:** in Build Options, `Ren'Py SDK` lets admins set any exact `major.minor.patch` target (for example `7.6.3`, with a one-click **Use 7.6.3** preset — the latest 7-series web-capable SDK, often compatible with 7.4 / 7.5 games). `PUT /games/:gameId/sdk/policy` with `{ "targetRelease": "7.6.3" }` stores a per-game `game-override`; Start Build downloads and caches that SDK automatically if missing, and **Use default SDK policy** clears the override.
 - Candidate builds write to `/web-builds/.vnm-candidates/<gameId>/<candidateId>/` and **never** modify the active `Game` build state, `webSaveDirectory`, or offline cache.
-- Completed candidates appear in Build Status with SDK target, size, and a verdict selector (`untested`, `working`, `broken`).
 - **Test Play** opens `/play/<gameId>?candidate=<candidateId>` (admin-only metadata endpoint), served by nginx from the candidate slot with `save-sync.js`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cache-Control: no-store`. `.vnm-*` marker files inside candidate folders are not publicly served.
-- **Promote** swaps the candidate with the active web build folder **reversibly** — the old active build moves into the candidate slot so promoting again restores it.
-- **Remove** deletes a candidate's folder and record.
+- **Use for Web play (Promote)** swaps the candidate with the active web build folder **reversibly** — the previous active build moves into that candidate slot (updating both its database row and `.vnm-build.json` marker) so you can switch back at any time. Even if `webBuildDirName` was unset on a legacy game, the old active folder is located via `webBuildPath` and retained.
+- **Destroy** deletes only that candidate's folder and record; other builds and Gallery launch mode are untouched.
+
+### Build log viewer
+
+- Logs are fetched incrementally from byte offset `0` and retained in browser memory up to **100,000 lines** (previously 5,000), with a persistent toolbar showing how many entries/lines are in view and a **Show all entries** toggle when more than 5,000 rendered entries exist.
+- Runs of 3+ consecutive `Writing the web zip package. - N of M` lines are automatically grouped into a **collapsed `<details>` summary** by default (showing progress range and original line numbers), keeping a 8,500-line packaging stream from burying the rest of the build. Individual groups can be clicked to expand, or all expanded via **Expand progress groups**. **Download full log** always downloads the complete unmodified server log file.
 
 ### Library scanner & watcher hardening
 
@@ -767,7 +772,7 @@ It is **online-only** (never part of the offline web shell) and uses real server
 - **Launching:** open a game card in Manager → **`▶ Native`** in Game Details (admins always see it for testing; disabled with an explanatory tooltip when preflight reports no Linux runtime, `nativeCapable === false`, unless a session is running). The launch dialog defaults to your last-chosen stream preset (**1080p · 30 fps · 12 Mbps** initially) with selectors for resolution (1080p/720p), FPS (30/60), bitrate, Canvas vs. Video (fallback) mode, skip-splash (skips Ren'Py splashscreen only, never `start`), and a one-click **Mobile preset**. Games with enabled VNoctis patches apply them automatically as a temporary per-session overlay (`/patches`) — `/games` is never modified.
 - **Resume & library status mark:** if you already have a running or starting native session for that game, the launcher button becomes **`▶ Resume`**. Production status is shown by a single circular status mark immediately to the right of the favorite heart on Manager cards using one color system everywhere (**Web = blue, Native = green, Untested = yellow, Unplayable = red**): **blue ✓** for Web-playable (`auto` Web-qualified or `web`), **green ✓** for Native-only (`native`), **yellow ?** for Untested (`untested` or unqualified `auto`), **red ✕** for `unplayable`. Transient `Building…`/`Queued` pills sit beside it in the same horizontal row; `Unmatched`, `Hidden`, and `● Native running` badges live in a non-overlapping tag row inside the info section below the cover (never stacked on the status mark or covering description text). Production launch modes are managed per game as described next.
 
-- **Admin Build Status section:** Game Details shows a **Build status** panel above **Gallery launch mode** (admin-only) reporting the browser build result separately from the production mode badge: last successful build timestamp, job duration, patch state (`builtPatchRevision` vs `patchRevision` with rebuild-needed warning), target Ren'Py SDK used (`builtSdkTarget` / job snapshot plus any per-game override), requested vs. on-disk asset compression (`/library/:id/compression`), patch count/names applied at build time, build error text (when failed), and a `View build log` link. `GET /api/v1/library/:id` attaches `buildDetails` from the associated `BuildJob` and snapshotted `WorkJob.input` for this panel.
+- **Admin Build Status section:** Game Details shows a **Build status** panel above **Gallery launch mode** (admin-only) listing every retained web build as its own card with SDK target label, built date, size, verdict, per-build `View build log` link (linked to `activeBuildJob` for the active files), Test Play, Use for Web play (reversible promote), and individual Destroy. Active card also shows patch revision state (`builtPatchRevision` vs `patchRevision`), requested vs. on-disk asset compression (`/library/:id/compression`), and that job's status/duration/error. `GET /api/v1/library/:id` attaches `buildDetails`, `activeBuildJob`, `candidates`, and `artifactEvents` for this panel. Changing `launchMode` never deletes build files or records.
 
 ### Production launch modes (Web vs. Native)
 
@@ -918,7 +923,7 @@ are documented in the linked feature guides and route implementations.
 | `GET` | `/library/:gameId/build-artifact-size` | admin | Measure active web build folder size on disk (`{ exists, bytes, webBuildDirName }`) |
 | `DELETE` | `/library/:gameId/build-artifacts` | admin | Remove active web files and record `{ state: "deleted"\|"abandoned", reason? }` without clearing build history |
 | `POST` | `/library/:gameId/web-build-zip` | admin | Explicit prebuilt web `.zip` multipart upload (field `file`); validates in staging and swaps atomically into active build |
-| `GET` | `/library/:gameId/candidates` | admin | List candidate builds (admin `GET /library/:gameId` also embeds `candidates` and recent `artifactEvents`) |
+| `GET` | `/library/:gameId/candidates` | admin | List candidate builds (admin `GET /library/:gameId` also embeds `candidates`, recent `artifactEvents`, and `activeBuildJob` — the build job behind the active web files) |
 | `GET` | `/library/:gameId/candidates/:candidateId` | admin | Candidate metadata (used by admin `Test Play` in Player) |
 | `POST` | `/library/:gameId/candidates/:candidateId/verdict` | admin | Set candidate `verdict` to `untested`, `working`, or `broken` |
 | `POST` | `/library/:gameId/candidates/:candidateId/promote` | admin | Reversibly swap candidate into active web build slot |
@@ -1227,7 +1232,7 @@ Ren’Py SDK selection is declared in `services/vnm-builder/src/sdk_policy.py` (
 
 ### Declared resolution order
 
-1. **Per-game override** (`game-override`): an optional `Game.sdkTargetRelease` database value naming an exact `major.minor.patch` SDK target. An admin can set **Use original SDK X.Y.Z** in the game’s SDK card when the default policy fails for that game, or clear it with **Use default SDK policy**. Overrides do not silently rewrite other games.
+1. **Per-game override** (`game-override`): an optional `Game.sdkTargetRelease` database value naming an exact `major.minor.patch` SDK target. In the game’s `Ren’Py SDK` card (Build Options), an admin can enter any exact target in **Build target override**, click **Use 7.6.3** (latest 7-series web-capable target, a useful target for 7.4/7.5 games), or set **Use original SDK X.Y.Z** when the default policy fails for that game, or clear it with **Use default SDK policy**. Overrides do not silently rewrite other games.
 2. **Pinned series target** (`series-pinned`): `SERIES_TARGETS` maps a `major.minor` series to one reviewed, pinned patch release. The initial entry is `"7.4": "7.4.11"`, so a 7.4.4 game defaults to SDK 7.4.11. Targets are pinned constants, not a live “latest upstream” lookup; changing a target requires a deliberate code change and creates a new SDK target for subsequent builds.
 3. **Exact release fallback** (`exact-fallback`): series not yet listed in `SERIES_TARGETS` use the game’s own `major.minor.patch` release. This lets the policy grow one tested series at a time without first testing every historical release.
 4. **Configured fallback** (`configured`): when no game engine version can be detected, use the server’s configured fallback SDK.
