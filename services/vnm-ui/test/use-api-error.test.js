@@ -53,3 +53,12 @@ test('GameDetailModal keeps Build Options open with inline error instead of fata
   assert.match(modal, /data-testid="build-error-disable-patches"/);
   assert.match(modal, /\{buildSubmitting \? 'Queueing…' : '🔨 Start Build'\}/);
 });
+
+test('Build start handler uses synchronous ref lock to prevent same-tick double-submit 202+409 pair', () => {
+  const modal = readFileSync(new URL('../src/components/GameDetailModal.jsx', import.meta.url), 'utf8');
+  const block = modal.match(/const handleConfirmBuild = useCallback\(async \(\) => \{([\s\S]*?)\n  \}, \[/);
+  assert.ok(block);
+  assert.match(block[1], /if \(buildTriggered \|\| buildSubmittingRef\.current\) return;/);
+  assert.match(block[1], /buildSubmittingRef\.current = true;/);
+  assert.match(block[1], /buildSubmittingRef\.current = false;/);
+});

@@ -39,6 +39,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [lightboxIndex, setLightboxIndex] = useState(null);
   const [buildTriggered, setBuildTriggered] = useState(false);
   const [buildSubmitting, setBuildSubmitting] = useState(false);
+  const buildSubmittingRef = useRef(false); // synchronous re-entrancy lock (state updates lag a same-tick double-click)
   const [buildError, setBuildError] = useState(null); // { message, code } — inline in Build Options, never modal load error
   useEffect(() => {
     if (!['queued', 'building'].includes(game?.buildStatus)) return;
@@ -263,7 +264,8 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   }, []);
 
   const handleConfirmBuild = useCallback(async () => {
-    if (buildTriggered || buildSubmitting) return;
+    if (buildTriggered || buildSubmittingRef.current) return;
+    buildSubmittingRef.current = true;
     setBuildError(null);
     setBuildNotice('');
     setBuildSubmitting(true);
@@ -288,9 +290,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       } catch (error) {
         setBuildError({ message: error.message || 'Could not queue the build', code: error.code || null });
       } finally {
+        buildSubmittingRef.current = false;
         setBuildSubmitting(false);
     }
-  }, [gameId, buildTriggered, buildSubmitting, buildOptions, refetchGame]);
+  }, [gameId, buildTriggered, buildOptions, refetchGame]);
 
   const handleModeArtifactChoice = useCallback(async (choice) => {
     if (artifactActionBusy) return;
