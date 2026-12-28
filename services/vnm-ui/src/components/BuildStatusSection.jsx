@@ -392,6 +392,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                         type="button"
                         onClick={() => { onClose?.(); navigate(`/play/${game.id}?candidate=${b.candidateId}`); }}
                         data-testid="candidate-test-play"
+                        title="Test in an isolated browser-local session. Saves made here do not carry over on promotion."
                         className="px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white"
                       >
                         Test Play

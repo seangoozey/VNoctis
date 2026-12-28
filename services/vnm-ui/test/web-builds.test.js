@@ -110,3 +110,11 @@ test('candidate-play.js suppresses RenPy offline SW, delegates other registratio
   await new Promise(r => setTimeout(r, 20));
   assert.deepEqual(unregistered, ['candidate'], 'only candidate-scope workers unregistered, active worker untouched');
 });
+
+test('Candidate test play interface explicitly warns saves will not carry over on promotion', () => {
+  const player = readFileSync(new URL('../src/pages/Player.jsx', import.meta.url), 'utf8');
+  assert.match(player, /Game saves from Test Play will not carry over on promotion/);
+  assert.match(player, /data-testid="candidate-save-notice"/);
+  const bsec = readFileSync(new URL('../src/components/BuildStatusSection.jsx', import.meta.url), 'utf8');
+  assert.match(bsec, /Saves made here do not carry over on promotion/);
+});
