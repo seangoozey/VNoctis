@@ -42,3 +42,6 @@ test-data
 *.log
 server-compose-review.txt
 .tmp-native-test/
+
+# Local web compatibility research (logs, findings, scratch prototypes — never commit)
+.web-compat-research/
