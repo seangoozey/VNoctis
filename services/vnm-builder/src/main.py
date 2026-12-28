@@ -124,6 +124,7 @@ class BuildRequest(BaseModel):
     forceRecompress: bool = False
     patches: list[dict] = Field(default_factory=list)
     sdkTarget: str | None = None
+    targetSubdir: str | None = None
 
 
 class BuildAccepted(BaseModel):
@@ -396,6 +397,7 @@ async def start_build(body: BuildRequest):
         force_recompress=body.forceRecompress,
         patches=body.patches,
         sdk_target=body.sdkTarget,
+        target_subdir=body.targetSubdir,
     )
 
     return BuildAccepted(jobId=body.jobId)

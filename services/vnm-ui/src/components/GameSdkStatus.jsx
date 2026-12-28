@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import api from '../hooks/useApi';
 import useAuth from '../hooks/useAuth';
+import { buildSdkTargetChoices, DEFAULT_POLICY_VALUE } from '../lib/sdkTargets';
 
 const policyLabels = {
   'series-pinned': series => `Pinned ${series} series target`,
@@ -24,6 +25,16 @@ export default function GameSdkStatus({ gameId }) {
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [policySaving, setPolicySaving] = useState(false);
+  const [cachedSdks, setCachedSdks] = useState([]);
+
+  useEffect(() => {
+    if (!isAdmin || !gameId) return undefined;
+    const controller = new AbortController();
+    api.get('/sdk', { signal: controller.signal })
+      .then(result => setCachedSdks(Array.isArray(result?.items) ? result.items : []))
+      .catch(() => { /* dropdown still offers Recommended, Target, and default */ });
+    return () => controller.abort();
+  }, [gameId, isAdmin, revision]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -63,11 +74,18 @@ export default function GameSdkStatus({ gameId }) {
     try {
       const result = await api.put(`/games/${gameId}/sdk/policy`, { targetRelease });
       setSdk(result);
+      return true;
     } catch (reason) {
       setError(reason.message || 'SDK policy override could not be saved.');
+      return false;
     } finally {
       setPolicySaving(false);
     }
+  }
+
+  function handleTargetSelect(event) {
+    const value = event.target.value;
+    savePolicy(value === DEFAULT_POLICY_VALUE ? null : value);
   }
 
   const state = sdk?.status;
@@ -111,6 +129,40 @@ export default function GameSdkStatus({ gameId }) {
           </div>
         )}
       </dl>
+      {isAdmin && (() => {
+        const choices = buildSdkTargetChoices({
+          policy: sdk?.policy || null,
+          targetRelease,
+          originalRelease,
+          cachedReleases: cachedSdks.map(item => item?.release),
+        });
+        const value = sdk?.policy === 'game-override' && targetRelease ? targetRelease : DEFAULT_POLICY_VALUE;
+        return (
+          <div className="mt-3 border-t border-white/10 pt-2.5">
+            <label htmlFor={`sdk-target-${gameId}`} className="block text-xs font-medium text-gray-300">Build target SDK</label>
+            <select
+              id={`sdk-target-${gameId}`}
+              value={value}
+              onChange={handleTargetSelect}
+              disabled={policySaving || !sdk}
+              data-testid="sdk-target-select"
+              className="mt-1.5 w-full rounded-md bg-gray-800 border border-white/15 px-2.5 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50"
+            >
+              {choices.filter(c => c.kind === 'recommended' || c.kind === 'original').map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+              {(() => {
+                const downloaded = choices.filter(c => c.kind === 'cached');
+                return downloaded.length > 0 ? (
+                  <optgroup label="Downloaded SDKs">
+                    {downloaded.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+                  </optgroup>
+                ) : null;
+              })()}
+              {choices.filter(c => c.kind === 'current' || c.kind === 'policy').map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+            </select>
+            <p className="mt-1.5 mb-0 text-[11px] text-gray-400">Recommended is 8.5.2 (until SDK policy review), Target is the version this game ships with, and the list below contains SDKs already downloaded to this server. Start Build downloads a missing target automatically. With an existing web build, a different target builds into a separate slot by default.</p>
+          </div>
+        );
+      })()}
       {state === 'missing' && (
         <p className="mt-2 text-xs text-gray-400">Start Build will queue the download automatically.</p>
       )}

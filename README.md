@@ -213,6 +213,7 @@ Set **`VNM_ROOT`** to a single root directory and all sub-paths are derived auto
 ```
 ${VNM_ROOT}/
 ├── games/          # Ren'Py visual novel game directories
+├── patches/        # Installed patch packages (mounted at /patches-store)
 ├── renpy-sdk/      # Ren'Py SDK (auto-downloaded on first start)
 ├── data/           # SQLite database, keys, logs and job/backup staging
 │   ├── logs/       # vnm-api.log + vnm-builder.log
@@ -407,16 +408,18 @@ preparation features. Those features target same-origin games served by VNoctis.
 
 ---
 
-## 📤 Game Import (Upload Archive or URL)
+## 📤 Game Import (Archive, Unpacked Folder, or URL)
 
-You can import a Ren'Py game directly from the UI — either by uploading a local archive file or by pasting a remote URL.
+You can import a Ren'Py game directly from the UI by uploading an archive, uploading an unpacked folder, or pasting a remote archive URL.
 
 **Supported archive formats:** `.zip`, `.tar.bz2`, `.rar`
 
-### Method 1: Upload File
+All three paths converge on the same import finalization pipeline: permission normalization, `game/*.rpa` archive extraction policy (via `unrpa`), Ren'Py project validation, exclusive folder creation in `/games` (an existing folder is **never** overwritten), and direct database registration.
+
+### Method 1: Archive File
 
 1. Click the green **Import Game** button in the top navigation bar.
-2. Select the **Upload File** tab (default).
+2. Select the **Archive File** tab (default).
 3. **Drag and drop** an archive file (`.zip`, `.tar.bz2`, or `.rar`) onto the drop zone, or click to browse.
 4. Click **Upload & Import**. VNoctis creates a job and uploads bounded chunks through a small pipeline, verifying chunks alongside transfer without a full-file pre-scan. Progress distinguishes bytes sent from bytes confirmed by the server.
 5. Keep the browser open to transfer the file, or **Pause & close**. To resume, reopen **Import Game** (or **Jobs → Resume upload**) and reselect the same archive. Confirmed chunks survive browser reloads and API restarts and are retained for 24 hours after the last confirmed progress.
@@ -428,7 +431,17 @@ authentication tokens. If all bytes arrived but final acceptance was interrupted
 **Jobs → Finish upload** queues processing without selecting the file again.
 See [resumable imports](docs/resumable-imports.md) for recovery and deployment details.
 
-### Method 2: From URL
+### Method 2: Upload Unpacked Folder
+
+If a game is already extracted on your computer (for example a folder with `game/` containing `.rpy`, `.rpyc`, or `.rpa` files):
+
+1. Open **Import Game** and select the **Unpacked Folder** tab.
+2. Drop the unpacked folder onto the drop area, or click it to pick a directory.
+3. Click **Upload & Import Folder**. Files upload in small batches with their relative paths intact to `/games/.vnm-staging/folder-<uuid>/`, then a background import job runs the shared finalization pipeline and registers the game directly in the library.
+
+The relative-path transfer preserves subfolder structure without requiring you to zip first. Upload batches whose filenames traverse outside staging are rejected and cleaned up.
+
+### Method 3: From URL
 
 1. Click the green **Import Game** button in the top navigation bar.
 2. Select the **From URL** tab.
@@ -506,24 +519,23 @@ The bundled Nginx permits 24 GiB requests for legacy game uploads. New browser i
 
 ## 📦 Pre-built ZIP Import
 
-If you have already built a game's web distribution on another machine (or don't want to use the built-in builder), you can import the pre-built output directly:
+If you have already built a game's web distribution on another machine (or don't want to use the built-in builder), you can import the pre-built web output explicitly.
 
-### Method 1: Automatic (ZIP in game directory)
+> The library scanner **no longer auto-imports `.zip` files** dropped inside game folders. Prebuilt web builds enter VNoctis only through the explicit admin import below (or manual extraction + Mark as Playable), so a stray archive or game-data ZIP can never silently overwrite a working web build.
 
-1. **Build the game** on another machine using Ren'Py's "Build Distributions → Web" option.
-2. **Place the resulting `.zip` file** into the game's directory on the host:
-   ```
-   /your/games/path/MyVisualNovel/
-   ├── game/
-   │   ├── script.rpy
-   │   └── ...
-   └── MyVisualNovel-web.zip    ← drop the ZIP here
-   ```
-3. **Trigger a scan** — the scanner runs automatically on container startup, or you can trigger one manually via `POST /api/v1/library/scan`.
-4. **Automatic extraction** — the scanner detects the ZIP, extracts it to `/web-builds/<game-directory-name>/`, verifies that `index.html` exists in the output, and marks the game as built.
-5. **Play immediately** — the UI will show **▶ Play** instead of **▶ Build & Play**, and the game is ready to play in the browser.
+### Method 1: Explicit Web ZIP Import (Recommended)
 
-> **Tip:** This is useful for games that require specific Ren'Py SDK versions or custom build configurations that differ from the builder's environment.
+1. **Build the game** on another machine using Ren'Py's **Build Distributions → Web** option.
+2. In Manager, open the game's card to open `GameDetailModal` and find **Build & web artifacts**.
+3. Click **Import prebuilt web ZIP** and choose the `.zip` file.
+4. The server uploads to staging and validates **before** touching your current active build:
+   - Path safety: no absolute paths, `..` traversal, backslashes, symlinks, or encrypted entries.
+   - Layout: `index.html` at the ZIP root or inside a single top-level folder (flattened to root automatically).
+   - Runtime check: `renpy.js`, `renpy.wasm`, `index.js`, `game.zip`, or a `game/` folder is present.
+5. If validation fails, an inline error is shown and **the previous active web build is left completely untouched**.
+6. On success, the files atomically swap into the active web build folder and the game is tagged `buildSource: "prebuilt-zip"`.
+
+Because prebuilt ZIPs did not pass through VNoctis's tracked SDK builder pipeline, they start **Untested** under `auto` launch mode and stay off Gallery until an admin explicitly sets Gallery launch mode to **Web only**.
 
 ### Method 2: Manual Extraction + Mark as Playable
 
@@ -545,6 +557,65 @@ If the automatic ZIP import fails (e.g., very large archives, nested ZIP structu
 4. **Play immediately** — the game loads in the in-browser player.
 
 > If the web build files aren't in the right location, the button shows an error message indicating the expected path.
+
+---
+
+## 🧩 Web Build Artifacts, Candidate Builds, and Scanner Safety
+
+### Last build job vs active web files
+
+VNoctis separates **what the last build job did** from **what web files are on disk**:
+
+- `buildStatus` is the last build-job outcome (`not_built`, `queued`, `building`, `built`, `failed`, `stale`).
+- `webArtifactState` describes the active web build files (`none`, `present`, `deleted`, `abandoned`).
+- `activeBuildJobId` points to the job whose output is currently active, while `buildDetails` / `buildJobId` describe the last job.
+- Removing or abandoning web files (`Remove build files` or `Abandon web build` in Build Status) deletes the files from disk and records `webArtifactState`, `webArtifactFreedBytes`, `webArtifactReason`, and an audit row — while **keeping** `builtAt`, `builtSdkTarget`, patch/build history, and `/web-builds/logs/*.log`. A failed rebuild on a game that already has playable files keeps those files present and active.
+- Build queue rejections (`409` `BUILD_IN_PROGRESS`, `SOURCE_MISSING`, or `PATCH_FILE_MISSING`/`PATCH_FILE_CHANGED`/`PATCH_PACKAGE_INVALID`) display the server's specific `message` inline inside Build Options (never as the generic HTTP status label `Conflict` and never as a fatal modal load error). Patch errors offer a one-click **Build without patches** toggle shortcut; Build Options closes only after the server accepts the job. `POST /build/:gameId` also self-heals a stale `buildStatus: "queued"`/`"building"` flag when no queued/running build jobs exist in the database.
+
+In the Manager game modal, **Build Status** shows every retained web build as a wide stacked card: the **Active for Web play** card first (with SDK version, built date, measured size on disk, patches/compression info, and the job result and log link for *those specific files* via `activeBuildJob` — never an unrelated newer failed job), followed by **Other builds retained**. Each card states clearly which SDK built it, links to its own build log, and has its own verdict selector, **Test Play**, **Use for Web play** (promote), and individual **Destroy** button. Switching Gallery launch mode (`Web` / `Native` / etc.) never deletes build records or build files on disk, and removing active web files leaves all other retained builds listed and promotable.
+
+### Mode-switch artifact prompt
+
+When an admin changes Gallery launch mode to `Native only` or `Unplayable` on a game that still has web files on disk, VNoctis never deletes them automatically. An inline prompt offers three explicit choices:
+
+- **Keep web files** — leave them on disk (admins can still test web play; Gallery ignores them).
+- **Remove web files** — delete files and set `webArtifactState: "deleted"`.
+- **Mark abandoned** — remove files and record `webArtifactState: "abandoned"`.
+
+### Candidate build slots & build target override
+
+SDK experiments and patch tests do not need to overwrite a working web build:
+
+- `POST /build/:gameId` accepts `slot: "auto" | "active" | "candidate"` and `usePatches` (default `true`). Build Options in the UI exposes both.
+- `auto` resolves to `candidate` when an active web build is present and either the target SDK release differs from `builtSdkTarget` or `usePatches` is `false`; otherwise `active`.
+- **Build target SDK dropdown:** in Build Options, `Ren'Py SDK` offers a dropdown of targets: **Recommended (8.5.2)** first (default recommendation until SDK policy re-evaluation), **Target (game original X.Y.Z)** second, then all other SDKs already **downloaded/cached** on the server under `Downloaded SDKs`. Choosing one calls `PUT /games/:gameId/sdk/policy` with `{ "targetRelease": "X.Y.Z" }` (`game-override`); **Default policy** (or **Use default SDK policy**) clears the override. Start Build downloads and caches a missing target automatically.
+- Candidate builds write to `/web-builds/.vnm-candidates/<gameId>/<candidateId>/` and **never** modify the active `Game` build state, `webSaveDirectory`, or offline cache.
+- **Test Play** opens `/play/<gameId>?candidate=<candidateId>` (admin-only metadata endpoint), served by nginx from the candidate slot with `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cache-Control: no-store`. `.vnm-*` marker files inside candidate folders are not publicly served. Candidate test-play is **online-only and isolated from production server saves**: nginx injects `/candidate-play.js` before game scripts (suppressing Ren'Py's offline service-worker registration and unregistering previously registered `.vnm-candidates` workers) and **intentionally does not load `save-sync.js`** — server save sync keys `vnmBuild` to the active `Game.builtAt` and rejects mismatches with `409 SAVE_BUILD_CHANGED`. Candidate test saves remain local to that browser session (via normal Ren'Py IDBFS) and never overwrite live account saves.
+- **Use for Web play (Promote)** swaps the candidate with the active web build folder **reversibly** — the previous active build moves into that candidate slot (updating both its database row and `.vnm-build.json` marker) so you can switch back at any time. Even if `webBuildDirName` was unset on a legacy game, the old active folder is located via `webBuildPath` and retained.
+- **Destroy** deletes only that candidate's folder and record; other builds and Gallery launch mode are untouched.
+
+### Build log viewer
+
+- **Fast, non-replaying load for finished logs:** logs are retained in browser memory up to **500,000 lines**. During initial catch-up `useBuildLog` fetches up to **8 MiB per request** (`GET /jobs/:id/log?offset=…&maxBytes=…`, server caps `maxBytes` at 8 MiB and defaults to 64 KiB for normal pollers) back-to-back with no inter-page sleep and commits to React state **once** after catching up. A finished log renders all at once instead of trickling in for minutes and pretending to compile live; `Live` indicator only applies to non-terminal jobs. Once a terminal job is fully read, polling stops entirely.
+- **Collapsed spam groups (lazily mounted):** runs of 3+ consecutive spam lines collapse into `<details>` summaries — web zip `Writing the web zip package. - N of M`, `Creating package…` runs, `[compressor] N/M (P%)` progress ticks, and generic numbered `N of M` lines. Non-spam lines (errors, compressor summary lines, stage markers) break groups and stay visible. **Group rows are only mounted into the DOM while expanded**, so a 20,000-line group costs one `<summary>` node. Individual groups expand on click or all via **Expand progress groups**.
+- **Pinned header & full log:** the page uses a fixed `h-screen` flex layout with a `sticky top-0` header so the Back button, filter, and **Download full log** stay pinned while scrolling a long log. The default view shows the latest 5,000 rendered items with a **Show all entries** toggle when more exist. Original 1-based line numbers are preserved across grouping and filtering. **Download full log** always downloads the complete server log file.
+
+### Build labels, notes, and retained history (lab notebook)
+
+- **Files are deleted; records and evidence are not.** Deleting build files (`Remove files` on a candidate card, or `Remove build files` / `Abandon web build` on the active card) removes the folder from disk but keeps the build's metadata (`WebBuildCandidate` row with `removedAt` and `removedReason` set — not hard-deleted — or `Game` build fields plus a `GameArtifactEvent` with your `reason`), its `jobId` link to the retained build log, its SDK target, built date, label, notes, and verdict.
+- **Build label:** Build Options has an optional **Build label** input sent as `buildLabel` on `POST /build/:gameId`, snapshotted into job input and stored on the resulting `WebBuildCandidate.label` (candidate) or `Game.webBuildLabel` (active). Each card also has a slim inline **Label / notes** editor (`PATCH /library/:gameId/build-meta` with `{ candidateId | null, label, notes }`; label max 120 chars, notes max 4,000 chars) for recording limitations and what was tried.
+- **Promotion carries labels & notes:** promoting a candidate moves its `label`/`notes` onto the active `Game` (`webBuildLabel`/`webBuildNotes`), and moves the previous active build's `label`/`notes` into the candidate slot alongside its swapped build files.
+- **Failed build attempts are kept too:** failed candidate builds never produce a `WebBuildCandidate` row, so `GET /library/:gameId` also returns `failedBuilds` (admin only — up to 30 recent `failed` `BuildJob` rows joined with their `WorkJob.input` for `sdkTarget`, `buildLabel`, `slot`, `usePatches`, `error`, and timestamps). These render as a dedicated **Failed build attempts** section in the drawer with a red `Failed` badge, SDK target, label, error text, and **View build log** link. Build Options also shows a compact amber **prior failed attempts** box (top 3 with log links) so you see an SDK target already failed before starting another build against it.
+- **Collapsed Build History drawer:** Build Status ends with a collapsed-by-default `Build history (N)` drawer (summary `N — F failed · R removed`) listing failed build attempts, retired candidate builds (`retiredBuilds` from `GET /library/:gameId`, capped at 50, notes still editable), and active-file removal/abandon reasons (`artifactEvents` filtered to `removed`/`abandoned`). Live `candidates` lists (`GET /library/:gameId` and `GET /library/:gameId/candidates`) return only non-removed builds (`removedAt: null`). Promoting a retired candidate is rejected with `409 CANDIDATE_FILES_REMOVED`, and repeated `DELETE` on an already-retired candidate is an idempotent no-op that never deletes the record.
+
+### Library scanner & watcher hardening
+
+- Missing source folders are marked `sourceMissing: true` (`sourceLastSeenAt` tracks last sighting). The scanner **never** deletes `Game`, `GamePatch`, or `BuildJob` database rows or logs for missing sources.
+- Mount-empty / unreadable mount guard: if `/games` cannot be read or yields zero projects while the database knows present games, missing-source marking and orphan cleanup passes are skipped (`skipped: true`).
+- Ren'Py detection recognizes `.rpy`, `.rpyc`, and `.rpa`-only `game/` folders (plus `renpy/` runtime indicator).
+- Orphaned `/web-builds/<dir>` cleanup only removes directories carrying a valid `.vnm-build.json` ownership marker and never touches `.vnm-*` or `logs`. Unmarked unknown entries are preserved and listed in `GET /library/unmanaged-build-entries`, removable only via explicit admin `POST /library/unmanaged-build-entries/cleanup`.
+- The directory watcher ignores `.vnm-*` staging/system folders, debounces 12 seconds, and snapshots top-level directory mtimes so content changes inside games also trigger rescans.
+- Dedicated build slots do not implement game version update staging/swap; game version updates are tracked separately.
 
 ---
 
@@ -570,8 +641,13 @@ checks paths, collisions, integrity and limits, but cannot establish game/versio
 compatibility. Test the rebuilt game before relying on it.
 
 Patch metadata lives in the application database and package files in
-`${VNM_ROOT}/web-builds/.vnm-patches/`, which Nginx blocks from public access. Include
-both in a full application backup; save backup ZIPs do not include patches.
+`/patches-store/` (`PATCH_STORAGE_PATH`, host `${VNM_ROOT}/patches/`), mounted
+read-write on `vnm-api` and **read-only** on `vnm-builder`. On startup, VNoctis
+automatically migrates legacy `${VNM_ROOT}/web-builds/.vnm-patches/` packages into
+`/patches-store`, verifies manifest sizes and SHA-256 hashes at the destination
+before removing legacy copies, and leaves legacy data intact if verification fails.
+Package files live outside `/web-builds` and are never served by Nginx. Include both
+in a full application backup; save backup ZIPs do not include patches.
 Removing a patch removes its package files after the configuration update;
 unfinished previews are cleaned on later uploads after 24 hours. Failed build
 retries capture the current patch configuration.
@@ -706,7 +782,7 @@ It is **online-only** (never part of the offline web shell) and uses real server
 - **Launching:** open a game card in Manager → **`▶ Native`** in Game Details (admins always see it for testing; disabled with an explanatory tooltip when preflight reports no Linux runtime, `nativeCapable === false`, unless a session is running). The launch dialog defaults to your last-chosen stream preset (**1080p · 30 fps · 12 Mbps** initially) with selectors for resolution (1080p/720p), FPS (30/60), bitrate, Canvas vs. Video (fallback) mode, skip-splash (skips Ren'Py splashscreen only, never `start`), and a one-click **Mobile preset**. Games with enabled VNoctis patches apply them automatically as a temporary per-session overlay (`/patches`) — `/games` is never modified.
 - **Resume & library status mark:** if you already have a running or starting native session for that game, the launcher button becomes **`▶ Resume`**. Production status is shown by a single circular status mark immediately to the right of the favorite heart on Manager cards using one color system everywhere (**Web = blue, Native = green, Untested = yellow, Unplayable = red**): **blue ✓** for Web-playable (`auto` Web-qualified or `web`), **green ✓** for Native-only (`native`), **yellow ?** for Untested (`untested` or unqualified `auto`), **red ✕** for `unplayable`. Transient `Building…`/`Queued` pills sit beside it in the same horizontal row; `Unmatched`, `Hidden`, and `● Native running` badges live in a non-overlapping tag row inside the info section below the cover (never stacked on the status mark or covering description text). Production launch modes are managed per game as described next.
 
-- **Admin Build Status section:** Game Details shows a **Build status** panel above **Gallery launch mode** (admin-only) reporting the browser build result separately from the production mode badge: last successful build timestamp, job duration, patch state (`builtPatchRevision` vs `patchRevision` with rebuild-needed warning), target Ren'Py SDK used (`builtSdkTarget` / job snapshot plus any per-game override), requested vs. on-disk asset compression (`/library/:id/compression`), patch count/names applied at build time, build error text (when failed), and a `View build log` link. `GET /api/v1/library/:id` attaches `buildDetails` from the associated `BuildJob` and snapshotted `WorkJob.input` for this panel.
+- **Admin Build Status section:** Game Details shows a **Build status** panel above **Gallery launch mode** (admin-only) listing every retained web build as its own card with SDK target label, built date, size, verdict, per-build `View build log` link (linked to `activeBuildJob` for the active files), Test Play, Use for Web play (reversible promote), and individual Destroy. Active card also shows patch revision state (`builtPatchRevision` vs `patchRevision`), requested vs. on-disk asset compression (`/library/:id/compression`), and that job's status/duration/error. `GET /api/v1/library/:id` attaches `buildDetails`, `activeBuildJob`, `candidates`, and `artifactEvents` for this panel. Changing `launchMode` never deletes build files or records.
 
 ### Production launch modes (Web vs. Native)
 
@@ -854,7 +930,21 @@ are documented in the linked feature guides and route implementations.
 | `PATCH` | `/library/:gameId` | admin | Update game metadata (manual overrides); also accepts `hidden` (Boolean) and `launchMode` (`auto`\|`web`\|`native`\|`unplayable`\|`untested` — launch-mode-only updates do not set `metadataSource` to `manual`) |
 | `POST` | `/library/:gameId/mark-playable` | admin | Manually mark a game as playable (verifies `index.html` exists in `/web-builds/<dir>/`) |
 | `POST` | `/library/unhide-all` | admin | Bulk unhide all hidden games; returns `{ unhiddenCount }` |
-| `DELETE` | `/library/:gameId` | admin | Delete game source, output, covers/screenshots and library entry; saves and durable job/log records remain independently managed |
+| `GET` | `/library/:gameId/build-artifact-size` | admin | Measure active web build folder size on disk (`{ exists, bytes, webBuildDirName }`) |
+| `DELETE` | `/library/:gameId/build-artifacts` | admin | Remove active web files and record `{ state: "deleted"\|"abandoned", reason? }` without clearing build history |
+| `POST` | `/library/:gameId/web-build-zip` | admin | Explicit prebuilt web `.zip` multipart upload (field `file`); validates in staging and swaps atomically into active build |
+| `GET` | `/library/:gameId/candidates` | admin | List candidate builds (admin `GET /library/:gameId` also embeds `candidates`, recent `artifactEvents`, and `activeBuildJob` — the build job behind the active web files) |
+| `GET` | `/library/:gameId/candidates/:candidateId` | admin | Candidate metadata (used by admin `Test Play` in Player) |
+| `POST` | `/library/:gameId/candidates/:candidateId/verdict` | admin | Set candidate `verdict` to `untested`, `working`, or `broken` |
+| `POST` | `/library/:gameId/candidates/:candidateId/promote` | admin | Reversibly swap candidate into active web build slot |
+| `PATCH` | `/library/:gameId/build-meta` | admin | Update `label`/`notes` on active web build (`candidateId: null`) or a candidate (including retired ones) |
+| `DELETE` | `/library/:gameId/candidates/:candidateId` | admin | Delete candidate files from disk and retire record (`removedAt`, `removedReason` from optional `reason`); record, verdict, notes, and `jobId` kept |
+| `GET` | `/library/unmanaged-build-entries` | admin | List unmarked, unreferenced entries directly under `/web-builds` |
+| `POST` | `/library/unmanaged-build-entries/cleanup` | admin | Explicitly remove listed unmarked entries by `{ names: [...] }` |
+| `POST` | `/library/import-folder/:uploadId` | admin | Upload a batch of unpacked folder files as multipart parts (`filename` = URL-encoded relative path) |
+| `POST` | `/library/import-folder/:uploadId/complete` | admin | Queue staged folder upload finalization with `{ rootName }` (returns `202` and `jobId`) |
+| `DELETE` | `/library/import-folder/:uploadId` | admin | Discard staged folder upload files |
+| `DELETE` | `/library/:gameId` | admin | Delete game source, output, patch package files, covers/screenshots and library entry; saves and durable job/log records remain independently managed |
 | `POST` | `/library/import` | admin | Upload `.zip`, `.tar.bz2` or `.rar` (multipart field `file`); returns `202` and `{ jobId, status }` after staging the complete upload |
 | `GET` | `/library/import-uploads/limits` | admin | Total archive limit, chunk size and retention |
 | `GET`, `POST` | `/library/import-uploads` | admin | List own unfinished uploads; create an idempotent upload/job with `{ uploadId, name, size, protocol: 2 }` |
@@ -872,7 +962,7 @@ are documented in the linked feature guides and route implementations.
 | `GET` | `/metadata/steam/search?q=` | admin | Search Steam metadata |
 | `GET` | `/library/:gameId/compression` | any | Inspect published compression/reuse metadata |
 | `POST` | `/metadata/:gameId/refresh` | admin | Re-fetch VNDB metadata (optional body: `{ "vndbId": "v12345" }` to force-link) |
-| `POST` | `/build/:gameId` | admin | Accept a background build (`compressAssets`, `forceRecompress`); returns `202` and a job ID |
+| `POST` | `/build/:gameId` | admin | Accept a background build (`compressAssets`, `forceRecompress`, `slot`: `auto`\|`active`\|`candidate`, `usePatches`, optional `buildLabel`); returns `202` and `{ jobId, status, slot, candidateId?, sdkJobId }` |
 | `GET` | `/build/:jobId` | any | Get build job status |
 | `GET` | `/build/:jobId/log` | admin | Legacy authenticated SSE build-log stream; current UI uses `/jobs/:id/log` |
 | `DELETE` | `/build/:jobId` | admin | Cancel a queued or in-progress build |
@@ -1153,7 +1243,7 @@ Ren’Py SDK selection is declared in `services/vnm-builder/src/sdk_policy.py` (
 
 ### Declared resolution order
 
-1. **Per-game override** (`game-override`): an optional `Game.sdkTargetRelease` database value naming an exact `major.minor.patch` SDK target. An admin can set **Use original SDK X.Y.Z** in the game’s SDK card when the default policy fails for that game, or clear it with **Use default SDK policy**. Overrides do not silently rewrite other games.
+1. **Per-game override** (`game-override`): an optional `Game.sdkTargetRelease` database value naming an exact `major.minor.patch` SDK target. In the game’s `Ren’Py SDK` card (Build Options), an admin can pick from the **Build target SDK** dropdown (**Recommended (8.5.2)**, **Target (game original X.Y.Z)**, or any other already-downloaded SDK) or click **Use original SDK X.Y.Z** when the default policy fails for that game, and clear it with **Default policy** / **Use default SDK policy**. Overrides do not silently rewrite other games.
 2. **Pinned series target** (`series-pinned`): `SERIES_TARGETS` maps a `major.minor` series to one reviewed, pinned patch release. The initial entry is `"7.4": "7.4.11"`, so a 7.4.4 game defaults to SDK 7.4.11. Targets are pinned constants, not a live “latest upstream” lookup; changing a target requires a deliberate code change and creates a new SDK target for subsequent builds.
 3. **Exact release fallback** (`exact-fallback`): series not yet listed in `SERIES_TARGETS` use the game’s own `major.minor.patch` release. This lets the policy grow one tested series at a time without first testing every historical release.
 4. **Configured fallback** (`configured`): when no game engine version can be detected, use the server’s configured fallback SDK.

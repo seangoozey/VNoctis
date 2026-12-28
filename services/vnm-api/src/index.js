@@ -31,6 +31,7 @@ import sdkRoutes from './routes/sdk.js';
 import preflightRoutes from './routes/preflight.js';
 import nativeRoutes from './routes/native.js';
 import { cleanOrphanedNativeStages } from './services/nativePatches.js';
+import { migratePatchStorage } from './services/patchStorageMigration.js';
 import { createJobRunner } from './services/jobRunner.js';
 import { registerBuildJobs } from './services/buildJobs.js';
 import { registerSdkJobs } from './services/sdkJobs.js';
@@ -327,6 +328,8 @@ fastify.addHook('onRequest', async (request, reply) => {
       url.startsWith('/api/v1/library/scan') ||
       url.startsWith('/api/v1/library/import') ||
       url === '/api/v1/library/unhide-all' ||
+      url.startsWith('/api/v1/library/unmanaged-build-entries') ||
+      /^\/api\/v1\/library\/[^/]+\/(build-artifacts|web-build-zip|candidates)(\/|$)/.test(url) ||
       (request.method === 'DELETE' && /^\/api\/v1\/library\/[^/]+$/.test(url)) ||
       (request.method === 'PATCH' && /^\/api\/v1\/library\/[^/]+$/.test(url)) ||
       /^\/api\/v1\/library\/[^/]+\/mark-playable$/.test(url) ||
@@ -512,6 +515,7 @@ const start = async () => {
         await prisma.$executeRawUnsafe('ALTER TABLE "NativeSession" ADD COLUMN "' + name + '" ' + definition);
       }
     }
+    await migratePatchStorage(prisma, fastify.log).catch((err) => fastify.log.error({ err: err.message }, 'Patch storage migration failed — legacy patch files left in place'));
     await cleanOrphanedNativeStages(prisma).catch((err) => fastify.log.warn({ err: err.message }, 'Native patch stage cleanup failed'));
 
     // ── Admin user seed & favorite migration ────────────────
@@ -681,7 +685,7 @@ const start = async () => {
               fastify.log.warn({ err: err.message }, 'Watcher-triggered rescan failed');
             }
           },
-          { debounceMs: 5000, pollIntervalMs: 60000, logger: fastify.log }
+          { debounceMs: 12000, pollIntervalMs: 60000, logger: fastify.log }
         );
         directoryWatcher.start();
       })

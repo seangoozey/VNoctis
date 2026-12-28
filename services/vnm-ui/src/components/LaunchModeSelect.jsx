@@ -1,4 +1,4 @@
-import { LAUNCH_MODE_OPTIONS, effectiveLaunchMode, MODE_BADGES } from '../lib/launchMode';
+import { LAUNCH_MODE_OPTIONS, effectiveLaunchMode, hasPresentWebArtifact, MODE_BADGES } from '../lib/launchMode';
 
 /**
  * Admin-only production launch-mode selector in GameDetailModal (Manager).
@@ -16,9 +16,11 @@ export default function LaunchModeSelect({ game, saving = false, onChange }) {
       const target = game?.builtSdkTarget || null;
       extraHint = `Currently resolves to Web${target ? ` (built with SDK ${target})` : ''}.`;
     } else {
-      extraHint = game?.buildStatus !== 'built'
-        ? 'Currently Untested: no successful web build yet.'
-        : 'Currently Untested: target build SDK is below the auto Web minimum (7.6) or build is missing.';
+      extraHint = !hasPresentWebArtifact(game)
+        ? 'Currently Untested: web build files are not present on disk.'
+        : game?.buildSource === 'prebuilt-zip'
+          ? 'Currently Untested: prebuilt web ZIPs start Untested until explicitly set to Web only.'
+          : 'Currently Untested: target build SDK is below the auto Web minimum (7.6) or build is missing.';
     }
   } else if (mode === 'native' && game?.nativeCapable === false) {
     extraHint = 'Note: preflight did not find a usable Linux runtime; Gallery will hide this game until native compatibility changes.';

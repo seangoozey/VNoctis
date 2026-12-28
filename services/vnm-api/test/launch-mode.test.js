@@ -51,7 +51,7 @@ async function fixture(t) {
   await app.register(libraryRoutes, { prefix: '/api/v1' });
   await app.register(internalRoutes);
 
-  const mk = (key, data) => prisma.game.create({ data: { id: ids[key], directoryPath: join(root, data.directoryName), metadataSource: 'auto', extractedTitle: key, ...data } });
+  const mk = (key, data) => prisma.game.create({ data: { id: ids[key], directoryPath: join(root, data.directoryName), metadataSource: 'auto', extractedTitle: key, webArtifactState: data.buildStatus === 'built' ? 'present' : 'none', ...data } });
   await mk('AutoWeb', { directoryName: 'auto-web', launchMode: 'auto', buildStatus: 'built', builtSdkTarget: '8.5.2' });
   await mk('LegacyTarget', { directoryName: 'legacy', launchMode: 'auto', buildStatus: 'built', builtSdkTarget: '7.4.11' });
   await mk('OldPrebuilt', { directoryName: 'old-prebuilt', launchMode: 'auto', buildStatus: 'built', builtSdkTarget: null });
@@ -92,6 +92,10 @@ test('launchMode resolver rules for auto, web, native, unplayable and untested',
   assert.equal(galleryPlayMode({ launchMode: 'unplayable', buildStatus: 'built' }), null);
   assert.equal(galleryPlayMode({ launchMode: 'untested', buildStatus: 'built' }), null);
   assert.equal(autoMeetsWebMinSpec({ buildStatus: 'built', builtSdkTarget: 'not-a-version' }), false);
+  assert.equal(autoMeetsWebMinSpec({ buildStatus: 'built', webArtifactState: 'deleted', builtSdkTarget: '8.5.2' }), false);
+  assert.equal(autoMeetsWebMinSpec({ buildStatus: 'built', webArtifactState: 'abandoned', builtSdkTarget: '8.5.2' }), false);
+  assert.equal(autoMeetsWebMinSpec({ buildStatus: 'built', buildSource: 'prebuilt-zip', builtSdkTarget: '8.5.2' }), false);
+  assert.equal(galleryPlayMode({ launchMode: 'web', buildStatus: 'built', webArtifactState: 'deleted' }), null);
 });
 
 test('PATCH launchMode validates enum, persists, preserves metadataSource and serializer exposes modes', async t => {

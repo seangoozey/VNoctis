@@ -9,6 +9,7 @@ import {
   deleteR2Object,
 } from '../services/r2Client.js';
 import { buildGalleryJson, buildGalleryHTML } from '../services/galleryGenerator.js';
+import { hasPresentWebArtifact, activeWebDirName } from '../services/launchMode.js';
 import { Upload } from '@aws-sdk/lib-storage';
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 
@@ -77,7 +78,7 @@ async function pushGallery(client, bucketName, prisma, publicUrl, logger) {
 async function runPublishJob(jobId, game, prisma, logger, jwtSecret) {
   const webBuildsPath = process.env.WEB_BUILDS_PATH || '/web-builds';
   const coversPath = process.env.COVERS_PATH || '/covers';
-  const buildDir = join(webBuildsPath, game.directoryName);
+  const buildDir = join(webBuildsPath, activeWebDirName(game));
 
   const state = publishState.get(jobId);
 
@@ -220,8 +221,8 @@ export default async function publishRoutes(fastify) {
     if (!game) {
       return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
     }
-    if (game.buildStatus !== 'built') {
-      return reply.code(409).send({ code: 'NOT_BUILT', message: 'Game must be built before publishing.' });
+    if (!hasPresentWebArtifact(game)) {
+      return reply.code(409).send({ code: 'NOT_BUILT', message: 'Game must have active web build files before publishing.' });
     }
     if (game.publishStatus === 'publishing') {
       return reply.code(409).send({ code: 'ALREADY_PUBLISHING', message: 'A publish job is already in progress.' });

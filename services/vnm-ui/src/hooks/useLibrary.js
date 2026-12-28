@@ -53,7 +53,7 @@ export default function useLibrary() {
   }, []);
 
   useEffect(() => {
-    fetchGames();
+    fetchGames().catch(() => {});
     return () => pending.current?.abort();
   }, [fetchGames]);
 

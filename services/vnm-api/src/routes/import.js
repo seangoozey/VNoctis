@@ -1,6 +1,6 @@
 import { createWriteStream } from 'node:fs';
 import { mkdir, rm, stat, open } from 'node:fs/promises';
-import { join, basename } from 'node:path';
+import { join, basename, dirname, resolve, sep } from 'node:path';
 import { Transform } from 'node:stream';
 import { getImportUploads, IMPORT_CHUNK_BYTES } from '../services/importUploads.js';
 import { randomUUID } from 'node:crypto';
@@ -80,5 +80,89 @@ export default async function importRoutes(app) {
     const job = await app.jobRunner.create({ kind: 'import', ownerId: request.user?.userId, title: name, input: { name, url: url.href } });
     app.jobRunner.wake();
     return reply.code(202).send({ jobId: job.id, status: 'queued' });
+  });
+
+  // ── Unpacked folder upload (admin) ──────────────────────────────────────
+  // Client uploads file batches to staging under /games/.vnm-staging/folder-<id>.
+  // Each part's filename is encodeURIComponent(relativePath) so busboy's basename
+  // sanitization cannot strip directory structure; we decode and validate segments.
+  const uuidRe = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+  const stagingFor = uploadId => join(games, '.vnm-staging', `folder-${uploadId}`);
+
+  function safeRelativePath(raw) {
+    if (typeof raw !== 'string' || !raw || raw.length > 1024 || raw.includes('\0')) return null;
+    const norm = raw.replace(/\\/g, '/');
+    if (norm.startsWith('/') || /^[a-zA-Z]:/.test(norm)) return null;
+    const segs = norm.split('/');
+    if (segs.some(s => !s || s === '.' || s === '..' || s.length > 255)) return null;
+    return segs.join('/');
+  }
+
+  app.post('/library/import-folder/:uploadId', { bodyLimit: maxBytes }, async (request, reply) => {
+    const { uploadId } = request.params;
+    if (!uuidRe.test(uploadId)) return reply.code(400).send({ message: 'Invalid folder upload ID.' });
+    if (typeof request.isMultipart !== 'function' || !request.isMultipart()) return reply.code(406).send({ message: 'Multipart form data required.' });
+    const staging = stagingFor(uploadId);
+    const rootResolved = resolve(staging) + sep;
+    let filesWritten = 0, bytesWritten = 0;
+    try {
+      for await (const part of request.parts({ limits: { fileSize: maxBytes, files: 5000, fields: 50, parts: 5200 } })) {
+        if (part.type !== 'file') continue;
+        let decoded;
+        try { decoded = decodeURIComponent(part.filename || ''); }
+        catch { throw Object.assign(new Error('Invalid file path encoding.'), { statusCode: 400 }); }
+        const rel = safeRelativePath(decoded);
+        if (!rel) { part.file.resume(); throw Object.assign(new Error(`Unsafe relative file path: ${String(part.filename).slice(0, 120)}`), { statusCode: 400 }); }
+        const dest = resolve(staging, rel);
+        if (!dest.startsWith(rootResolved)) { part.file.resume(); throw Object.assign(new Error('File path escapes staging directory.'), { statusCode: 400 }); }
+        await mkdir(dirname(dest), { recursive: true });
+        const counter = new Transform({ transform(chunk, _enc, cb) {
+          bytesWritten += chunk.length;
+          if (bytesWritten > maxBytes) return cb(Object.assign(new Error('Folder upload exceeds the size limit.'), { statusCode: 413 }));
+          cb(null, chunk);
+        } });
+        await pipeline(part.file, counter, createWriteStream(dest));
+        if (part.file.truncated) throw Object.assign(new Error('A file in the folder exceeds the upload size limit.'), { statusCode: 413 });
+        filesWritten++;
+      }
+      return { ok: true, filesWritten, bytesWritten };
+    } catch (err) {
+      // Never leave a half-written folder staging set that could be finalized.
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  });
+
+  app.post('/library/import-folder/:uploadId/complete', async (request, reply) => {
+    const { uploadId } = request.params;
+    if (!uuidRe.test(uploadId)) return reply.code(400).send({ message: 'Invalid folder upload ID.' });
+    const rawName = typeof request.body?.rootName === 'string' ? request.body.rootName : '';
+    const folder = rawName.replace(/\.\./g, '').replace(/[/\\:*?"<>|\x00-\x1f]/g, '').trim().replace(/^\.+/, '');
+    if (!folder || folder.startsWith('.vnm-')) return reply.code(400).send({ message: 'A valid root folder name is required.' });
+    const staging = stagingFor(uploadId);
+    if (!(await stat(staging).then(s => s.isDirectory()).catch(() => false))) {
+      return reply.code(404).send({ message: 'No staged files found for this folder upload. Upload the files first.' });
+    }
+    const target = join(games, folder);
+    if (await stat(target).then(() => true, () => false)) {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+      return reply.code(409).send({ code: 'FOLDER_EXISTS', message: `A folder named "${folder}" already exists in the games library.` });
+    }
+    try {
+      const job = await app.jobRunner.create({ kind: 'import', ownerId: request.user.userId, title: folder,
+        input: { name: folder, folderStaging: staging, folderTargetName: folder } });
+      app.jobRunner.wake();
+      return reply.code(202).send({ jobId: job.id, status: 'queued' });
+    } catch (err) {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  });
+
+  app.delete('/library/import-folder/:uploadId', async (request, reply) => {
+    const { uploadId } = request.params;
+    if (!uuidRe.test(uploadId)) return reply.code(400).send({ message: 'Invalid folder upload ID.' });
+    await rm(stagingFor(uploadId), { recursive: true, force: true });
+    return { ok: true };
   });
 }

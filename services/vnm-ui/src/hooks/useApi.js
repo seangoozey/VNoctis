@@ -43,8 +43,10 @@ async function handleResponse(response) {
     let body = null;
     try {
       body = await response.json();
-      if (body.error) message = body.error;
-      else if (body.message) message = body.message;
+      // Fastify wraps errors as { statusCode, error: "Conflict", message: "<specific reason>" }.
+      // Prefer the specific message; `error` is only the generic HTTP status label.
+      if (typeof body.message === 'string' && body.message) message = body.message;
+      else if (typeof body.error === 'string' && body.error) message = body.error;
     } catch {
       // ignore parse errors — use status text
     }
@@ -119,12 +121,14 @@ const api = {
 
   /**
    * @param {string} path
+   * @param {any} [body]
    * @returns {Promise<any>}
    */
-  delete(path) {
+  delete(path, body) {
     return fetch(`${API_BASE}${path}`, {
       method: 'DELETE',
-      headers: authHeaders(),
+      headers: authHeaders(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     }).then(handleResponse);
   },
 
@@ -135,10 +139,11 @@ const api = {
    * @param {FormData} formData
    * @returns {Promise<any>}
    */
-  upload(path, formData) {
+  upload(path, formData, options = {}) {
     return fetch(`${API_BASE}${path}`, {
+      ...options,
       method: 'POST',
-      headers: authHeaders(), // No Content-Type — browser handles it for FormData
+      headers: authHeaders(options.headers || {}), // No Content-Type — browser handles it for FormData
       body: formData,
     }).then(handleResponse);
   },

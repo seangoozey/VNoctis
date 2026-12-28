@@ -61,7 +61,12 @@ export default function useBuildStatus(gameId) {
       setLoading(true);
       const data = await api.get(`/library/${gameId}`, { signal: AbortSignal.timeout(5000) });
       setGame(data);
-      const state = deriveBuildState(data.buildStatus);
+      // Active web files removed/abandoned must not read as playable even if the
+      // last build job succeeded (`buildStatus` tracks job outcome, not files).
+      const artifactGone = typeof data.webArtifactState === 'string' && data.webArtifactState && data.webArtifactState !== 'present';
+      const state = artifactGone && !['queued', 'building'].includes(data.buildStatus)
+        ? 'not_built'
+        : deriveBuildState(data.buildStatus);
       setBuildState(state);
 
       // If the game references an active build job, track it
@@ -139,7 +144,7 @@ export default function useBuildStatus(gameId) {
   const triggerBuild = useCallback(async ({ compressAssets = true, forceRecompress = false } = {}) => {
     try {
       setBuildState('queued');
-      const result = await api.post(`/build/${gameId}`, { compressAssets, forceRecompress });
+      const result = await api.post(`/build/${gameId}`, { compressAssets, forceRecompress, slot: 'active' });
       setJobId(result.jobId);
     } catch (err) {
       setBuildState('failed');

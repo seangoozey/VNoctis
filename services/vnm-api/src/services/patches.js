@@ -1,7 +1,8 @@
 import { readFile, lstat, open, readdir, rm } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 
-export const patchStorage = () => join(process.env.WEB_BUILDS_PATH || '/web-builds', '.vnm-patches');
+export const legacyPatchStorage = () => join(process.env.WEB_BUILDS_PATH || '/web-builds', '.vnm-patches');
+export const patchStorage = () => process.env.PATCH_STORAGE_PATH || legacyPatchStorage();
 const allowed = new Set('rpy rpyc rpym rpymc py png jpg jpeg webp avif gif bmp ico svg ogg opus mp3 wav flac m4a mp4 webm ogv ttf otf woff woff2 json csv xml txt md glsl'.split(' '));
 export const validId = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
 export function packageRoots(files) {

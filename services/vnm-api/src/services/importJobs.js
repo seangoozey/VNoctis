@@ -1,24 +1,24 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rm, stat, statfs, rename, rmdir } from 'node:fs/promises';
-import { join, basename } from 'node:path';
+import { mkdir, rm, stat, statfs, readdir } from 'node:fs/promises';
+import { join, basename, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable, Transform, addAbortSignal } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { scanGamesDirectory, isRenpyProject, hasWebBuildZip } from './scanner.js';
-import { extractRpaArchives } from './rpaExtractor.js';
+import { isRenpyProject } from './scanner.js';
+import { finalizeGameImport, cleanImportFolderName } from './importFinalizer.js';
 import { runBatchEnrichment } from './enrichment.js';
 
 const execute = promisify(execFile);
 export const archiveType = name => ['.tar.bz2', '.zip', '.rar'].find(ext => name.toLowerCase().endsWith(ext));
-export const folderName = name => name.replace(/\.\./g, '').replace(/[/\\:*?"<>|\x00-\x1f]/g, '').trim().replace(/^\.+/, '');
+export const folderName = cleanImportFolderName;
+
 export function registerImportJobs(app, gamesPath, maxBytes) {
-  async function register(result, context) {
+  async function afterRegistered(result, context) {
     await context.progress({ stage: 'scanning', result: JSON.stringify(result) });
-    await context.log('[scanning] Registering the completed game in the library.');
-    await scanGamesDirectory(gamesPath, app.prisma, app.log);
+    await context.log('[scanning] Game registered in the library.');
     if (app.vndbClient) {
       await context.log('[scanning] Game registered; metadata refresh scheduled.');
       runBatchEnrichment(app.prisma, app.vndbClient, process.env.COVERS_PATH || '/covers', process.env.SCREENSHOTS_PATH || '/screenshots', app.log)
@@ -28,13 +28,56 @@ export function registerImportJobs(app, gamesPath, maxBytes) {
     await context.log(`[done] Imported ${result.folderName}. Staged upload removed.`);
     await context.progress({ status: 'done', stage: 'done', completedAt: new Date(), result: JSON.stringify(result) });
   }
+
   app.jobRunner.register('import', async (job, input, context) => {
+    // Retry of a job that already moved the folder into /games before failing.
     if (input.publishedResult) {
       const result = input.publishedResult;
       if (!result.folderName || result.folderName !== folderName(result.folderName) || result.path !== join(gamesPath, result.folderName)) throw new Error('Invalid published game path.');
       if (!(await stat(result.path)).isDirectory()) throw new Error('The published game folder is missing.');
-      await register(result, context); return;
+      const finalResult = await finalizeGameImport({
+        sourceDir: result.path, folder: result.folderName, gamesPath, prisma: app.prisma,
+        logger: app.log, signal: context.signal, context, alreadyPublished: true,
+      });
+      await afterRegistered({ folderName: finalResult.folderName, path: finalResult.path }, context);
+      return;
     }
+
+    // Folder upload staged under /games/.vnm-staging/folder-<uploadId>.
+    if (input.folderStaging) {
+      const stagingRoot = resolve(gamesPath, '.vnm-staging');
+      const stagingDir = resolve(String(input.folderStaging));
+      if (!stagingDir.startsWith(stagingRoot + sep) || !basename(stagingDir).startsWith('folder-')) {
+        throw new Error('Invalid folder staging path.');
+      }
+      const folder = folderName(input.folderTargetName || '');
+      if (!folder) throw new Error('Folder name is invalid.');
+      try {
+        await context.progress({ stage: 'inspecting' });
+        if (!(await stat(stagingDir).then(s => s.isDirectory()).catch(() => false))) {
+          throw new Error('Staged folder upload is no longer on disk. Upload the folder again.');
+        }
+        let sourceDir = stagingDir;
+        if (!(await isRenpyProject(stagingDir))) {
+          const entries = (await readdir(stagingDir, { withFileTypes: true })).filter(e => e.isDirectory() && !e.name.startsWith('.'));
+          const candidates = [];
+          for (const e of entries) {
+            if (await isRenpyProject(join(stagingDir, e.name))) candidates.push(join(stagingDir, e.name));
+          }
+          if (candidates.length === 1) sourceDir = candidates[0];
+        }
+        const finalResult = await finalizeGameImport({
+          sourceDir, folder, gamesPath, prisma: app.prisma,
+          logger: app.log, signal: context.signal, context,
+        });
+        const result = { folderName: finalResult.folderName, path: finalResult.path };
+        await afterRegistered(result, context);
+      } finally {
+        await rm(stagingDir, { recursive: true, force: true });
+      }
+      return;
+    }
+
     await mkdir(context.directory, { recursive: true });
     let archive = input.archive;
     const suffix = archiveType(input.name);
@@ -92,22 +135,12 @@ export function registerImportJobs(app, gamesPath, maxBytes) {
       const [command, args] = commands[suffix];
       await execute(command, args, { signal: context.signal, maxBuffer: 50 * 1024 * 1024 });
       const extracted = info.singleFolder ? join(unpack, info.singleFolder) : unpack;
-      await execute('chmod', ['-R', 'a+rwX', extracted], { signal: context.signal });
-      await context.progress({ stage: 'unpacking-rpa' });
-      const logger = { info: (data, message) => context.log(`${message} ${data.file || ''}`),
-        warn: (data, message) => context.log(`${message}: ${data.err || ''}`) };
-      await extractRpaArchives(extracted, logger, { signal: context.signal });
-      if (!await isRenpyProject(extracted) && !await hasWebBuildZip(extracted)) throw new Error('The archive does not contain a recognizable Ren’Py game folder.');
-      await context.progress({ stage: 'publishing' });
-      await execute('chmod', ['-R', 'a+rwX', extracted], { signal: context.signal });
-      context.signal.throwIfAborted();
-      const target = join(gamesPath, folder);
-      // Reserve exclusively; never replace an existing game, including an empty folder.
-      await mkdir(target);
-      try { await rename(extracted, target); }
-      catch (error) { await rmdir(target).catch(() => {}); throw error; }
-      const result = { folderName: folder, path: target };
-      await register(result, context);
+      const finalResult = await finalizeGameImport({
+        sourceDir: extracted, folder, gamesPath, prisma: app.prisma,
+        logger: app.log, signal: context.signal, context,
+      });
+      const result = { folderName: finalResult.folderName, path: finalResult.path };
+      await afterRegistered(result, context);
     } finally {
       await rm(unpack, { recursive: true, force: true });
     }

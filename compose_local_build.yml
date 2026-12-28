@@ -33,6 +33,7 @@ services:
       - vnm-covers:/covers
       - vnm-screenshots:/screenshots
       - vnm-web-builds:/web-builds:rw
+      - vnm-patches:/patches-store:rw
     environment:
       PUID: ${PUID}
       PGID: ${PGID}
@@ -41,6 +42,7 @@ services:
       COVERS_PATH: /covers
       SCREENSHOTS_PATH: /screenshots
       WEB_BUILDS_PATH: /web-builds
+      PATCH_STORAGE_PATH: /patches-store
       VNDB_API_BASE: ${VNDB_API_BASE}
       VNDB_RATE_DELAY_MS: ${VNDB_RATE_DELAY_MS}
       VNDB_MATCH_THRESHOLD: ${VNDB_MATCH_THRESHOLD}
@@ -78,6 +80,7 @@ services:
     volumes:
       - ${VNM_ROOT}/games:/games:rw
       - vnm-web-builds:/web-builds
+      - vnm-patches:/patches-store:ro
       - ${VNM_ROOT}/renpy-sdk:/renpy-sdk:rw
       - vnm-logs:/data/logs
     environment:
@@ -88,6 +91,7 @@ services:
       RENPY_SDK_VERSION: ${RENPY_SDK_VERSION:-8.5.2}
       GAMES_PATH: /games
       WEB_BUILDS_PATH: /web-builds
+      PATCH_STORAGE_PATH: /patches-store
       API_URL: http://vnm-api:3001
       COMPRESS_JPEG_QUALITY: ${COMPRESS_JPEG_QUALITY:-80}
       COMPRESS_PNG_QUALITY: ${COMPRESS_PNG_QUALITY:-60-80}
@@ -142,6 +146,7 @@ volumes:
   vnm-data:
   vnm-logs:
   vnm-web-builds:
+  vnm-patches:
   vnm-covers:
   vnm-screenshots:
 

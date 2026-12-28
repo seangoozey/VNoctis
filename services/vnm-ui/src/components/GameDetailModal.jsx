@@ -11,7 +11,7 @@ import PatchManagerModal from './PatchManagerModal';
 import NativeLaunchModal from './NativeLaunchModal';
 import LaunchModeSelect from './LaunchModeSelect';
 import BuildStatusSection from './BuildStatusSection';
-import { effectiveLaunchMode, isNativeOnlyGame, MODE_BADGES } from '../lib/launchMode';
+import { effectiveLaunchMode, hasPresentWebArtifact, isNativeOnlyGame, MODE_BADGES } from '../lib/launchMode';
 import {
   formatRating,
   formatDate,
@@ -38,6 +38,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [newTagName, setNewTagName] = useState('');
   const [lightboxIndex, setLightboxIndex] = useState(null);
   const [buildTriggered, setBuildTriggered] = useState(false);
+  const [buildSubmitting, setBuildSubmitting] = useState(false);
+  const buildSubmittingRef = useRef(false); // synchronous re-entrancy lock (state updates lag a same-tick double-click)
+  const [buildError, setBuildError] = useState(null); // { message, code } — inline in Build Options, never modal load error
+  const [buildLabel, setBuildLabel] = useState(''); // optional short label snapshotted onto the resulting build record
   useEffect(() => {
     if (!['queued', 'building'].includes(game?.buildStatus)) return;
     let active = true, timer;
@@ -51,7 +55,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       } catch { /* Keep the last known state while reconnecting. */ }
       if (active) timer = setTimeout(poll, 2000);
     }
-    timer = setTimeout(poll, 2000);
+    timer = setTimeout(() => { poll().catch(() => {}); }, 2000);
     return () => { active = false; clearTimeout(timer); controller.abort(); };
   }, [gameId, game?.buildStatus]);
   const [refreshTriggered, setRefreshTriggered] = useState(false);
@@ -66,7 +70,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [activeNativeSession, setActiveNativeSession] = useState(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showBuildOptions, setShowBuildOptions] = useState(false);
-  const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, ready: false });
+  const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, slot: 'auto', usePatches: true, ready: false });
+  const [buildNotice, setBuildNotice] = useState('');
+  const [modeArtifactPrompt, setModeArtifactPrompt] = useState(null);
+  const [artifactActionBusy, setArtifactActionBusy] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const modalRef = useRef(null);
   const previousFocusRef = useRef(null);
@@ -144,25 +151,33 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
         const d = await api.get('/native/sessions');
         if (!active) return;
         const match = (d.items || []).find((s) => s.gameId === gameId && (s.status === 'running' || s.status === 'starting'));
-        setActiveNativeSession(match || null);
+        setActiveNativeSession(prev => (prev?.id === match?.id && prev?.status === match?.status ? prev : (match || null)));
       } catch {
         if (active) setActiveNativeSession(null);
       }
     };
-    check();
-    const timer = setInterval(check, 10000);
+    check().catch(() => {});
+    const timer = setInterval(() => { check().catch(() => {}); }, 10000);
     return () => { active = false; clearInterval(timer); };
   }, [gameId, nativeStatus?.enabled, nativeStatus?.nativeAllowed, showNativeLaunch]);
 
-  // Focus trap & Escape key
+  // Keep latest onClose in a ref so parent re-renders (e.g. Library's 15s native
+  // session poll creating a new handler) never re-run the focus effect and
+  // steal focus from open selects or text inputs.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Focus trap & Escape key — only (re)initializes on mount or submodal changes.
   useEffect(() => {
     if (showSaveHistory || showPatches || showNativeLaunch) return;
     previousFocusRef.current = document.activeElement;
-    modalRef.current?.focus();
+    if (modalRef.current && !modalRef.current.contains(document.activeElement)) {
+      modalRef.current.focus();
+    }
 
     const handleKey = (e) => {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current?.();
         return;
       }
       // Focus trap
@@ -186,9 +201,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     window.addEventListener('keydown', handleKey);
     return () => {
       window.removeEventListener('keydown', handleKey);
-      previousFocusRef.current?.focus();
+      const prev = previousFocusRef.current;
+      if (prev && prev.isConnected) prev.focus();
     };
-  }, [onClose, showSaveHistory, showPatches, showNativeLaunch]);
+  }, [showSaveHistory, showPatches, showNativeLaunch]);
 
   // Action handlers
   const handlePlay = useCallback(() => {
@@ -201,6 +217,17 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     navigate(`/play-native/${gameId}?session=${activeNativeSession.id}`);
   }, [activeNativeSession, onClose, navigate, gameId]);
 
+  // Refetch enriched game detail (includes candidates, buildDetails, activeBuildJob)
+  const refetchGame = useCallback(async () => {
+    try {
+      const data = await api.get(`/library/${gameId}`);
+      setGame(data);
+      return data;
+    } catch {
+      return null;
+    }
+  }, [gameId]);
+
   const handleLaunchModeChange = useCallback(async (nextMode) => {
     if (!game || modeSaving) return;
     const previousMode = game.launchMode;
@@ -208,34 +235,88 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     setModeSaving(true);
     setGame((prev) => (prev ? { ...prev, launchMode: nextMode } : prev));
     try {
-      const updated = await api.patch(`/library/${gameId}`, { launchMode: nextMode });
-      setGame(updated);
+      await api.patch(`/library/${gameId}`, { launchMode: nextMode });
       window.dispatchEvent(new Event('vnm:library-refresh'));
+      // PATCH returns a bare Game row without candidates/activeBuildJob; refetch enriched detail.
+      const refreshed = await refetchGame();
+      const nextGame = refreshed || { ...game, launchMode: nextMode };
+      // Offer explicit, non-blocking choice for web files when switching to a
+      // non-Web production mode — never delete automatically.
+      if (['native', 'unplayable'].includes(nextMode) && hasPresentWebArtifact(nextGame)) {
+        setModeArtifactPrompt(nextMode);
+      } else {
+        setModeArtifactPrompt(null);
+      }
     } catch (err) {
       setGame((prev) => (prev ? { ...prev, launchMode: previousMode } : prev));
       setModeError(err?.message || 'Failed to save launch mode.');
     } finally {
       setModeSaving(false);
     }
-  }, [game, gameId, modeSaving]);
+  }, [game, gameId, modeSaving, refetchGame]);
 
   const handleBuild = useCallback(() => {
     if (buildTriggered) return;
     setShowBuildOptions(true);
   }, [buildTriggered]);
 
+  const handleCompressionChange = useCallback((opts) => {
+    setBuildOptions(previous => ({ ...previous, ...opts }));
+  }, []);
+
   const handleConfirmBuild = useCallback(async () => {
-    setShowBuildOptions(false);
-    if (buildTriggered) return;
-    setBuildTriggered(true);
+    if (buildTriggered || buildSubmittingRef.current) return;
+    buildSubmittingRef.current = true;
+    setBuildError(null);
+    setBuildNotice('');
+    setBuildSubmitting(true);
+    const slot = buildOptions.slot || 'auto';
     try {
-        const result = await api.post(`/build/${gameId}`, { compressAssets: buildOptions.compressAssets, forceRecompress: buildOptions.forceRecompress });
-        setGame(previous => ({ ...previous, buildStatus: 'queued', buildJobId: result.jobId }));
+        const result = await api.post(`/build/${gameId}`, {
+          compressAssets: buildOptions.compressAssets,
+          forceRecompress: buildOptions.forceRecompress,
+          slot,
+          usePatches: buildOptions.usePatches !== false,
+          ...(buildLabel.trim() ? { buildLabel: buildLabel.trim() } : {}),
+        });
+        // Close Build Options only after the server accepted the job (202).
+        setBuildLabel('');
+        setShowBuildOptions(false);
+        if (result.slot === 'candidate') {
+          // Candidate builds never touch active buildStatus.
+          setBuildNotice(`Candidate build queued (SDK target ${result.sdkTarget || 'policy'}). Active web build is unchanged.`);
+          await refetchGame();
+        } else {
+          setGame(previous => ({ ...previous, buildStatus: 'queued', buildJobId: result.jobId }));
+        }
+        window.dispatchEvent(new Event('vnm:library-refresh'));
       } catch (error) {
-        setBuildTriggered(false);
-        setError(error.message || 'Could not queue the build');
+        setBuildError({ message: error.message || 'Could not queue the build', code: error.code || null });
+      } finally {
+        buildSubmittingRef.current = false;
+        setBuildSubmitting(false);
     }
-  }, [gameId, buildTriggered, buildOptions]);
+  }, [gameId, buildTriggered, buildOptions, buildLabel, refetchGame]);
+
+  const handleModeArtifactChoice = useCallback(async (choice) => {
+    if (artifactActionBusy) return;
+    if (choice === 'keep') { setModeArtifactPrompt(null); return; }
+    setArtifactActionBusy(true);
+    setModeError(null);
+    try {
+      await api.delete(`/library/${gameId}/build-artifacts`, {
+        state: choice === 'abandon' ? 'abandoned' : 'deleted',
+        reason: `Switched production mode to ${modeArtifactPrompt || game?.launchMode}`,
+      });
+      await refetchGame();
+      setModeArtifactPrompt(null);
+      window.dispatchEvent(new Event('vnm:library-refresh'));
+    } catch (err) {
+      setModeError(err?.message || 'Could not update web build files.');
+    } finally {
+      setArtifactActionBusy(false);
+    }
+  }, [artifactActionBusy, gameId, modeArtifactPrompt, game?.launchMode, refetchGame]);
 
   const handleRefreshMetadata = useCallback(async () => {
     if (refreshTriggered) return;
@@ -267,16 +348,6 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       setShowDeleteConfirm(false);
     }
   }, [gameId, deleting, onClose, onDeleted]);
-
-  // Refetch game data (used after edit modal saves)
-  const refetchGame = useCallback(async () => {
-    try {
-      const data = await api.get(`/library/${gameId}`);
-      setGame(data);
-    } catch {
-      // Best-effort
-    }
-  }, [gameId]);
 
   // Remove a tag from the game
   const handleRemoveTag = useCallback(async (tagToRemove) => {
@@ -322,7 +393,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     : null;
   const gradient = generateGradient(title);
   const metaBadge = game ? getMetadataSourceBadge(game.metadataSource) : null;
-  const isBuilt = game?.buildStatus === 'built';
+  const isBuilt = hasPresentWebArtifact(game);
   const effMode = effectiveLaunchMode(game);
   const nativeOnly = isNativeOnlyGame(game);
   const modeBadge = MODE_BADGES[effMode];
@@ -476,16 +547,18 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   {/* Admin gets both Play and Native for testing; non-admin gets only production Play */}
                   {(isAdmin || effMode === 'web') && (
                     <button
-                      onClick={handlePlay}
+                      onClick={!isBuilt && isAdmin ? handleBuild : handlePlay}
                       disabled={!isAdmin && !isBuilt}
                       title={!isAdmin && !isBuilt
                         ? 'Web build is not available yet'
-                        : activeNativeSession
-                          ? 'Web play runs in this browser with separate saves; your native session keeps running on the server'
-                          : (isAdmin ? 'Test Web play in browser' : 'Play in browser')}
+                        : !isBuilt
+                          ? 'Choose build options to create a web build'
+                          : activeNativeSession
+                            ? 'Web play runs in this browser with separate saves; your native session keeps running on the server'
+                            : (isAdmin ? 'Test Web play in browser' : 'Play in browser')}
                       className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:bg-blue-900/60 disabled:text-blue-200/70 disabled:cursor-not-allowed text-white font-semibold rounded-lg transition-colors duration-200 text-sm"
                     >
-                      {isBuilt ? '▶ Play' : (isAdmin ? '▶ Build & Play' : '▶ Play')}
+                      {isBuilt ? '▶ Play' : (isAdmin ? '🔨 Build…' : '▶ Play')}
                     </button>
                   )}
                   {(isAdmin || nativeOnly) && nativePermitted && (game?.nativeCapable !== false || activeNativeSession || isAdmin) && (
@@ -519,7 +592,6 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                     (buildTriggered || ['queued', 'building'].includes(game?.buildStatus)) && game?.buildJobId ? (
                       <Link
                         to={`/build-log/${game?.buildJobId}`}
-                          onClick={onClose}
                         className="px-4 py-2.5 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white font-medium rounded-lg transition-colors duration-200 text-sm inline-flex items-center gap-1.5"
                       >
                         🔨 View Build Log
@@ -635,8 +707,50 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
 
                 {isAdmin && (
                   <>
-                    <BuildStatusSection game={game} compression={compression} onClose={onClose} />
+                    <BuildStatusSection game={game} compression={compression} onClose={onClose} onRefresh={refetchGame} onRebuild={handleBuild} />
                     <LaunchModeSelect game={game} saving={modeSaving} onChange={handleLaunchModeChange} />
+                    {buildNotice && (
+                      <div className="mb-3 rounded-md bg-blue-500/10 border border-blue-500/30 px-3 py-2 text-xs text-blue-700 dark:text-blue-300" data-testid="candidate-queued-notice">
+                        {buildNotice}
+                      </div>
+                    )}
+                    {modeArtifactPrompt && hasPresentWebArtifact(game) && (
+                      <div
+                        className="mb-5 -mt-3 rounded-lg border border-blue-500/30 bg-blue-500/5 px-4 py-3 flex flex-wrap items-center gap-2"
+                        data-testid="mode-switch-artifact-prompt"
+                      >
+                        <p className="w-full m-0 text-xs text-gray-700 dark:text-gray-200">
+                          Active web build files are still on disk. Gallery now uses <strong>{modeArtifactPrompt === 'native' ? 'Native' : 'Unplayable'}</strong> — what should happen to the active files? Any other builds in Build Status stay on disk either way.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => handleModeArtifactChoice('keep')}
+                          disabled={artifactActionBusy}
+                          data-testid="mode-prompt-keep"
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-100 hover:bg-gray-300 dark:hover:bg-gray-600 disabled:opacity-50"
+                        >
+                          Keep web files
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleModeArtifactChoice('remove')}
+                          disabled={artifactActionBusy}
+                          data-testid="mode-prompt-remove"
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg bg-red-600 hover:bg-red-500 text-white disabled:opacity-50"
+                        >
+                          Remove web files
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleModeArtifactChoice('abandon')}
+                          disabled={artifactActionBusy}
+                          data-testid="mode-prompt-abandon"
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50"
+                        >
+                          Mark abandoned
+                        </button>
+                      </div>
+                    )}
                     {modeError && (
                       <p className="mb-4 text-xs text-red-600 dark:text-red-400" data-testid="launch-mode-error">{modeError}</p>
                     )}
@@ -884,22 +998,93 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
             <p className="text-sm text-gray-600 dark:text-gray-300 mb-4">
               Choose how to build <strong>{title}</strong> for the web.
             </p>
-            <CompressionOptions gameId={gameId} onChange={setBuildOptions} />
+            <CompressionOptions gameId={gameId} onChange={handleCompressionChange} />
             <GameSdkStatus gameId={gameId} />
+            <div className="mb-4 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3 space-y-2 text-left" data-testid="build-slot-options">
+              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-200" htmlFor="build-slot-select">Build destination</label>
+              <select
+                id="build-slot-select"
+                data-testid="build-slot-select"
+                value={buildOptions.slot || 'auto'}
+                onChange={(e) => setBuildOptions(prev => ({ ...prev, slot: e.target.value }))}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
+              >
+                <option value="auto">Auto (candidate when SDK target or patch choice differs from active)</option>
+                <option value="active">Active web build (replaces current published web build)</option>
+                <option value="candidate">Candidate slot (test alongside active without replacing it)</option>
+              </select>
+              <label className="block pt-1 text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-label-input">Build label <span className="font-normal text-gray-500">(optional — kept with build record)</span></label>
+              <input
+                id="build-label-input"
+                type="text"
+                maxLength={120}
+                value={buildLabel}
+                onChange={(e) => setBuildLabel(e.target.value)}
+                placeholder="e.g. 8.5.2 baseline, no patches"
+                data-testid="build-label-input"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white placeholder-gray-400"
+              />
+              {Array.isArray(game?.failedBuilds) && game.failedBuilds.length > 0 && (
+                <div data-testid="build-options-failed-history" className="mt-2 rounded-md bg-amber-500/10 border border-amber-500/25 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200 space-y-1">
+                  <p className="m-0 font-semibold">This game has {game.failedBuilds.length} failed build attempt{game.failedBuilds.length === 1 ? '' : 's'} — check what already failed before repeating an SDK target:</p>
+                  <ul className="m-0 p-0 list-none space-y-0.5">
+                    {game.failedBuilds.slice(0, 3).map(f => (
+                      <li key={f.id} className="flex flex-wrap items-center gap-2">
+                        <span>SDK {f.sdkTarget || 'unknown'}{f.label ? ` (${f.label})` : ''}</span>
+                        <Link to={`/build-log/${f.jobId}`} className="underline hover:text-amber-600 dark:hover:text-amber-100">View log</Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              <label className="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={buildOptions.usePatches !== false}
+                  onChange={(e) => setBuildOptions(prev => ({ ...prev, usePatches: e.target.checked }))}
+                  className="w-3.5 h-3.5 rounded border-gray-400 text-blue-600"
+                />
+                Apply enabled patches to this build
+              </label>
+              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                Active web build: {hasPresentWebArtifact(game) ? `present (${game.builtSdkTarget || 'SDK unknown'})` : `not present (${game?.webArtifactState || 'none'})`}. Candidate builds are promoted reversibly from Build Status.
+              </p>
+            </div>
             <WebPreflight gameId={gameId} />
+            {buildError && (
+              <div role="alert" data-testid="build-options-error" className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 space-y-2">
+                <p className="m-0 font-semibold">Could not start build</p>
+                <p className="m-0 whitespace-pre-wrap break-words">{buildError.message}</p>
+                {buildError.code?.startsWith('PATCH_') && buildOptions.usePatches !== false && (
+                  <button
+                    type="button"
+                    data-testid="build-error-disable-patches"
+                    onClick={() => {
+                      setBuildOptions(prev => ({ ...prev, usePatches: false }));
+                      setBuildError(null);
+                    }}
+                    className="px-2.5 py-1 rounded bg-red-600/20 hover:bg-red-600/30 font-medium text-red-800 dark:text-red-200"
+                  >
+                    Build without patches (uncheck Apply enabled patches)
+                  </button>
+                )}
+              </div>
+            )}
             <div className="flex justify-end gap-3">
               <button
-                onClick={() => setShowBuildOptions(false)}
-                className="px-4 py-2 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white rounded-lg text-sm font-medium transition-colors"
+                onClick={() => { if (!buildSubmitting) { setBuildError(null); setShowBuildOptions(false); } }}
+                disabled={buildSubmitting}
+                className="px-4 py-2 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 onClick={handleConfirmBuild}
-                disabled={!buildOptions.ready}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-semibold transition-colors"
+                disabled={!buildOptions.ready || buildSubmitting || buildTriggered}
+                data-testid="start-build-button"
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-semibold transition-colors disabled:opacity-50"
               >
-                🔨 Start Build
+                {buildSubmitting ? 'Queueing…' : '🔨 Start Build'}
               </button>
             </div>
           </div>
@@ -907,7 +1092,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       )}
 
       {/* Metadata edit modal */}
-      {showPatches && isAdmin && game && <PatchManagerModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowPatches(false)} onChanged={async () => { setGame(await api.get(`/library/${gameId}`)); window.dispatchEvent(new Event('vnm:library-refresh')); }} onBuild={handleBuild} hasBuild={Boolean(game.webBuildPath)} />}
+      {showPatches && isAdmin && game && <PatchManagerModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowPatches(false)} onChanged={async () => { setGame(await api.get(`/library/${gameId}`)); window.dispatchEvent(new Event('vnm:library-refresh')); }} onBuild={handleBuild} hasBuild={hasPresentWebArtifact(game)} />}
       {showSaveHistory && game && !nativeOnly && <SaveHistoryModal gameId={gameId} title={game.vndbTitle || game.extractedTitle} onClose={() => setShowSaveHistory(false)} onPlay={handlePlay} />}
       {showNativeLaunch && game && (
         <NativeLaunchModal

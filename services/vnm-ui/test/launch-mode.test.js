@@ -97,6 +97,7 @@ test('Manager GameDetailModal has admin-only mode selector, dual test buttons, a
   assert.match(modal, /data-testid="modal-production-mode-badge"/);
   assert.match(modal, /<BuildStatusSection game=\{game\} compression=\{compression\}/);
   assert.match(modal, /\{isAdmin && \(\s*<>\s*<BuildStatusSection/);
+  assert.doesNotMatch(modal, /setGame\(updated\)/, 'bare PATCH/DELETE responses must never overwrite enriched game with candidates/activeBuildJob');
 });
 
 test('Manager card status mark uses committed blue/green/yellow/red production colors and avoids cover overlays', () => {
@@ -135,10 +136,24 @@ test('Manager card status mark uses committed blue/green/yellow/red production c
   const bsec = source('src/components/BuildStatusSection.jsx');
   assert.match(bsec, /data-testid="build-status-section"/);
   assert.match(bsec, /game\.builtAt/);
-  assert.match(bsec, /bd\?\.jobStartedAt/);
+  assert.match(bsec, /activeJob\.startedAt/);
   assert.match(bsec, /builtSdkTarget/);
   assert.match(bsec, /compressionText/);
   assert.match(bsec, /bd\?\.error/);
+  assert.match(bsec, /data-testid="active-web-artifact-state"/);
+  assert.match(bsec, /data-testid="active-web-artifact-size"/);
+  assert.match(bsec, /candidate-test-play/);
+  assert.match(bsec, /candidate-promote/);
+  assert.match(bsec, /candidate-verdict-select/);
+  assert.match(bsec, /web-build-zip/);
+  assert.match(bsec, /build-artifacts/);
+});
+
+test('UI lifecycle helpers treat deleted/abandoned artifacts and prebuilt ZIPs distinctly from buildStatus', () => {
+  assert.equal(effectiveLaunchMode({ launchMode: 'auto', buildStatus: 'built', webArtifactState: 'deleted', builtSdkTarget: '8.5.2' }), 'untested');
+  assert.equal(effectiveLaunchMode({ launchMode: 'auto', buildStatus: 'stale', webArtifactState: 'present', builtSdkTarget: '8.5.2' }), 'web');
+  assert.equal(effectiveLaunchMode({ launchMode: 'auto', buildStatus: 'built', buildSource: 'prebuilt-zip', webArtifactState: 'present', builtSdkTarget: '8.5.2' }), 'untested');
+  assert.equal(galleryPlayMode({ launchMode: 'web', buildStatus: 'built', webArtifactState: 'abandoned' }), null);
 });
 
 test('Gallery UI filters by production eligibility, uses Play/Resume with direct preset launch, no mode editor or NativeLaunchModal', () => {

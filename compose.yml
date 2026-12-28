@@ -32,6 +32,7 @@ services:
       - ${VNM_ROOT}/covers:/covers
       - ${VNM_ROOT}/screenshots:/screenshots
       - ${VNM_ROOT}/web-builds:/web-builds:rw
+      - ${VNM_ROOT}/patches:/patches-store:rw
     environment:
       PUID: ${PUID}
       PGID: ${PGID}
@@ -40,6 +41,7 @@ services:
       COVERS_PATH: /covers
       SCREENSHOTS_PATH: /screenshots
       WEB_BUILDS_PATH: /web-builds
+      PATCH_STORAGE_PATH: /patches-store
       VNDB_API_BASE: ${VNDB_API_BASE}
       VNDB_RATE_DELAY_MS: ${VNDB_RATE_DELAY_MS}
       VNDB_MATCH_THRESHOLD: ${VNDB_MATCH_THRESHOLD}
@@ -86,6 +88,7 @@ services:
       - ${VNM_ROOT}/renpy-sdk:/renpy-sdk:rw
       - ${VNM_ROOT}/web-builds:/web-builds
       - ${VNM_ROOT}/data/logs:/data/logs
+      - ${VNM_ROOT}/patches:/patches-store:ro
     environment:
       # Builder runs as root to execute Ren'Py SDK scripts which may have restricted permissions
       PUID: "0"
@@ -94,6 +97,7 @@ services:
       RENPY_SDK_VERSION: ${RENPY_SDK_VERSION:-8.5.2}
       GAMES_PATH: /games
       WEB_BUILDS_PATH: /web-builds
+      PATCH_STORAGE_PATH: /patches-store
       API_URL: http://vnm-api:3001
       BUILD_CONCURRENCY: ${BUILD_CONCURRENCY}
       COMPRESS_JPEG_QUALITY: ${COMPRESS_JPEG_QUALITY:-80}

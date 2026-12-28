@@ -4,6 +4,7 @@ import api from '../hooks/useApi';
 import ImportDialog from './ImportDialog';
 import ImportFileDropzone from './ImportFileDropzone';
 import { uploadGameArchive } from '../utils/resumableImport';
+import { buildFolderSelection, collectDataTransferFiles, uploadFolderToServer } from '../utils/folderUpload';
 import { stageLabels } from '../utils/jobLog';
 
 /**
@@ -33,6 +34,8 @@ function formatFileSize(bytes) {
 export default function ImportGameModal({ open, onClose, onImported, resumeUploadId = null }) {
   const [tab, setTab] = useState('file'); // 'file' | 'url'
   const [file, setFile] = useState(null);
+  const [folderSel, setFolderSel] = useState(null);
+  const [folderProgressLabel, setFolderProgressLabel] = useState('');
   const [url, setUrl] = useState('');
   const [phase, setPhase] = useState('idle'); // idle | uploading | paused | downloading | extracting | success | error
   const [progress, setProgress] = useState(0);
@@ -64,6 +67,8 @@ export default function ImportGameModal({ open, onClose, onImported, resumeUploa
   useEffect(() => {
     if (open) {
       setFile(null);
+      setFolderSel(null);
+      setFolderProgressLabel('');
       setUrl('');
       setPhase('idle');
       setProgress(0);
@@ -185,6 +190,63 @@ export default function ImportGameModal({ open, onClose, onImported, resumeUploa
     } finally { if (uploadAbortRef.current === controller) uploadAbortRef.current = null; }
   }, [file, isProcessing, selectedResumeId]);
 
+  // ── Unpacked folder handlers ───────────────────────
+  const folderInputRef = useRef(null);
+
+  const handleFolderList = useCallback((raw) => {
+    const sel = buildFolderSelection(raw);
+    if (!sel.entries.length) { setErrorMsg('No files found in that folder.'); return; }
+    setFolderSel(sel);
+    setFolderProgressLabel('');
+    setErrorMsg('');
+  }, []);
+
+  const handleFolderDrop = useCallback(async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      const items = await collectDataTransferFiles(e.dataTransfer);
+      const sel = buildFolderSelection(items);
+      if (!sel.entries.length) { setErrorMsg('Drop an unpacked game folder containing files.'); return; }
+      setFolderSel(sel);
+      setFolderProgressLabel('');
+      setErrorMsg('');
+    } catch (err) {
+      setErrorMsg(err.message || 'Could not read dropped folder.');
+    }
+  }, []);
+
+  const handleFolderUpload = useCallback(async () => {
+    if (!folderSel || isProcessing) return;
+    const generation = ++generationRef.current;
+    const controller = new AbortController(); uploadAbortRef.current = controller;
+    const token = crypto.randomUUID();
+    setPhase('uploading'); setProgress(0); setErrorMsg('');
+    setFolderProgressLabel(`0 of ${folderSel.entries.length} files uploaded`);
+    try {
+      const result = await uploadFolderToServer({
+        entries: folderSel.entries,
+        rootName: folderSel.rootName,
+        uploadId: token,
+        signal: controller.signal,
+        onProgress: (p) => {
+          if (generation !== generationRef.current || !openRef.current) return;
+          setProgress(p.progress);
+          setFolderProgressLabel(`${p.sentFiles} of ${p.totalFiles} files uploaded`);
+        },
+      });
+      if (generation !== generationRef.current || !openRef.current) return;
+      setJobId(result.jobId); setJobStage('inspecting'); setPhase('extracting');
+    } catch (error) {
+      if (generation !== generationRef.current || !openRef.current) return;
+      setPhase(error.name === 'AbortError' ? 'idle' : 'error');
+      setErrorMsg(controller.signal.aborted ? '' : (error.message || 'Folder upload failed.'));
+      api.delete(`/library/import-folder/${token}`).catch(() => {});
+    } finally {
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
+    }
+  }, [folderSel, isProcessing]);
+
   // ── URL Download handler ───────────────────────────
   const handleUrlDownload = useCallback(async () => {
     if (!url.trim() || isProcessing) return;
@@ -262,11 +324,11 @@ export default function ImportGameModal({ open, onClose, onImported, resumeUploa
   if (!open) return null;
 
   // Determine which upload action to trigger
-  const handleUploadAction = tab === 'file' ? handleFileUpload : handleUrlDownload;
-  const canSubmit = tab === 'file' ? !!file && (!selectedResumeId || !!resumeTarget) : !!url.trim();
+  const handleUploadAction = tab === 'file' ? handleFileUpload : tab === 'folder' ? handleFolderUpload : handleUrlDownload;
+  const canSubmit = tab === 'file' ? !!file && (!selectedResumeId || !!resumeTarget) : tab === 'folder' ? !!folderSel?.entries?.length : !!url.trim();
 
   return (
-    <ImportDialog title="Import Game" subtitle="Upload an archive or import from URL" onClose={closeImport} busy={isProcessing && !jobId && phase !== 'uploading'}>
+    <ImportDialog title="Import Game" subtitle="Upload an archive, an unpacked folder, or import from URL" onClose={closeImport} busy={isProcessing && !jobId && phase !== 'uploading'}>
         {/* Tab switcher — only visible in idle state */}
         {isIdle && (
           <div className="flex border-b border-gray-200 dark:border-gray-800 mx-6">
@@ -282,7 +344,22 @@ export default function ImportGameModal({ open, onClose, onImported, resumeUploa
                 <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
                 </svg>
-                Upload File
+                Archive File
+              </span>
+            </button>
+            <button
+              onClick={() => { setTab('folder'); setErrorMsg(''); }}
+              className={`flex-1 py-3 text-sm font-medium text-center transition-colors border-b-2 ${
+                tab === 'folder'
+                  ? 'border-emerald-500 text-emerald-600 dark:text-emerald-400'
+                  : 'border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300'
+              }`}
+            >
+              <span className="flex items-center justify-center gap-2" data-testid="import-folder-tab">
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z" />
+                </svg>
+                Unpacked Folder
               </span>
             </button>
             <button
@@ -337,6 +414,46 @@ export default function ImportGameModal({ open, onClose, onImported, resumeUploa
             </div>
           )}
 
+          {/* ── Idle: Folder Tab ── */}
+          {isIdle && tab === 'folder' && (
+            <div className="space-y-4" data-testid="import-folder-panel">
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                {...{ webkitdirectory: '', directory: '' }}
+                className="hidden"
+                data-testid="import-folder-input"
+                onChange={(e) => { if (e.target.files?.length) handleFolderList(e.target.files); e.target.value = ''; }}
+              />
+              {!folderSel ? (
+                <div
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={handleFolderDrop}
+                  onClick={() => folderInputRef.current?.click()}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') folderInputRef.current?.click(); }}
+                  className="cursor-pointer rounded-xl border-2 border-dashed border-gray-300 dark:border-gray-600 hover:border-emerald-500 dark:hover:border-emerald-500 p-8 text-center transition-colors"
+                >
+                  <p className="text-sm font-semibold text-gray-800 dark:text-gray-100 m-0">Drop an unpacked Ren'Py folder here, or click to browse</p>
+                  <p className="mt-2 mb-0 text-xs text-gray-500 dark:text-gray-400">Select a game folder containing game/ (with .rpy, .rpyc or .rpa files). Uploads without zipping first; existing folders are never overwritten.</p>
+                </div>
+              ) : (
+                <div className="p-4 bg-gray-50 dark:bg-gray-800/50 rounded-xl border border-gray-200 dark:border-gray-700 space-y-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-gray-900 dark:text-white break-all m-0">{folderSel.rootName}</p>
+                      <p className="text-xs text-gray-500 dark:text-gray-400 mt-1 mb-0">{folderSel.entries.length.toLocaleString()} files · {formatFileSize(folderSel.totalBytes)}</p>
+                    </div>
+                    <button type="button" onClick={() => { setFolderSel(null); setErrorMsg(''); }} className="text-xs text-red-600 dark:text-red-400 hover:underline">Remove</button>
+                  </div>
+                  <p className="text-[11px] text-gray-500 dark:text-gray-400 m-0">Finalization extracts .rpa archives and registers the game into the library under the same pipeline as archive imports.</p>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* ── Idle: URL Tab ── */}
           {isIdle && tab === 'url' && (
             <div className="space-y-3">
@@ -362,8 +479,8 @@ export default function ImportGameModal({ open, onClose, onImported, resumeUploa
 
           {(phase === 'uploading' || phase === 'paused') && <div className="space-y-4">
             <div className="p-4 bg-gray-50 dark:bg-gray-800/50 rounded-xl border border-gray-200 dark:border-gray-700 space-y-2">
-              <p className="font-medium text-gray-900 dark:text-white break-all">{file?.name || resumeTarget?.name}</p>
-              <p role="status" className="text-sm text-gray-700 dark:text-gray-300">{phase === 'paused' ? 'Upload paused' : ({ connecting: 'Connecting to upload service…', uploading: 'Uploading archive…', retrying: 'Connection interrupted — retrying…', confirming: 'Confirming completed upload…', accepted: 'Upload accepted' }[uploadMetrics?.stage] || 'Preparing upload…')}</p>
+              <p className="font-medium text-gray-900 dark:text-white break-all">{file?.name || (folderSel ? folderSel.rootName : resumeTarget?.name)}</p>
+              <p role="status" className="text-sm text-gray-700 dark:text-gray-300">{tab === 'folder' ? (folderProgressLabel || 'Uploading folder…') : phase === 'paused' ? 'Upload paused' : ({ connecting: 'Connecting to upload service…', uploading: 'Uploading archive…', retrying: 'Connection interrupted — retrying…', confirming: 'Confirming completed upload…', accepted: 'Upload accepted' }[uploadMetrics?.stage] || 'Preparing upload…')}</p>
 
                 <p className="text-xs text-gray-500 dark:text-gray-400">Sent: {formatFileSize(uploadMetrics?.sentBytes || 0)} of {formatFileSize(file?.size || resumeTarget?.size || 0)}</p>
                 <p className="text-xs text-gray-500 dark:text-gray-400">Server confirmed: {formatFileSize(uploadMetrics?.confirmedBytes || 0)} · {formatFileSize(uploadMetrics?.bytesPerSecond || 0)}/s · Elapsed {Math.floor((uploadMetrics?.elapsedMs || 0) / 1000)}s</p>
@@ -485,12 +602,12 @@ export default function ImportGameModal({ open, onClose, onImported, resumeUploa
                 disabled={!canSubmit}
                 className="px-5 py-2 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:bg-gray-300 dark:disabled:bg-gray-700 disabled:text-gray-500 dark:disabled:text-gray-500 disabled:cursor-not-allowed rounded-lg transition-colors duration-200 flex items-center gap-2"
               >
-                {tab === 'file' ? (
+                {tab === 'file' || tab === 'folder' ? (
                   <>
                     <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor">
                       <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
                     </svg>
-                    Upload & Import
+                    {tab === 'folder' ? 'Upload & Import Folder' : 'Upload & Import'}
                   </>
                 ) : (
                   <>

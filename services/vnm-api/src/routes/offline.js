@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
+import { hasPresentWebArtifact, activeWebDirName } from '../services/launchMode.js';
 
 const NAME = '.vnm-offline-manifest.json';
 const inside = (base, target) => target.startsWith(base + path.sep);
@@ -13,8 +14,10 @@ export default async function offlineRoutes(fastify) {
       select: {
         id: true,
         directoryName: true,
+        webBuildDirName: true,
         webBuildPath: true,
         buildStatus: true,
+        webArtifactState: true,
         builtAt: true,
       },
     });
@@ -29,13 +32,13 @@ export default async function offlineRoutes(fastify) {
     const record = await game(id);
     if (
       !record?.webBuildPath ||
-      !['built', 'stale'].includes(record.buildStatus) ||
+      !hasPresentWebArtifact(record) ||
       !record.builtAt
     )
       throw Object.assign(new Error('A completed local build is required'), {
         statusCode: 409,
       });
-    const root = path.resolve(base, record.directoryName);
+    const root = path.resolve(base, activeWebDirName(record));
     if (!inside(base, root))
       throw Object.assign(new Error('Invalid build directory'), {
         statusCode: 400,

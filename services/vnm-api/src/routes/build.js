@@ -1,5 +1,6 @@
 import { prepareGameSdk } from '../services/sdkJobs.js';
 import { validatePatchSnapshot } from '../services/patches.js';
+import { randomUUID } from 'node:crypto';
 
 /**
  * Build management route plugin.
@@ -29,30 +30,63 @@ export default async function buildRoutes(fastify) {
   fastify.post('/build/:gameId', async (request, reply) => {
     const { gameId } = request.params;
     if (!/^[a-f0-9]{32}$/.test(gameId)) return reply.code(400).send({ message: 'Invalid game ID.' });
-    const game = await fastify.prisma.game.findUnique({ where: { id: gameId } });
+    let game = await fastify.prisma.game.findUnique({ where: { id: gameId } });
     if (!game) return reply.code(404).send({ message: 'Game not found.' });
     const compressAssets = request.body?.compressAssets !== false;
     const forceRecompress = request.body?.forceRecompress === true;
+    const usePatches = request.body?.usePatches !== false;
+    const rawLabel = typeof request.body?.buildLabel === 'string' ? request.body.buildLabel.trim() : '';
+    if (rawLabel.length > 120) return reply.code(400).send({ message: 'buildLabel must be 120 characters or fewer.' });
+    const buildLabel = rawLabel || null;
+    const slotRequest = request.body?.slot || 'auto';
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
-    if (['queued', 'building'].includes(game.buildStatus)) return reply.code(409).send({ message: 'Build already in progress.' });
-    const installedPatches = await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } });
+    if (!['auto', 'active', 'candidate'].includes(slotRequest)) return reply.code(400).send({ message: "slot must be auto, active, or candidate." });
+    if (game.sourceMissing) return reply.code(409).send({ code: 'SOURCE_MISSING', message: 'Game source folder is missing on disk. Restore or rescan the source folder before building.' });
+    if (['queued', 'building'].includes(game.buildStatus)) {
+      const activeWorkCount = await fastify.prisma.workJob.count({ where: { gameId, kind: 'build', status: { in: ['queued', 'running'] } } });
+      const activeJobCount = await fastify.prisma.buildJob.count({ where: { gameId, status: { in: ['queued', 'building'] } } });
+      if (activeWorkCount > 0 || activeJobCount > 0) {
+        return reply.code(409).send({ code: 'BUILD_IN_PROGRESS', message: 'A web build for this game is already queued or running. Cancel it from Jobs or wait for it to finish.' });
+      }
+      // Stale denormalized flag from an interrupted job that never wrote back a final
+      // status — repair it instead of permanently rejecting builds with 409.
+      const repaired = await buildFailureStatus(game);
+      game = await fastify.prisma.game.update({ where: { id: gameId }, data: { buildStatus: repaired } });
+    }
+    const installedPatches = usePatches ? await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } }) : [];
     const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
     await validatePatchSnapshot(gameId, patches);
     const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId);
     const sdkJobId = sdkPreparation.job?.id || null;
+    const sdkTarget = sdkPreparation.status.targetRelease || sdkPreparation.status.release || null;
+    const activePresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
+    const activeDirName = game.webBuildDirName || game.directoryName;
+    const sdkDiffers = Boolean(activePresent && sdkTarget && game.builtSdkTarget && sdkTarget !== game.builtSdkTarget);
+    const slot = slotRequest === 'auto' ? ((activePresent && (sdkDiffers || !usePatches)) ? 'candidate' : 'active') : slotRequest;
+    const candidateId = slot === 'candidate' ? randomUUID() : null;
+    const targetSubdir = candidateId ? `.vnm-candidates/${gameId}/${candidateId}` : activeDirName;
+
     const buildJob = await fastify.prisma.$transaction(async tx => {
       const job = await tx.buildJob.create({ data: { gameId } });
-      const claimed = await tx.game.updateMany({ where: { id: gameId, patchRevision: game.patchRevision, buildStatus: { notIn: ['queued', 'building'] } },
-        data: { buildStatus: 'queued', buildJobId: job.id } });
-      if (!claimed.count) throw Object.assign(new Error('Build already in progress.'), { statusCode: 409 });
-      const sdkTarget = sdkPreparation.status.targetRelease || sdkPreparation.status.release || null;
+      if (slot === 'active') {
+        const claimed = await tx.game.updateMany({ where: { id: gameId, buildStatus: { notIn: ['queued', 'building'] } },
+          data: { buildStatus: 'queued', buildJobId: job.id } });
+        if (!claimed.count) throw Object.assign(new Error('A web build for this game is already queued or running.'), { statusCode: 409, code: 'BUILD_IN_PROGRESS' });
+      }
+      const jobInput = { compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, sdkTarget };
+      if (buildLabel) jobInput.buildLabel = buildLabel;
+      if (!usePatches) jobInput.usePatches = false;
+      if (targetSubdir !== game.directoryName) jobInput.targetSubdir = targetSubdir;
+      if (slot !== 'active') jobInput.slot = slot;
+      if (candidateId) jobInput.candidateId = candidateId;
+      if (sdkJobId) jobInput.sdkJobId = sdkJobId;
       await tx.workJob.create({ data: { id: job.id, kind: 'build', ownerId: request.user?.userId, gameId,
-        title: game.vndbTitle || game.extractedTitle, input: JSON.stringify({ compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, sdkTarget, ...(sdkJobId ? { sdkJobId } : {}) }) } });
+        title: game.vndbTitle || game.extractedTitle, input: JSON.stringify(jobInput) } });
       return job;
     });
-    await fastify.jobRunner.log(buildJob.id, '[queued] Build accepted. Preparation continues in the background.');
+    await fastify.jobRunner.log(buildJob.id, slot === 'candidate' ? `[queued] Candidate build accepted (SDK target ${sdkTarget || 'policy'}) — active web build will not be replaced.` : '[queued] Build accepted. Preparation continues in the background.');
     fastify.jobRunner.wake();
-    return reply.code(202).send({ jobId: buildJob.id, status: 'queued', sdkJobId });
+    return reply.code(202).send({ jobId: buildJob.id, status: 'queued', slot, ...(candidateId ? { candidateId } : {}), sdkJobId });
   });
 
   /**

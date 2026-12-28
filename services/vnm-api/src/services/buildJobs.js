@@ -2,8 +2,8 @@ import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export async function buildFailureStatus(game) {
-  if (game?.webBuildPath && game.builtAt) {
-    try { if ((await stat(join(process.env.WEB_BUILDS_PATH || '/web-builds', game.directoryName, 'index.html'))).isFile()) return 'built'; }
+  if (game?.webBuildPath && game.builtAt && game.webArtifactState !== 'deleted' && game.webArtifactState !== 'abandoned') {
+    try { if ((await stat(join(process.env.WEB_BUILDS_PATH || '/web-builds', game.webBuildDirName || game.directoryName, 'index.html'))).isFile()) return 'built'; }
     catch { /* No prior playable output. */ }
   }
   return 'failed';
@@ -13,7 +13,7 @@ export function registerBuildJobs(app) {
   const url = process.env.BUILDER_URL || 'http://vnm-builder:3002';
   app.jobRunner.register('build', async (job, input, context) => {
     const game = await app.prisma.game.findUnique({ where: { id: job.gameId } });
-    if (!game || game.buildJobId !== job.id) throw new Error('Game removed or build superseded.');
+    if (!game || (!input.candidateId && game.buildJobId !== job.id)) throw new Error('Game removed or build superseded.');
     if (input.sdkJobId) {
       const sdkJob = await app.prisma.workJob.findUnique({ where: { id: input.sdkJobId } });
       if (!sdkJob || sdkJob.kind !== 'sdk' || sdkJob.status !== 'done') {
@@ -24,7 +24,7 @@ export function registerBuildJobs(app) {
     await context.log('[queued] Waiting for the build worker.');
     let response;
     try { response = await fetch(`${url}/build`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jobId: job.id, gameId: job.gameId, gamePath: game.directoryPath, compressAssets: Boolean(input.compressAssets), forceRecompress: Boolean(input.forceRecompress), patches: input.patches || [], sdkTarget: input.sdkTarget || null }),
+      body: JSON.stringify({ jobId: job.id, gameId: job.gameId, gamePath: game.directoryPath, compressAssets: Boolean(input.compressAssets), forceRecompress: Boolean(input.forceRecompress), patches: input.patches || [], sdkTarget: input.sdkTarget || null, ...(input.targetSubdir ? { targetSubdir: input.targetSubdir } : {}) }),
       signal: AbortSignal.any([context.signal, AbortSignal.timeout(15000)]) }); }
     catch (error) {
       context.signal.throwIfAborted();

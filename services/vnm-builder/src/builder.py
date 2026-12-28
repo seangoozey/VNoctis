@@ -17,7 +17,7 @@ from compatibility import (
 )
 from save_metadata import prepare_save_metadata, read_save_metadata
 from patches import apply_patches
-from build_storage import create_source_overlay, publish_build, materialize_mutable_files
+from build_storage import create_source_overlay, publish_build, materialize_mutable_files, resolve_target_dir, write_build_marker, directory_size_bytes, ensure_shared_dir
 from published_assets import write_assets
 from lazy_saves import prepare_lazy_saves, publish_lazy_marker
 from progressive import DEFAULT_PROGRESSIVE_RULES
@@ -64,6 +64,7 @@ class RenPyBuilder:
         self.sdk_path = Path(sdk_path)
         self.games_path = Path(games_path)
         self.web_builds_path = Path(web_builds_path)
+        self.patch_storage_path = Path(os.environ.get("PATCH_STORAGE_PATH") or (self.web_builds_path / ".vnm-patches"))
         self.api_url = api_url.rstrip("/")
         self.sdk_version = self._detect_sdk_version()
         self.sdk_manager = RenPySDKManager(self.sdk_path, self.sdk_version)
@@ -288,6 +289,7 @@ class RenPyBuilder:
         force_recompress: bool = False,
         patches: list | None = None,
         sdk_target: str | None = None,
+        target_subdir: str | None = None,
     ):
         """Execute the Ren'Py web build for a game.
 
@@ -307,9 +309,14 @@ class RenPyBuilder:
             Called with each line of build output.
         """
         log_file = self.logs_dir / f"{job_id}.log"
-        dir_name = Path(game_path).name
-        target_dir = self.web_builds_path / dir_name
+        target_dir, target_rel_path = resolve_target_dir(self.web_builds_path, game_path, target_subdir)
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(target_dir.parent)
+        if target_subdir and target_dir.parent.parent != self.web_builds_path:
+            ensure_shared_dir(target_dir.parent.parent)
         staging_dir = self.web_builds_path / ".vnm-staging" / job_id
+        staging_dir.parent.mkdir(parents=True, exist_ok=True)
+        ensure_shared_dir(staging_dir.parent)
         output_dir = staging_dir / "output"
         previous_dir = staging_dir / "previous"
         start_time = time.monotonic()
@@ -359,7 +366,7 @@ class RenPyBuilder:
             if compress_assets:
                 prepared_source = Path(f'/tmp/prepare-{job_id}')
                 await self._prepare_archives(job_id, game_path, prepared_source, _log, log_file)
-                applied = await owned_file_work(apply_patches, prepared_source, self.web_builds_path / ".vnm-patches", game_id, patches or [])
+                applied = await owned_file_work(apply_patches, prepared_source, self.patch_storage_path, game_id, patches or [])
                 for name in applied:
                     await _log(f"[vnm-builder] Applied patch: {name}")
                 try:
@@ -389,7 +396,7 @@ class RenPyBuilder:
             else:
                 await _log("[vnm-builder] Asset compression skipped (user opted out)")
                 await self._prepare_archives(job_id, game_path, overlay_dir, _log, log_file)
-                applied = await owned_file_work(apply_patches, overlay_dir, self.web_builds_path / ".vnm-patches", game_id, patches or [])
+                applied = await owned_file_work(apply_patches, overlay_dir, self.patch_storage_path, game_id, patches or [])
                 for name in applied:
                     await _log(f"[vnm-builder] Applied patch: {name}")
                 build_source = str(overlay_dir)
@@ -514,11 +521,13 @@ class RenPyBuilder:
             # ── Success ─────────────────────────────────────
             reusable = await owned_file_work(write_assets, output_dir, compress_stats)
             await _log(f'[vnm-builder] {reusable} optimized images indexed in the published build; no separate image cache retained.')
+            write_build_marker(output_dir, game_id, job_id, sdk_version, "builder")
             self.publishing_jobs.add(job_id)
             await self._notify_api_status(job_id, "building", stage="publishing")
-            publish_build(output_dir, target_dir, previous_dir)
+            publish_build(output_dir, target_dir, previous_dir, web_builds_root=self.web_builds_path)
+            size_bytes = directory_size_bytes(target_dir)
             elapsed = time.monotonic() - start_time
-            web_build_path = f"/web-builds/{dir_name}"
+            web_build_path = f"/web-builds/{target_rel_path}"
             await _log(
                 f"[vnm-builder] ✅ Web build successful! Output at: {target_dir} "
                 f"({elapsed:.1f}s)"
@@ -529,12 +538,13 @@ class RenPyBuilder:
                 "done",
                 web_build_path=web_build_path,
                 save_directory=save_directory,
+                size_bytes=size_bytes,
             )
             logger.info(
                 "Build completed job=%s game=%s elapsed=%.1fs",
                 job_id, game_id, elapsed,
             )
-            return {"saveDirectory": save_directory}
+            return {"saveDirectory": save_directory, "webBuildPath": web_build_path, "sizeBytes": size_bytes}
 
         except asyncio.CancelledError:
             await _log("[vnm-builder] Build was cancelled")
@@ -637,6 +647,7 @@ class RenPyBuilder:
         web_build_path: str | None = None,
         save_directory: str | None = None,
         stage: str | None = None,
+        size_bytes: int | None = None,
     ):
         """POST a status update back to vnm-api's internal endpoint."""
         url = f"{self.api_url}/api/v1/internal/build/{job_id}/status"
@@ -649,6 +660,8 @@ class RenPyBuilder:
             payload["webBuildPath"] = web_build_path
         if status == "done":
             payload["saveDirectory"] = save_directory
+            if size_bytes is not None:
+                payload["sizeBytes"] = size_bytes
 
         try:
             async with httpx.AsyncClient(timeout=10) as client:

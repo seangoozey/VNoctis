@@ -43,6 +43,17 @@ model Game {
   sdkTargetRelease  String?                               // Optional per-game exact SDK target override
   launchMode        String         @default("auto")       // auto|web|native|unplayable|untested
   builtSdkTarget    String?                               // SDK release used by the most recent successful build
+  buildSource       String?                               // builder | prebuilt-zip — origin of the active web artifact
+  activeBuildJobId  String?                               // Build job whose output is currently published as active web build
+  webBuildDirName   String?                               // Stable folder name under /web-builds for active web build
+  webArtifactState  String         @default("none")       // none|present|deleted|abandoned
+  webArtifactUpdatedAt DateTime?                          // Last time web artifact state changed
+  webArtifactReason String?                               // Reason for last artifact removal/abandonment
+  webArtifactFreedBytes BigInt?                           // Bytes reclaimed by last artifact removal
+  webBuildLabel     String?                               // Optional admin label for the active web build
+  webBuildNotes     String?                               // Admin notes/limitations for the active web build
+  sourceMissing     Boolean        @default(false)        // Source folder not seen in latest scan (never auto-deletes DB row)
+  sourceLastSeenAt  DateTime?                             // Last scan where source directory was present
   webPreflightJson  String?                               // Last static web preflight report (JSON)
   webPreflightAt    DateTime?                             // Last static web preflight run time
   webLintJson       String?                               // Last target-SDK lint result (JSON)
@@ -192,6 +203,39 @@ model UserFavorite {
   game      Game     @relation(fields: [gameId], references: [id], onDelete: Cascade)
 
   @@id([userId, gameId])
+}
+
+model GameArtifactEvent {
+  id                   String    @id @default(uuid())
+  gameId               String
+  action               String    // removed|abandoned|rebuilt|candidate-built|candidate-promoted|candidate-removed|zip-imported
+  actorUserId          String?
+  bytesFreed           BigInt?
+  previousBuiltAt      DateTime?
+  previousSdkTarget    String?
+  previousPatchRevision Int?
+  reason               String?
+  createdAt            DateTime  @default(now())
+
+  @@index([gameId, createdAt])
+}
+
+model WebBuildCandidate {
+  id          String    @id                         // UUID, also used as folder name
+  gameId      String
+  dirName     String    @unique                     // Path relative to /web-builds (.vnm-candidates/<gameId>/<id>)
+  jobId       String?
+  sdkTarget   String?
+  builtAt     DateTime?
+  sizeBytes   BigInt?
+  verdict     String    @default("untested")        // untested|working|broken
+  label       String?   // Short admin build label (retained even after files removed)
+  notes       String?   // Admin notes/limitations (retained even after files removed)
+  removedAt   DateTime? // Set when build files were deleted but record kept; null while present on disk
+  removedReason String? // Reason files were removed/retired
+  createdAt   DateTime  @default(now())
+
+  @@index([gameId, createdAt])
 }
 
 model BuildJob {
