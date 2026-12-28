@@ -501,8 +501,8 @@ export default async function libraryRoutes(fastify) {
    * already exists on disk at /web-builds/<directoryName>/index.html.
    *
    * This is useful when:
-   *  - A pre-built ZIP was manually extracted into /web-builds/
-   *  - The automatic ZIP import during scan failed or was incomplete
+   *  - A pre-built web build was manually extracted into /web-builds/
+   *  - An explicit ZIP import was not used or did not cover this layout
    *  - The user wants to bypass the normal build process
    *
    * Returns 200 with the updated game on success, or 422 if no valid

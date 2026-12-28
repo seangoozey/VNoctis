@@ -54,7 +54,7 @@ These screenshots show the original interface. Dashboard, Jobs and save backup c
 - **Steam Integration** — Search the Steam catalog by name (games + DLC), link any game to a Steam app ID, and pull cover art (library capsule), description, developer, release date, genres, screenshots, and Metacritic score; locally-cached app list refreshes every 24 hours
 - **Background Imports and Builds** — Accepted imports and builds continue after closing the launcher. An admin Jobs page provides persisted progress, cancellation, retries and retained logs with reconnecting delivery and full downloads. See [background jobs](docs/background-jobs.md) for recovery and deployment details.
 - **Image Compression** — Automatic lossy recompression of JPEG, PNG, and WebP images during web builds using a symlink overlay — original game files are never modified, unchanged optimized images can be reused on rebuilds; size savings depend on the game
-- **Pre-built ZIP Import** — Drop a pre-built web distribution `.zip` into a game directory and the scanner auto-detects, extracts, and marks it as built — no rebuild needed; a **"Mark as Playable"** fallback button lets you bypass the build system entirely for manually extracted web builds
+- **Pre-built ZIP Import** — Explicit **Import prebuilt web ZIP** action in a game's **Build Status** panel validates and atomically swaps in an externally built web distribution without rebuilding (or use **Mark as Playable** for manually extracted files already in `/web-builds`)
 - **Game Import via UI** — Upload a `.zip`, `.tar.bz2`, or `.rar` game archive or paste a remote URL — with resumable file uploads, confirmed-byte progress, drag-and-drop, and automatic extraction into the games directory
 - **Save Sync and History** — Per-user/per-game progress, offline recovery, retained save versions and restore controls; see [save synchronization](docs/save-sync.md).
 - **Save Backups** — Reimportable VNoctis snapshot ZIPs, personal bulk backups and reviewed administrator migrations across users, including games not yet installed.
@@ -282,6 +282,7 @@ permission/resource overrides in both invocations.
 |---|---|---|
 | `BUILD_CONCURRENCY` | `1` | Maximum concurrent Ren'Py web builds |
 | `RENPY_SDK_VERSION` | `8.5.2` | Ren'Py SDK version — the builder auto-downloads the SDK + web platform on first start if they are not present in `RENPY_SDK_PATH` |
+| `VNM_AUTO_DISCOVER_SOURCE_FOLDERS` | `true` | When `true`, scanner auto-adopts Ren'Py folders manually placed in `/games`. Set `false` so only **Import Game** registers new games (existing games' `sourceMissing` status still updates) |
 
 ### Native Streaming (optional)
 
@@ -451,6 +452,21 @@ The relative-path transfer preserves subfolder structure without requiring you t
 
 > URL downloads happen server-side. Jobs show byte progress when the remote server supplies a size, plus the current stage and retained log. URL imports infer the archive format from the URL filename; unrecognised extensions default to `.zip`. Failed/cancelled processing can be retried from Jobs while its staged input remains available. See [background jobs](docs/background-jobs.md) for restart and cleanup behavior.
 
+### Manually placing files on the host (filesystem / SMB share)
+
+VNoctis does not require you to copy files directly into Docker volumes, but it tolerates and preserves host-side placements. Exact behavior differs by folder:
+
+- **Dropping an unpacked game source folder into `/games` (host or SMB share): works today (by default).**
+  - On API startup, manual **Rescan**, or a directory-watcher event after a **12-second** quiet debounce, the scanner adopts any non-`.vnm-*` subdirectory of `/games` that looks like a Ren'Py project (`game/` with `.rpy`, `.rpyc`, or `.rpa` files) and adds it to Manager automatically. Non-Ren'Py folders and `.vnm-*` system folders are skipped and left untouched.
+  - Unlike **Import Game** (UI), manual drops **bypass** the import pipeline's `.rpa` unpack policy, permission normalization, and metadata lookup — the game is registered with its folder title (or `options.rpy` title) as-is. Once on disk, builds run through the normal builder overlay and Native play runs directly from source.
+  - Because the folder name and hash-derived `Game.id` are now reserved, a later **Import Game** for the same folder name returns `409 FOLDER_EXISTS` (never overwrites). To replace or re-import cleanly, use Manager **Delete** first or import under a distinct folder name.
+  - Removing or disconnecting a source folder **never deletes** its `Game` row, patch records, saves, or build logs — it is marked `sourceMissing: true` and its record is restored (`sourceMissing: false`) automatically when the folder reappears. Only explicit admin **Delete** removes a game record.
+  - **Disabling share auto-adoption:** set `VNM_AUTO_DISCOVER_SOURCE_FOLDERS=false` to make scans update existing registered games (`sourceMissing`/`sourceLastSeenAt`) only — new folders placed in `/games` are ignored and games can only enter via **Import Game** (archive, Unpacked Folder, or URL). Default is `true` (current behavior).
+- **Dropping pre-built web files or `.zip` files into `/web-builds`: does NOT register or play anything on its own.**
+  - The scanner **never** auto-imports `.zip` files and never adopts folders from `/web-builds` as playable builds.
+  - To use manual files on the host, extract the web build into `/web-builds/<game folder>/` (folder name matching the game's `webBuildDirName` / directory name) and click **Mark as Playable** in Manager — this verifies `index.html`, writes a `.vnm-build.json` marker, and sets `webArtifactState: 'present'`. Alternatively, prefer **Import prebuilt web ZIP** in Build Status.
+  - Orphan cleanup only removes *unreferenced* build folders that carry a `.vnm-build.json` marker. Unmarked unknown directories are preserved and listed via the admin unmanaged-build-entries API, removable only by explicit admin cleanup.
+
 ### Archive Structure Handling
 
 The import handles two common archive layouts:
@@ -526,7 +542,7 @@ If you have already built a game's web distribution on another machine (or don't
 ### Method 1: Explicit Web ZIP Import (Recommended)
 
 1. **Build the game** on another machine using Ren'Py's **Build Distributions → Web** option.
-2. In Manager, open the game's card to open `GameDetailModal` and find **Build & web artifacts**.
+2. In Manager, open the game's card to open `GameDetailModal` and find the **Build Status** (`Web builds on disk`) section.
 3. Click **Import prebuilt web ZIP** and choose the `.zip` file.
 4. The server uploads to staging and validates **before** touching your current active build:
    - Path safety: no absolute paths, `..` traversal, backslashes, symlinks, or encrypted entries.
@@ -539,7 +555,7 @@ Because prebuilt ZIPs did not pass through VNoctis's tracked SDK builder pipelin
 
 ### Method 2: Manual Extraction + Mark as Playable
 
-If the automatic ZIP import fails (e.g., very large archives, nested ZIP structures, or non-standard layouts), you can manually extract the web build and tell VNoctis Manager it's ready:
+If you prefer to place pre-built web files on the server directly rather than uploading a ZIP through the browser (e.g., very large pre-built trees or files already on the host), you can manually extract them and tell VNoctis Manager they're ready:
 
 1. **Extract the web build** directly into the web-builds volume on the host:
    ```

@@ -69,6 +69,11 @@ export async function isRenpyProject(dirPath) {
  * @param {import('@prisma/client').PrismaClient} prisma - Prisma client instance.
  * @param {import('pino').Logger} [logger] - Optional logger.
  */
+export function isAutoDiscoverEnabled() {
+  const raw = String(process.env.VNM_AUTO_DISCOVER_SOURCE_FOLDERS ?? 'true').trim().toLowerCase();
+  return !['false', '0', 'no', 'off'].includes(raw);
+}
+
 export async function scanGamesDirectory(gamesPath, prisma, logger) {
   const log = logger || console;
   const webBuildsPath = process.env.WEB_BUILDS_PATH || '/web-builds';
@@ -113,6 +118,10 @@ export async function scanGamesDirectory(gamesPath, prisma, logger) {
       });
       log.info?.({ id, title: extractedTitle }, 'Updated existing game');
     } else {
+      if (!isAutoDiscoverEnabled()) {
+        log.info?.({ dir: entry.name }, 'Skipping unregistered folder in /games (VNM_AUTO_DISCOVER_SOURCE_FOLDERS=false) — import via Import Game to register');
+        continue;
+      }
       await prisma.game.create({
         data: {
           id,
