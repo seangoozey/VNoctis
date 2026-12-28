@@ -137,3 +137,56 @@ test('scanner marks sourceMissing without deleting rows, detects .rpa-only games
   assert.equal(missing.skipped, true);
   assert.equal(await prisma.game.count(), 2);
 });
+
+test('VNM_AUTO_DISCOVER_SOURCE_FOLDERS gates new folder adoption while still tracking existing games missing/present state', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'vnm-scanner-autodisc-'));
+  const database = new DatabaseSync(join(root, 'test.db'));
+  for (const name of readdirSync('prisma/migrations').sort()) {
+    if (name !== 'migration_lock.toml') database.exec(readFileSync(join('prisma/migrations', name, 'migration.sql'), 'utf8'));
+  }
+  database.exec('ALTER TABLE Game ADD COLUMN publishStatus TEXT NOT NULL DEFAULT "not_published"; ALTER TABLE Game ADD COLUMN publishedAt DATETIME; ALTER TABLE Game ADD COLUMN publishedVersion TEXT;');
+  database.close();
+
+  const prisma = new PrismaClient({ datasources: { db: { url: `file:${join(root, 'test.db').replaceAll('\\', '/')}` } } });
+  const prevStorage = process.env.WEB_BUILDS_PATH;
+  const prevDiscover = process.env.VNM_AUTO_DISCOVER_SOURCE_FOLDERS;
+  const games = join(root, 'games'), builds = join(root, 'web-builds');
+  await mkdir(games, { recursive: true });
+  await mkdir(builds, { recursive: true });
+  process.env.WEB_BUILDS_PATH = builds;
+  t.after(async () => {
+    if (prevStorage === undefined) delete process.env.WEB_BUILDS_PATH; else process.env.WEB_BUILDS_PATH = prevStorage;
+    if (prevDiscover === undefined) delete process.env.VNM_AUTO_DISCOVER_SOURCE_FOLDERS; else process.env.VNM_AUTO_DISCOVER_SOURCE_FOLDERS = prevDiscover;
+    await prisma.$disconnect();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function makeGameFolder(name) {
+    const dir = join(games, name);
+    await mkdir(join(dir, 'game'), { recursive: true });
+    await writeFile(join(dir, 'game', 'script.rpy'), 'label start:\n    return\n');
+    return dir;
+  }
+
+  // 1. Default (unset): manual drop is auto-adopted.
+  delete process.env.VNM_AUTO_DISCOVER_SOURCE_FOLDERS;
+  await makeGameFolder('DefaultDrop');
+  await scanGamesDirectory(games, prisma, { info: () => {}, warn: () => {} });
+  assert.equal(await prisma.game.count({ where: { directoryName: 'DefaultDrop' } }), 1);
+
+  // 2. Flag false: manual drop NOT adopted, while existing registered game missing/present state still tracks.
+  process.env.VNM_AUTO_DISCOVER_SOURCE_FOLDERS = 'false';
+  await makeGameFolder('StrictDrop');
+  const defaultDir = join(games, 'DefaultDrop');
+  await rm(defaultDir, { recursive: true, force: true });
+  await scanGamesDirectory(games, prisma, { info: () => {}, warn: () => {} });
+  assert.equal(await prisma.game.count({ where: { directoryName: 'StrictDrop' } }), 0, 'unregistered folder not created when flag is false');
+  const existingGame = await prisma.game.findFirst({ where: { directoryName: 'DefaultDrop' } });
+  assert.ok(existingGame, 'existing DB row never deleted');
+  assert.equal(existingGame.sourceMissing, true, 'missing existing game still marked sourceMissing');
+
+  await makeGameFolder('DefaultDrop');
+  await scanGamesDirectory(games, prisma, { info: () => {}, warn: () => {} });
+  const restored = await prisma.game.findUnique({ where: { id: existingGame.id } });
+  assert.equal(restored.sourceMissing, false, 'reappearing registered game marked present even with auto-discover off');
+});
