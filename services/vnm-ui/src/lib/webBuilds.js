@@ -22,6 +22,8 @@ export function collectWebBuilds(game) {
       source: game.buildSource || 'builder',
       webBuildPath: game.webBuildPath || (dir ? `/web-builds/${dir}` : ''),
       verdict: null,
+      label: game.webBuildLabel || null,
+      notes: game.webBuildNotes || null,
     });
   }
   const others = Array.isArray(game?.candidates) ? game.candidates : [];
@@ -39,6 +41,8 @@ export function collectWebBuilds(game) {
       source: 'builder',
       webBuildPath: c.webBuildPath,
       verdict: c.verdict || 'untested',
+      label: c.label || null,
+      notes: c.notes || null,
     });
   }
   return list;

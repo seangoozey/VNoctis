@@ -41,6 +41,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [buildSubmitting, setBuildSubmitting] = useState(false);
   const buildSubmittingRef = useRef(false); // synchronous re-entrancy lock (state updates lag a same-tick double-click)
   const [buildError, setBuildError] = useState(null); // { message, code } — inline in Build Options, never modal load error
+  const [buildLabel, setBuildLabel] = useState(''); // optional short label snapshotted onto the resulting build record
   useEffect(() => {
     if (!['queued', 'building'].includes(game?.buildStatus)) return;
     let active = true, timer;
@@ -276,8 +277,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
           forceRecompress: buildOptions.forceRecompress,
           slot,
           usePatches: buildOptions.usePatches !== false,
+          ...(buildLabel.trim() ? { buildLabel: buildLabel.trim() } : {}),
         });
         // Close Build Options only after the server accepted the job (202).
+        setBuildLabel('');
         setShowBuildOptions(false);
         if (result.slot === 'candidate') {
           // Candidate builds never touch active buildStatus.
@@ -293,7 +296,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
         buildSubmittingRef.current = false;
         setBuildSubmitting(false);
     }
-  }, [gameId, buildTriggered, buildOptions, refetchGame]);
+  }, [gameId, buildTriggered, buildOptions, buildLabel, refetchGame]);
 
   const handleModeArtifactChoice = useCallback(async (choice) => {
     if (artifactActionBusy) return;
@@ -1010,6 +1013,17 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 <option value="active">Active web build (replaces current published web build)</option>
                 <option value="candidate">Candidate slot (test alongside active without replacing it)</option>
               </select>
+              <label className="block pt-1 text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-label-input">Build label <span className="font-normal text-gray-500">(optional — kept with build record)</span></label>
+              <input
+                id="build-label-input"
+                type="text"
+                maxLength={120}
+                value={buildLabel}
+                onChange={(e) => setBuildLabel(e.target.value)}
+                placeholder="e.g. 8.5.2 baseline, no patches"
+                data-testid="build-label-input"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white placeholder-gray-400"
+              />
               <label className="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
                 <input
                   type="checkbox"

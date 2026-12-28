@@ -50,6 +50,8 @@ model Game {
   webArtifactUpdatedAt DateTime?                          // Last time web artifact state changed
   webArtifactReason String?                               // Reason for last artifact removal/abandonment
   webArtifactFreedBytes BigInt?                           // Bytes reclaimed by last artifact removal
+  webBuildLabel     String?                               // Optional admin label for the active web build
+  webBuildNotes     String?                               // Admin notes/limitations for the active web build
   sourceMissing     Boolean        @default(false)        // Source folder not seen in latest scan (never auto-deletes DB row)
   sourceLastSeenAt  DateTime?                             // Last scan where source directory was present
   webPreflightJson  String?                               // Last static web preflight report (JSON)
@@ -227,6 +229,10 @@ model WebBuildCandidate {
   builtAt     DateTime?
   sizeBytes   BigInt?
   verdict     String    @default("untested")        // untested|working|broken
+  label       String?   // Short admin build label (retained even after files removed)
+  notes       String?   // Admin notes/limitations (retained even after files removed)
+  removedAt   DateTime? // Set when build files were deleted but record kept; null while present on disk
+  removedReason String? // Reason files were removed/retired
   createdAt   DateTime  @default(now())
 
   @@index([gameId, createdAt])

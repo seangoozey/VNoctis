@@ -35,6 +35,9 @@ export default async function buildRoutes(fastify) {
     const compressAssets = request.body?.compressAssets !== false;
     const forceRecompress = request.body?.forceRecompress === true;
     const usePatches = request.body?.usePatches !== false;
+    const rawLabel = typeof request.body?.buildLabel === 'string' ? request.body.buildLabel.trim() : '';
+    if (rawLabel.length > 120) return reply.code(400).send({ message: 'buildLabel must be 120 characters or fewer.' });
+    const buildLabel = rawLabel || null;
     const slotRequest = request.body?.slot || 'auto';
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
     if (!['auto', 'active', 'candidate'].includes(slotRequest)) return reply.code(400).send({ message: "slot must be auto, active, or candidate." });
@@ -71,6 +74,7 @@ export default async function buildRoutes(fastify) {
         if (!claimed.count) throw Object.assign(new Error('A web build for this game is already queued or running.'), { statusCode: 409, code: 'BUILD_IN_PROGRESS' });
       }
       const jobInput = { compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, sdkTarget };
+      if (buildLabel) jobInput.buildLabel = buildLabel;
       if (!usePatches) jobInput.usePatches = false;
       if (targetSubdir !== game.directoryName) jobInput.targetSubdir = targetSubdir;
       if (slot !== 'active') jobInput.slot = slot;

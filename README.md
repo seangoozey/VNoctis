@@ -596,8 +596,16 @@ SDK experiments and patch tests do not need to overwrite a working web build:
 
 ### Build log viewer
 
-- Logs are fetched incrementally from byte offset `0` and retained in browser memory up to **100,000 lines** (previously 5,000), with a persistent toolbar showing how many entries/lines are in view and a **Show all entries** toggle when more than 5,000 rendered entries exist.
-- Runs of 3+ consecutive `Writing the web zip package. - N of M` lines are automatically grouped into a **collapsed `<details>` summary** by default (showing progress range and original line numbers), keeping a 8,500-line packaging stream from burying the rest of the build. Individual groups can be clicked to expand, or all expanded via **Expand progress groups**. **Download full log** always downloads the complete unmodified server log file.
+- **Fast, non-replaying load for finished logs:** logs are retained in browser memory up to **500,000 lines**. During initial catch-up `useBuildLog` fetches up to **8 MiB per request** (`GET /jobs/:id/log?offset=…&maxBytes=…`, server caps `maxBytes` at 8 MiB and defaults to 64 KiB for normal pollers) back-to-back with no inter-page sleep and commits to React state **once** after catching up. A finished log renders all at once instead of trickling in for minutes and pretending to compile live; `Live` indicator only applies to non-terminal jobs. Once a terminal job is fully read, polling stops entirely.
+- **Collapsed spam groups (lazily mounted):** runs of 3+ consecutive spam lines collapse into `<details>` summaries — web zip `Writing the web zip package. - N of M`, `Creating package…` runs, `[compressor] N/M (P%)` progress ticks, and generic numbered `N of M` lines. Non-spam lines (errors, compressor summary lines, stage markers) break groups and stay visible. **Group rows are only mounted into the DOM while expanded**, so a 20,000-line group costs one `<summary>` node. Individual groups expand on click or all via **Expand progress groups**.
+- **Pinned header & full log:** the page uses a fixed `h-screen` flex layout with a `sticky top-0` header so the Back button, filter, and **Download full log** stay pinned while scrolling a long log. The default view shows the latest 5,000 rendered items with a **Show all entries** toggle when more exist. Original 1-based line numbers are preserved across grouping and filtering. **Download full log** always downloads the complete server log file.
+
+### Build labels, notes, and retained history (lab notebook)
+
+- **Files are deleted; records and evidence are not.** Deleting build files (`Remove files` on a candidate card, or `Remove build files` / `Abandon web build` on the active card) removes the folder from disk but keeps the build's metadata (`WebBuildCandidate` row with `removedAt` and `removedReason` set — not hard-deleted — or `Game` build fields plus a `GameArtifactEvent` with your `reason`), its `jobId` link to the retained build log, its SDK target, built date, label, notes, and verdict.
+- **Build label:** Build Options has an optional **Build label** input sent as `buildLabel` on `POST /build/:gameId`, snapshotted into job input and stored on the resulting `WebBuildCandidate.label` (candidate) or `Game.webBuildLabel` (active). Each card also has a slim inline **Label / notes** editor (`PATCH /library/:gameId/build-meta` with `{ candidateId | null, label, notes }`; label max 120 chars, notes max 4,000 chars) for recording limitations and what was tried.
+- **Promotion carries labels & notes:** promoting a candidate moves its `label`/`notes` onto the active `Game` (`webBuildLabel`/`webBuildNotes`), and moves the previous active build's `label`/`notes` into the candidate slot alongside its swapped build files.
+- **Collapsed Build History drawer:** Build Status ends with a collapsed-by-default `Build history (N)` drawer listing retired candidate builds (`retiredBuilds` from `GET /library/:gameId`, capped at 50, notes still editable) and active-file removal/abandon reasons (`artifactEvents` filtered to `removed`/`abandoned`). Live `candidates` lists (`GET /library/:gameId` and `GET /library/:gameId/candidates`) return only non-removed builds (`removedAt: null`). Promoting a retired candidate is rejected with `409 CANDIDATE_FILES_REMOVED`, and repeated `DELETE` on an already-retired candidate is an idempotent no-op that never deletes the record.
 
 ### Library scanner & watcher hardening
 
@@ -928,7 +936,8 @@ are documented in the linked feature guides and route implementations.
 | `GET` | `/library/:gameId/candidates/:candidateId` | admin | Candidate metadata (used by admin `Test Play` in Player) |
 | `POST` | `/library/:gameId/candidates/:candidateId/verdict` | admin | Set candidate `verdict` to `untested`, `working`, or `broken` |
 | `POST` | `/library/:gameId/candidates/:candidateId/promote` | admin | Reversibly swap candidate into active web build slot |
-| `DELETE` | `/library/:gameId/candidates/:candidateId` | admin | Delete candidate folder and record |
+| `PATCH` | `/library/:gameId/build-meta` | admin | Update `label`/`notes` on active web build (`candidateId: null`) or a candidate (including retired ones) |
+| `DELETE` | `/library/:gameId/candidates/:candidateId` | admin | Delete candidate files from disk and retire record (`removedAt`, `removedReason` from optional `reason`); record, verdict, notes, and `jobId` kept |
 | `GET` | `/library/unmanaged-build-entries` | admin | List unmarked, unreferenced entries directly under `/web-builds` |
 | `POST` | `/library/unmanaged-build-entries/cleanup` | admin | Explicitly remove listed unmarked entries by `{ names: [...] }` |
 | `POST` | `/library/import-folder/:uploadId` | admin | Upload a batch of unpacked folder files as multipart parts (`filename` = URL-encoded relative path) |
@@ -952,7 +961,7 @@ are documented in the linked feature guides and route implementations.
 | `GET` | `/metadata/steam/search?q=` | admin | Search Steam metadata |
 | `GET` | `/library/:gameId/compression` | any | Inspect published compression/reuse metadata |
 | `POST` | `/metadata/:gameId/refresh` | admin | Re-fetch VNDB metadata (optional body: `{ "vndbId": "v12345" }` to force-link) |
-| `POST` | `/build/:gameId` | admin | Accept a background build (`compressAssets`, `forceRecompress`, `slot`: `auto`\|`active`\|`candidate`, `usePatches`); returns `202` and `{ jobId, status, slot, candidateId?, sdkJobId }` |
+| `POST` | `/build/:gameId` | admin | Accept a background build (`compressAssets`, `forceRecompress`, `slot`: `auto`\|`active`\|`candidate`, `usePatches`, optional `buildLabel`); returns `202` and `{ jobId, status, slot, candidateId?, sdkJobId }` |
 | `GET` | `/build/:jobId` | any | Get build job status |
 | `GET` | `/build/:jobId/log` | admin | Legacy authenticated SSE build-log stream; current UI uses `/jobs/:id/log` |
 | `DELETE` | `/build/:jobId` | admin | Cancel a queued or in-progress build |

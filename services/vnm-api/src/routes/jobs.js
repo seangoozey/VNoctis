@@ -37,7 +37,9 @@ export default async function jobsRoutes(app) {
       return reply.type('text/plain; charset=utf-8').send(createReadStream(jobLogPath(logs, job.id)));
     }
     const offset = Number(request.query.offset || 0);
-    return { ...await readJobLog(logs, job.id, offset), status: job.status, stage: job.stage, done: terminalJob(job.status) };
+    const reqMax = Number(request.query.maxBytes);
+    const maxBytes = Number.isSafeInteger(reqMax) && reqMax >= 65536 ? Math.min(reqMax, 8 * 1024 * 1024) : 65536;
+    return { ...await readJobLog(logs, job.id, offset, maxBytes), status: job.status, stage: job.stage, done: terminalJob(job.status) };
   });
   app.post('/jobs/:id/cancel', options, async (request, reply) => {
     const job = await lookup(request.params.id);

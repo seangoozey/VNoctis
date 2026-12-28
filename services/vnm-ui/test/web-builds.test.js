@@ -118,3 +118,25 @@ test('Candidate test play interface explicitly warns saves will not carry over o
   const bsec = readFileSync(new URL('../src/components/BuildStatusSection.jsx', import.meta.url), 'utf8');
   assert.match(bsec, /Saves made here do not carry over on promotion/);
 });
+
+test('Build Status exposes label/notes editors, Build History drawer, and Build Options label input', () => {
+  const bsec = readFileSync(new URL('../src/components/BuildStatusSection.jsx', import.meta.url), 'utf8');
+  assert.match(bsec, /function BuildMetaEditor\(/);
+  assert.match(bsec, /data-testid="build-history-drawer"/);
+  assert.match(bsec, /data-testid="retired-build-item"/);
+  assert.match(bsec, /data-testid="build-meta-label-input"/);
+  assert.match(bsec, /data-testid="build-meta-notes-input"/);
+  assert.match(bsec, /\/build-meta/);
+  const modal = readFileSync(new URL('../src/components/GameDetailModal.jsx', import.meta.url), 'utf8');
+  assert.match(modal, /data-testid="build-label-input"/);
+  assert.match(modal, /buildLabel: buildLabel\.trim\(\)/);
+
+  const list = collectWebBuilds({
+    webArtifactState: 'present', builtSdkTarget: '8.5.2', webBuildLabel: 'Active lbl', webBuildNotes: 'Active note',
+    candidates: [{ id: 'c1', sdkTarget: '7.4.11', label: 'Cand lbl', notes: 'Cand note' }],
+  });
+  assert.equal(list[0].label, 'Active lbl');
+  assert.equal(list[0].notes, 'Active note');
+  assert.equal(list[1].label, 'Cand lbl');
+  assert.equal(list[1].notes, 'Cand note');
+});

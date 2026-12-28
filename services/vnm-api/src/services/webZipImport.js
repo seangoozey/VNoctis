@@ -129,6 +129,8 @@ export async function importPrebuiltWebZip(fastify, game, zipPath, { actorUserId
         webArtifactReason: null,
         buildSource: 'prebuilt-zip',
         activeBuildJobId: null,
+        webBuildLabel: null,
+        webBuildNotes: null,
       },
     });
     await recordArtifactEvent(fastify.prisma, {

@@ -79,6 +79,78 @@ function ReasonConfirmDialog({ title, message, reason, onReasonChange, confirmLa
   );
 }
 
+function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', onSaved }) {
+  const [open, setOpen] = useState(false);
+  const [labelDraft, setLabelDraft] = useState(label || '');
+  const [notesDraft, setNotesDraft] = useState(notes || '');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const toggle = () => {
+    setLabelDraft(label || '');
+    setNotesDraft(notes || '');
+    setErr('');
+    setOpen(v => !v);
+  };
+
+  const save = async () => {
+    if (busy) return;
+    setBusy(true);
+    setErr('');
+    try {
+      await api.patch(`/library/${gameId}/build-meta`, { candidateId, label: labelDraft.trim() || null, notes: notesDraft.trim() || null });
+      setOpen(false);
+      await onSaved?.();
+    } catch (e) {
+      setErr(e.message || 'Could not save label or notes.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const preview = label
+    ? `🏷 ${label}${notes ? ` · ${notes.slice(0, 90)}${notes.length > 90 ? '…' : ''}` : ''}`
+    : (notes ? `📝 ${notes.slice(0, 110)}${notes.length > 110 ? '…' : ''}` : '+ Add label / notes');
+
+  return (
+    <div className="mt-1.5 text-xs" data-testid="build-meta-editor">
+      {!open ? (
+        <button type="button" onClick={toggle} data-testid="build-meta-toggle" className="max-w-full truncate text-left text-[11px] text-gray-500 dark:text-gray-400 hover:text-blue-600 dark:hover:text-blue-300">
+          {preview}
+        </button>
+      ) : (
+        <div className="rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-2 space-y-1.5">
+          <input
+            type="text"
+            value={labelDraft}
+            maxLength={120}
+            onChange={(e) => setLabelDraft(e.target.value)}
+            placeholder="Build label (e.g. 7.4.11 baseline, no patches)"
+            data-testid="build-meta-label-input"
+            className="w-full px-2 py-1 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-white placeholder-gray-400"
+          />
+          <textarea
+            rows={2}
+            value={notesDraft}
+            maxLength={4000}
+            onChange={(e) => setNotesDraft(e.target.value)}
+            placeholder="Notes, limitations, why it failed or what was tried… (kept even after build files are removed)"
+            data-testid="build-meta-notes-input"
+            className="w-full px-2 py-1 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-white placeholder-gray-400"
+          />
+          <div className="flex items-center justify-end gap-2">
+            {err && <span className="mr-auto text-[11px] text-red-500">{err}</span>}
+            <button type="button" onClick={() => setOpen(false)} disabled={busy} className="px-2 py-1 text-[11px] text-gray-500 hover:text-gray-800 dark:hover:text-gray-200">Cancel</button>
+            <button type="button" onClick={save} disabled={busy} data-testid="build-meta-save" className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium disabled:opacity-50">
+              {busy ? 'Saving…' : 'Save'}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * Admin web-build manager in GameDetailModal.
  *
@@ -150,7 +222,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
       } else if (dialog.kind === 'promote') {
         await api.post(`/library/${game.id}/candidates/${dialog.build.candidateId}/promote`);
       } else if (dialog.kind === 'destroy-candidate') {
-        await api.delete(`/library/${game.id}/candidates/${dialog.build.candidateId}`);
+        await api.delete(`/library/${game.id}/candidates/${dialog.build.candidateId}`, { reason: reason.trim() || undefined });
       }
       setDialog(null);
       await refreshAll();
@@ -269,6 +341,13 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             {artifactPresent && (
               <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">{compressionText}</p>
             )}
+            <BuildMetaEditor
+              gameId={game.id}
+              candidateId={null}
+              label={game.webBuildLabel || ''}
+              notes={game.webBuildNotes || ''}
+              onSaved={onRefresh}
+            />
           </div>
 
           {/* Job & actions */}
@@ -282,11 +361,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                 >
                   ▶ Play
                 </button>
-                {activeJob?.id && (
-                  <Link to={`/build-log/${activeJob.id}`} className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline px-1.5 py-1.5">
-                    View build log{activeJob.status === 'failed' ? ' (failed job)' : ''}
-                  </Link>
-                )}
+
                 <button
                   type="button"
                   onClick={() => openDialog('remove')}
@@ -305,11 +380,16 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                 </button>
               </>
             )}
+            {activeJob?.id && (
+              <Link to={`/build-log/${activeJob.id}`} data-testid="active-build-log-link" className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline px-1.5 py-1.5">
+                View build log{activeJob.status === 'failed' ? ' (failed job)' : ''}
+              </Link>
+            )}
           </div>
         </div>
 
         {/* Active build's own build job result — never an unrelated older job */}
-        {artifactPresent && activeJob && (
+        {activeJob && (
           <p className="mt-2 mb-0 text-[11px] text-gray-500 dark:text-gray-400">
             Build job for these files: <span className="font-medium text-gray-700 dark:text-gray-300">{activeJob.status}</span>
             {activeJob.completedAt ? ` · finished ${formatDateTime(activeJob.completedAt)}` : ''}
@@ -361,6 +441,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-semibold text-gray-900 dark:text-white">Built with {b.sdkLabel}</span>
+                        {b.label && <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium">{b.label}</span>}
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${v.className}`}>{v.label}</span>
                       </div>
                       <p className="m-0 text-xs text-gray-600 dark:text-gray-300">
@@ -369,6 +450,13 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                         {b.patchRevision != null ? ` · patches rev ${b.patchRevision}` : ''}
                       </p>
                       <p className="m-0 text-[11px] font-mono text-gray-400 dark:text-gray-500 break-all">{b.webBuildPath}</p>
+                      <BuildMetaEditor
+                        gameId={game.id}
+                        candidateId={b.candidateId}
+                        label={b.label || ''}
+                        notes={b.notes || ''}
+                        onSaved={onRefresh}
+                      />
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -409,9 +497,10 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                         type="button"
                         onClick={() => openDialog('destroy-candidate', b)}
                         data-testid="candidate-delete"
+                        title="Deletes build files from disk. Label, verdict, notes, reason, and build log record are kept under Build history."
                         className="px-3 py-1.5 rounded-md text-xs font-medium bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20"
                       >
-                        Destroy
+                        Remove files
                       </button>
                     </div>
                   </div>
@@ -422,8 +511,57 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
         )}
       </div>
 
+      {/* Collapsed lab-notebook history: files deleted, records + evidence kept */}
+      <details className="mt-3 rounded-md border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/30" data-testid="build-history-drawer">
+        <summary className="cursor-pointer px-3 py-2 text-xs font-medium text-gray-600 dark:text-gray-300 select-none">
+          Build history ({(game.retiredBuilds?.length || 0) + (game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').length}) — removed builds, notes &amp; reasons (build files deleted, records kept)
+        </summary>
+        <div className="px-3 pb-3 pt-1 space-y-3">
+          {(game.retiredBuilds || []).length > 0 && (
+            <ul className="space-y-2 m-0 p-0 list-none">
+              {game.retiredBuilds.map(r => (
+                <li key={r.id} data-testid="retired-build-item" className="rounded border border-gray-200 dark:border-gray-700 px-2.5 py-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <span className="font-medium text-gray-800 dark:text-gray-100">SDK {r.sdkTarget || 'unknown'}</span>
+                      {r.label && <span className="ml-2 text-indigo-600 dark:text-indigo-300 font-medium">[{r.label}]</span>}
+                      <span className="ml-2 text-gray-500">built {formatDateTime(r.builtAt)} · removed {formatDateTime(r.removedAt)}</span>
+                    </div>
+                    {r.jobId && <Link to={`/build-log/${r.jobId}`} className="text-blue-600 dark:text-blue-400 hover:underline">View build log</Link>}
+                  </div>
+                  <p className="m-0 mt-1 text-[11px] text-gray-600 dark:text-gray-300">
+                    {r.removedReason ? `Removal reason: ${r.removedReason}` : 'No removal reason recorded.'}
+                  </p>
+                  <BuildMetaEditor
+                    gameId={game.id}
+                    candidateId={r.id}
+                    label={r.label || ''}
+                    notes={r.notes || ''}
+                    onSaved={onRefresh}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+          {(game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').length > 0 && (
+            <ul className="space-y-1.5 m-0 p-0 list-none text-[11px] text-gray-600 dark:text-gray-300">
+              {(game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').map(e => (
+                <li key={e.id} data-testid="active-removal-event" className="rounded border border-gray-200/70 dark:border-gray-700/60 px-2.5 py-1.5">
+                  <span className="font-medium">{e.action === 'abandoned' ? 'Abandoned' : 'Removed'} active web files</span>
+                  {' · '}SDK {e.previousSdkTarget || 'unknown'}{' · '}{formatDateTime(e.createdAt)}
+                  {e.reason ? ` — ${e.reason}` : ''}
+                </li>
+              ))}
+            </ul>
+          )}
+          {!(game.retiredBuilds?.length) && !(game.artifactEvents || []).some(e => e.action === 'removed' || e.action === 'abandoned') && (
+            <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">No removed builds yet. Deleted build files leave their record, label, notes, verdict, and build log here.</p>
+          )}
+        </div>
+      </details>
+
       <p className="mt-3 mb-0 text-[11px] text-gray-500 dark:text-gray-400">
-        Gallery launch mode below decides whether Gallery uses Web (the <strong>Active for Web play</strong> build above) or Native. Switching modes never deletes these builds.
+        Gallery launch mode below decides whether Gallery uses Web (the <strong>Active for Web play</strong> build above) or Native. Switching modes never deletes these builds. Removing build files deletes files only — records, labels, notes, verdicts, and logs stay under Build history.
       </p>
 
       {dialog && (
@@ -431,17 +569,17 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
           title={dialog.kind === 'remove' ? 'Remove active web build files?'
             : dialog.kind === 'abandon' ? 'Abandon active web build?'
               : dialog.kind === 'promote' ? `Use ${dialog.build.sdkLabel} build for Web play?`
-                : `Destroy ${dialog.build.sdkLabel} build?`}
+                : `Remove ${dialog.build.sdkLabel} build files?`}
           message={dialog.kind === 'remove'
             ? 'Deletes only the active web build files from disk. Build history, logs, and all other builds on disk are kept. Gallery web play stops until another build is set active or rebuilt.'
             : dialog.kind === 'abandon'
               ? 'Removes the active web build files and records this web build as abandoned. Other retained builds are unaffected.'
               : dialog.kind === 'promote'
                 ? `Makes this build (${formatDateTime(dialog.build.builtAt)}) the active web build. The previous active build moves into this slot, so you can switch back at any time. Gallery launch mode is unchanged.`
-                : `Permanently deletes only this build (${bLabel(dialog.build)}) from disk. Active web build and other builds stay untouched.`}
+                : `Deletes this build's files from disk (${bLabel(dialog.build)}). Its label, SDK target, verdict, notes, removal reason, and build log link are kept under Build history.`}
           reason={reason}
-          onReasonChange={dialog.kind === 'remove' || dialog.kind === 'abandon' ? setReason : undefined}
-          confirmLabel={dialog.kind === 'remove' ? 'Remove files' : dialog.kind === 'abandon' ? 'Mark abandoned' : dialog.kind === 'promote' ? 'Use for Web play' : 'Destroy build'}
+          onReasonChange={dialog.kind === 'remove' || dialog.kind === 'abandon' || dialog.kind === 'destroy-candidate' ? setReason : undefined}
+          confirmLabel={dialog.kind === 'remove' ? 'Remove files' : dialog.kind === 'abandon' ? 'Mark abandoned' : dialog.kind === 'promote' ? 'Use for Web play' : 'Remove files (keep record)'}
           danger={dialog.kind !== 'promote'}
           busy={busy}
           onConfirm={runDialogAction}

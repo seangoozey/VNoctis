@@ -5,22 +5,45 @@ export function appendLogChunk(text, pending = '', done = false) {
   return { lines: parts.map(line => line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')).filter(line => line.trim()), pending: done ? '' : remainder };
 }
 
-const WEB_ZIP_PROGRESS_RE = /^(.*writing the web zip package.*?)\s*-\s*(\d+)\s+of\s+(\d+)\s*$/i;
+const NUMBERED_PROGRESS_DASH_RE = /^(.{2,140}?)\s*-\s*(\d+)\s+of\s+(\d+)\s*$/;
+const NUMBERED_PROGRESS_SPACE_RE = /^(.{2,100}?)\s+(\d+)\s+of\s+(\d+)\s*$/;
+const COMPRESSOR_TICK_RE = /^\[compressor\]\s+(\d+)\/(\d+)\s*\(\d+%\)/;
+const CREATE_PKG_RE = /creating package/i;
 
 function parseProgressLine(line) {
-  const m = WEB_ZIP_PROGRESS_RE.exec(line);
-  if (!m) return null;
-  const current = Number(m[2]);
-  const total = Number(m[3]);
-  if (!Number.isFinite(current) || !Number.isFinite(total)) return null;
-  return { label: m[1].trim() || 'Writing the web zip package', current, total };
+  const dash = NUMBERED_PROGRESS_DASH_RE.exec(line);
+  const space = dash ? null : NUMBERED_PROGRESS_SPACE_RE.exec(line);
+  const m = dash || space;
+  if (m) {
+    const current = Number(m[2]);
+    const total = Number(m[3]);
+    if (Number.isFinite(current) && Number.isFinite(total)) {
+      const label = m[1].trim();
+      return { groupKey: `num:${label.toLowerCase()}:${total}`, label, kind: 'progress', current, total };
+    }
+  }
+  const comp = COMPRESSOR_TICK_RE.exec(line);
+  if (comp) {
+    return {
+      groupKey: `compressor:${comp[2]}`,
+      label: '[compressor] progress',
+      kind: 'progress',
+      current: Number(comp[1]),
+      total: Number(comp[2]),
+    };
+  }
+  if (CREATE_PKG_RE.test(line)) {
+    const base = line.replace(/\d+/g, 'N').trim().slice(0, 80);
+    return { groupKey: `create:${base.toLowerCase()}`, label: 'Creating package', kind: 'package', current: null, total: null };
+  }
+  return null;
 }
 
 /**
- * Group runs of repeated zip-progress lines into collapsible items so an
- * 8,500-line packaging progress stream renders as a single summary row.
- * Input/output items carry original 1-based line numbers (`num`).
- * Runs shorter than `minRun` stay as individual lines.
+ * Group runs of repetitive build progress / compressor lines into collapsible
+ * items (web zip N of M, Creating package, [compressor] N/M (P%) ticks, and
+ * similar numbered N-of-M packaging lines). Runs shorter than `minRun` stay as
+ * individual lines. Line numbers (`num`) are preserved so nothing is lost.
  */
 export function groupLogLines(entries, minRun = 3) {
   const out = [];
@@ -35,6 +58,7 @@ export function groupLogLines(entries, minRun = 3) {
         type: 'group',
         key: `progress-${run[0].num}`,
         label: runInfo.label,
+        kind: runInfo.kind,
         count: run.length,
         firstNum: run[0].num,
         lastNum: run[run.length - 1].num,
@@ -55,13 +79,12 @@ export function groupLogLines(entries, minRun = 3) {
     const num = (typeof entry !== 'string' && entry?.num != null) ? entry.num : ++fallbackNum;
     const item = { line, num };
     const info = typeof line === 'string' ? parseProgressLine(line) : null;
-    if (info && runInfo && info.label === runInfo.label && info.total === runInfo.total) {
-      if (run.length === 0) runInfo.firstCurrent = info.current;
-      runInfo.lastCurrent = info.current;
+    if (info && runInfo && info.groupKey === runInfo.groupKey) {
+      runInfo.lastCurrent = info.current ?? runInfo.lastCurrent;
       run.push(item);
     } else if (info) {
       flush();
-      runInfo = { label: info.label, total: info.total, firstCurrent: info.current, lastCurrent: info.current };
+      runInfo = { groupKey: info.groupKey, label: info.label, kind: info.kind, total: info.total, firstCurrent: info.current, lastCurrent: info.current };
       run.push(item);
     } else {
       flush();

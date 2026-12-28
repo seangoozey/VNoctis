@@ -100,6 +100,10 @@ export function serializeCandidate(c) {
     builtAt: c.builtAt || null,
     sizeBytes: c.sizeBytes != null ? Number(c.sizeBytes) : null,
     verdict: c.verdict || 'untested',
+    label: c.label || null,
+    notes: c.notes || null,
+    removedAt: c.removedAt || null,
+    removedReason: c.removedReason || null,
     createdAt: c.createdAt,
     webBuildPath: `/web-builds/${c.dirName}`,
   };
@@ -208,6 +212,10 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
         sdkTarget: game.builtSdkTarget || null,
         builtAt: game.builtAt || null,
         sizeBytes: oldActiveSize != null ? BigInt(oldActiveSize) : null,
+        label: game.webBuildLabel || null,
+        notes: game.webBuildNotes || null,
+        removedAt: null,
+        removedReason: null,
       },
     });
     await writeBuildMarker(candRoot, {
@@ -245,6 +253,8 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       builtSdkTarget: candidate.sdkTarget || game.builtSdkTarget || null,
       builtPatchRevision,
       activeBuildJobId: candidate.jobId || null,
+      webBuildLabel: candidate.label || null,
+      webBuildNotes: candidate.notes || null,
       buildSource: 'builder',
     },
   });

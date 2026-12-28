@@ -145,6 +145,8 @@ export default async function internalRoutes(fastify) {
       gameUpdate.webArtifactReason = null;
       gameUpdate.buildSource = 'builder';
       gameUpdate.activeBuildJobId = jobId;
+      gameUpdate.webBuildLabel = typeof workInput.buildLabel === 'string' && workInput.buildLabel ? workInput.buildLabel : null;
+      gameUpdate.webBuildNotes = null;
       gameUpdate.webBuildDirName = webBuildPath ? String(webBuildPath).split('/').filter(Boolean).pop() : (gameRecord?.webBuildDirName || gameRecord?.directoryName);
       if (webBuildPath) {
         gameUpdate.webBuildPath = webBuildPath;
@@ -184,6 +186,7 @@ export default async function internalRoutes(fastify) {
               builtAt: now,
               sizeBytes: sizeValue,
               verdict: 'untested',
+              label: typeof workInput.buildLabel === 'string' && workInput.buildLabel ? workInput.buildLabel : null,
             },
           });
           if (tx.gameArtifactEvent) await tx.gameArtifactEvent.create({ data: {

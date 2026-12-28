@@ -213,8 +213,9 @@ test('candidate build slots never clobber active state, promote reversibly, upda
   const del = await app.inject({ method: 'DELETE', url: `/api/v1/library/${id}/candidates/${cand2}`, headers: auth });
   assert.equal(del.statusCode, 200, del.body);
   assert.ok(del.json().bytesFreed >= 2048);
-  assert.equal(await exists(cand2Abs), false);
-  assert.equal(await prisma.webBuildCandidate.count({ where: { id: cand2 } }), 0);
+  assert.equal(await exists(cand2Abs), false, 'files deleted from disk');
+  const retired = await prisma.webBuildCandidate.findUnique({ where: { id: cand2 } });
+  assert.ok(retired && retired.removedAt, 'record kept after files removed');
 });
 
 test('build artifact removal and abandonment keep history and metadata, leave Gallery, and rebuild restores them', async t => {
@@ -466,4 +467,88 @@ test('POST /build repairs stale queued buildStatus flag without active jobs and 
   assert.equal(r2.statusCode, 409);
   assert.equal(r2.json().code, 'BUILD_IN_PROGRESS');
   assert.match(r2.json().message, /already queued or running/);
+});
+
+test('build labels/notes, buildLabel input, promotion label swap, and non-destructive candidate retire keep evidence', async t => {
+  const f = await fixture(t);
+  const { app, prisma, builds } = f;
+  const { id } = await f.seedGame('LabNotesGame');
+
+  // 1. Queue candidate build with a buildLabel -> snapshotted into WorkJob.input and WebBuildCandidate.label on completion.
+  const q = await app.inject({ method: 'POST', url: `/api/v1/build/${id}`, headers: admin, payload: { slot: 'candidate', buildLabel: 'Initial candidate label' } });
+  assert.equal(q.statusCode, 202, q.body);
+  const cid = q.json().candidateId;
+  const jobId = q.json().jobId;
+  const candDir = `.vnm-candidates/${id}/${cid}`;
+  await mkdir(join(builds, candDir), { recursive: true });
+  await writeFile(join(builds, candDir, 'index.html'), '<html><head></head><body>CAND</body></html>');
+  await app.inject({ method: 'POST', url: `/api/v1/internal/build/${jobId}/status`, headers: admin, payload: { status: 'done', webBuildPath: `/web-builds/${candDir}` } });
+
+  let candRow = await prisma.webBuildCandidate.findUnique({ where: { id: cid } });
+  assert.equal(candRow.label, 'Initial candidate label');
+
+  // 2. Edit label + notes via build-meta (candidate and active).
+  const p1 = await app.inject({ method: 'PATCH', url: `/api/v1/library/${id}/build-meta`, headers: admin, payload: { candidateId: cid, label: '7.4.11 codec test', notes: 'Boots but video missing; codec H.264 not decoded' } });
+  assert.equal(p1.statusCode, 200, p1.body);
+  const p2 = await app.inject({ method: 'PATCH', url: `/api/v1/library/${id}/build-meta`, headers: admin, payload: { candidateId: null, label: 'Active baseline', notes: 'Known good web build' } });
+  assert.equal(p2.statusCode, 200);
+
+  // 3. Promote candidate -> candidate label/notes move to active Game, old active label/notes move into slot.
+  const promo = await app.inject({ method: 'POST', url: `/api/v1/library/${id}/candidates/${cid}/promote`, headers: admin });
+  assert.equal(promo.statusCode, 200, promo.body);
+  let detail = (await app.inject({ method: 'GET', url: `/api/v1/library/${id}`, headers: admin })).json();
+  assert.equal(detail.webBuildLabel, '7.4.11 codec test');
+  assert.equal(detail.webBuildNotes, 'Boots but video missing; codec H.264 not decoded');
+  assert.equal(detail.candidates.length, 1, 'old active moved into slot');
+  assert.equal(detail.candidates[0].label, 'Active baseline');
+  assert.equal(detail.candidates[0].notes, 'Known good web build');
+
+  // 4. Build a fresh candidate to test Destroy with reason keeps everything.
+  const q2 = await app.inject({ method: 'POST', url: `/api/v1/build/${id}`, headers: admin, payload: { slot: 'candidate', buildLabel: 'Doomed build' } });
+  const cid2 = q2.json().candidateId, job2 = q2.json().jobId;
+  const cand2Dir = `.vnm-candidates/${id}/${cid2}`;
+  await mkdir(join(builds, cand2Dir), { recursive: true });
+  await writeFile(join(builds, cand2Dir, 'index.html'), 'doomed');
+  await app.inject({ method: 'POST', url: `/api/v1/internal/build/${job2}/status`, headers: admin, payload: { status: 'done', webBuildPath: `/web-builds/${cand2Dir}` } });
+  await app.inject({ method: 'PATCH', url: `/api/v1/library/${id}/build-meta`, headers: admin, payload: { candidateId: cid2, notes: 'Limitation: audio codec unsupported' } });
+  await app.inject({ method: 'POST', url: `/api/v1/library/${id}/candidates/${cid2}/verdict`, headers: admin, payload: { verdict: 'broken' } });
+
+  const del = await app.inject({ method: 'DELETE', url: `/api/v1/library/${id}/candidates/${cid2}`, headers: admin, payload: { reason: 'Audio stutters on mobile Safari' } });
+  assert.equal(del.statusCode, 200, del.body);
+  assert.equal(await exists(join(builds, cand2Dir)), false, 'build files deleted from disk');
+
+  detail = (await app.inject({ method: 'GET', url: `/api/v1/library/${id}`, headers: admin })).json();
+  assert.equal(detail.candidates.length, 1, 'removed candidate no longer in live candidate list');
+  assert.equal(detail.retiredBuilds.length, 1, 'removed candidate appears in retiredBuilds');
+  const rb = detail.retiredBuilds[0];
+  assert.equal(rb.id, cid2);
+  assert.equal(rb.label, 'Doomed build');
+  assert.equal(rb.notes, 'Limitation: audio codec unsupported');
+  assert.equal(rb.verdict, 'broken');
+  assert.equal(rb.jobId, job2, 'log jobId link preserved on retired build');
+  assert.equal(rb.removedReason, 'Audio stutters on mobile Safari');
+
+  // Promote on retired candidate is refused cleanly; second DELETE is idempotent and still keeps record.
+  const p3 = await app.inject({ method: 'POST', url: `/api/v1/library/${id}/candidates/${cid2}/promote`, headers: admin });
+  assert.equal(p3.statusCode, 409);
+  assert.equal(p3.json().code, 'CANDIDATE_FILES_REMOVED');
+  const del2 = await app.inject({ method: 'DELETE', url: `/api/v1/library/${id}/candidates/${cid2}`, headers: admin, payload: { reason: 'again' } });
+  assert.equal(del2.statusCode, 200);
+  assert.equal((await prisma.webBuildCandidate.findUnique({ where: { id: cid2 } })).removedReason, 'Audio stutters on mobile Safari');
+});
+
+test('GET /jobs/:id/log honors maxBytes page size for fast catch-up', async t => {
+  const f = await fixture(t);
+  const { app, prisma, builds } = f;
+  const job = await prisma.workJob.create({ data: { id: 'log-page-job', kind: 'build', status: 'done', stage: 'done', title: 'Log job', input: '{}' } });
+  const logsDir = join(builds, 'logs');
+  await mkdir(logsDir, { recursive: true });
+  const text = 'L'.repeat(200000) + '\n';
+  await writeFile(join(logsDir, `${job.id}.log`), text);
+  const r = await app.inject({ method: 'GET', url: `/api/v1/jobs/${job.id}/log?offset=0&maxBytes=1048576`, headers: admin });
+  assert.equal(r.statusCode, 200, r.body);
+  const j = r.json();
+  assert.equal(j.size, Buffer.byteLength(text));
+  assert.equal(j.offset, j.size, 'single large page reads whole log in one request');
+  assert.equal(j.done, true);
 });

@@ -7,6 +7,41 @@ import { stageLabels, groupLogLines } from '../utils/jobLog';
 const DEFAULT_VISIBLE_ITEMS = 5000;
 
 /**
+ * Collapsible progress group. Rows are mounted into the DOM only while open so a
+ * group of 20,000 progress lines costs a single <summary> node while collapsed.
+ */
+function LogGroup({ item, expandAll, renderRow }) {
+  const detailsRef = useRef(null);
+  const [open, setOpen] = useState(expandAll);
+  useEffect(() => {
+    if (detailsRef.current) detailsRef.current.open = expandAll;
+    setOpen(expandAll);
+  }, [expandAll]);
+
+  const summaryText = item.total != null
+    ? `${item.label} — ${item.count.toLocaleString()} progress lines (${item.firstProgress}–${item.lastProgress} of ${item.total}; log lines ${item.firstNum.toLocaleString()}–${item.lastNum.toLocaleString()}) · click to expand`
+    : `${item.label} — ${item.count.toLocaleString()} progress lines (log lines ${item.firstNum.toLocaleString()}–${item.lastNum.toLocaleString()}) · click to expand`;
+
+  return (
+    <details
+      ref={detailsRef}
+      onToggle={(e) => { setOpen(e.currentTarget.open); }}
+      data-testid="log-progress-group"
+      className="my-1 mx-3 rounded-lg border border-gray-800 bg-gray-900/50"
+    >
+      <summary className="cursor-pointer px-3 py-1.5 text-xs font-sans text-blue-300 hover:text-blue-200 select-none">
+        {summaryText}
+      </summary>
+      {open && (
+        <div className="border-t border-gray-800 py-1">
+          {item.lines.map(renderRow)}
+        </div>
+      )}
+    </details>
+  );
+}
+
+/**
  * Standalone retained job log viewer, linked from Jobs and game launchers.
  *
  * Route: /build-log/:jobId
@@ -14,7 +49,7 @@ const DEFAULT_VISIBLE_ITEMS = 5000;
 export default function BuildLog() {
   const { jobId } = useParams();
   const navigate = useNavigate();
-  const { lines, connected, error, stage, status: liveStatus, omitted } = useBuildLog(jobId);
+  const { lines, connected, error, stage, status: liveStatus, omitted, loadingHistory } = useBuildLog(jobId);
   const [job, setJob] = useState(null);
   const [jobError, setJobError] = useState(null);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -35,10 +70,10 @@ export default function BuildLog() {
 
   // Auto-scroll when new lines arrive (if enabled)
   useEffect(() => {
-    if (autoScroll) {
+    if (autoScroll && !loadingHistory) {
       logEndRef.current?.scrollIntoView({ behavior: 'auto' });
     }
-  }, [lines, autoScroll]);
+  }, [lines, autoScroll, loadingHistory]);
 
   // Detect manual scroll to disable auto-scroll
   const handleScroll = useCallback(() => {
@@ -114,9 +149,9 @@ export default function BuildLog() {
   );
 
   return (
-    <div className="min-h-screen bg-gray-950 text-gray-100 flex flex-col">
-      {/* Header bar */}
-      <header className="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center justify-between flex-wrap gap-3">
+    <div className="h-screen overflow-hidden bg-gray-950 text-gray-100 flex flex-col">
+      {/* Header bar — pinned above the scrolling log container */}
+      <header className="sticky top-0 z-20 shrink-0 bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center justify-between flex-wrap gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <Link
             to="/admin/jobs"
@@ -252,9 +287,18 @@ export default function BuildLog() {
       <div
         ref={logContainerRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto font-mono text-sm leading-6 select-text"
+        className="flex-1 min-h-0 overflow-y-auto font-mono text-sm leading-6 select-text"
       >
-        {lines.length === 0 && !error && !jobError && (
+        {loadingHistory && (
+          <div className="flex items-center justify-center h-full text-gray-400" data-testid="log-history-loading">
+            <div className="text-center">
+              <div className="mx-auto mb-4 w-8 h-8 border-2 border-gray-700 border-t-blue-400 rounded-full animate-spin" />
+              <p>Loading build log…</p>
+            </div>
+          </div>
+        )}
+
+        {!loadingHistory && lines.length === 0 && !error && !jobError && (
           <div className="flex items-center justify-center h-full text-gray-600">
             <div className="text-center">
               {connected ? (
@@ -274,7 +318,7 @@ export default function BuildLog() {
           </div>
         )}
 
-        {(groupedItems.length > 0) && (
+        {(!loadingHistory && groupedItems.length > 0) && (
           <div className="sticky top-0 z-10 bg-gray-900/95 backdrop-blur border-b border-gray-800 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 font-sans text-xs text-gray-400">
             <span>
               Viewing {visibleItems.length.toLocaleString()} of {groupedItems.length.toLocaleString()} entries ({filteredLines.length.toLocaleString()} log lines)
@@ -307,24 +351,12 @@ export default function BuildLog() {
         )}
 
         <div data-testid="build-log-lines">
-          {visibleItems.map((item) => item.type === 'group' ? (
-            <details
-              key={item.key}
-              open={expandGroups || undefined}
-              data-testid="log-progress-group"
-              className="my-1 mx-3 rounded-lg border border-gray-800 bg-gray-900/50"
-            >
-              <summary className="cursor-pointer px-3 py-1.5 text-xs font-sans text-blue-300 hover:text-blue-200 select-none">
-                {item.label} — {item.count.toLocaleString()} progress lines ({item.firstProgress}–{item.lastProgress} of {item.total}; log lines {item.firstNum.toLocaleString()}–{item.lastNum.toLocaleString()}) · click to expand
-              </summary>
-              <div className="border-t border-gray-800 py-1">
-                {item.lines.map(renderRow)}
-              </div>
-            </details>
+          {!loadingHistory && visibleItems.map((item) => item.type === 'group' ? (
+            <LogGroup key={item.key} item={item} expandAll={expandGroups} renderRow={renderRow} />
           ) : renderRow(item))}
         </div>
 
-        {error && (
+        {error && !loadingHistory && (
           <div className="px-4 py-2 text-red-400 text-sm">
             ⚠ {error}
           </div>

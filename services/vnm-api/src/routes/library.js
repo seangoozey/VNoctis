@@ -278,14 +278,17 @@ export default async function libraryRoutes(fastify) {
     }
 
     let candidates = undefined;
+    let retiredBuilds = undefined;
     let artifactEvents = undefined;
     if (request.user?.role === 'admin') {
       if (typeof fastify.prisma.webBuildCandidate?.findMany === 'function') {
-        const rows = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId }, orderBy: { createdAt: 'desc' } }).catch(() => []);
+        const rows = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId, removedAt: null }, orderBy: { createdAt: 'desc' } }).catch(() => []);
         candidates = rows.map(serializeCandidate);
+        const retired = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId, removedAt: { not: null } }, orderBy: { removedAt: 'desc' }, take: 50 }).catch(() => []);
+        retiredBuilds = retired.map(serializeCandidate);
       }
       if (typeof fastify.prisma.gameArtifactEvent?.findMany === 'function') {
-        const rows = await fastify.prisma.gameArtifactEvent.findMany({ where: { gameId }, orderBy: { createdAt: 'desc' }, take: 10 }).catch(() => []);
+        const rows = await fastify.prisma.gameArtifactEvent.findMany({ where: { gameId }, orderBy: { createdAt: 'desc' }, take: 30 }).catch(() => []);
         artifactEvents = rows.map(serializeArtifactEvent);
       }
     }
@@ -297,6 +300,7 @@ export default async function libraryRoutes(fastify) {
       buildDetails,
       activeBuildJob,
       ...(candidates !== undefined ? { candidates } : {}),
+      ...(retiredBuilds !== undefined ? { retiredBuilds } : {}),
       ...(artifactEvents !== undefined ? { artifactEvents } : {}),
     };
   });
@@ -581,7 +585,7 @@ export default async function libraryRoutes(fastify) {
   fastify.get('/library/:gameId/candidates', async (request, reply) => {
     if (!requireAdmin(request, reply)) return;
     const rows = typeof fastify.prisma.webBuildCandidate?.findMany === 'function'
-      ? await fastify.prisma.webBuildCandidate.findMany({ where: { gameId: request.params.gameId }, orderBy: { createdAt: 'desc' } }).catch(() => [])
+      ? await fastify.prisma.webBuildCandidate.findMany({ where: { gameId: request.params.gameId, removedAt: null }, orderBy: { createdAt: 'desc' } }).catch(() => [])
       : [];
     return rows.map(serializeCandidate);
   });
@@ -605,31 +609,78 @@ export default async function libraryRoutes(fastify) {
     return serializeCandidate(updated);
   });
 
+  // Label/notes on active web build or any candidate (live or retired). Notes survive file deletion.
+  fastify.patch('/library/:gameId/build-meta', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const gameId = request.params.gameId;
+    if (!/^[a-f0-9]{32}$/.test(gameId)) return reply.code(400).send({ code: 'INVALID_GAME_ID', message: 'Invalid game ID.' });
+    const body = request.body || {};
+    const candidateId = typeof body.candidateId === 'string' && body.candidateId ? body.candidateId : null;
+    const data = {};
+    if (body.label !== undefined) {
+      const label = body.label == null ? null : String(body.label).trim();
+      if (label && label.length > 120) return reply.code(400).send({ code: 'LABEL_TOO_LONG', message: 'Build label must be 120 characters or fewer.' });
+      data.label = label || null;
+    }
+    if (body.notes !== undefined) {
+      const notes = body.notes == null ? null : String(body.notes).trim();
+      if (notes && notes.length > 4000) return reply.code(400).send({ code: 'NOTES_TOO_LONG', message: 'Build notes must be 4,000 characters or fewer.' });
+      data.notes = notes || null;
+    }
+    if (candidateId) {
+      const row = await findGameCandidate(fastify, gameId, candidateId);
+      if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+      const mapped = {};
+      if (data.label !== undefined) mapped.label = data.label;
+      if (data.notes !== undefined) mapped.notes = data.notes;
+      const updated = await fastify.prisma.webBuildCandidate.update({ where: { id: row.id }, data: mapped });
+      return { candidate: serializeCandidate(updated) };
+    }
+    const game = await fastify.prisma.game.findUnique({ where: { id: gameId } });
+    if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
+    const mapped = {};
+    if (data.label !== undefined) mapped.webBuildLabel = data.label;
+    if (data.notes !== undefined) mapped.webBuildNotes = data.notes;
+    const updated = await fastify.prisma.game.update({ where: { id: gameId }, data: mapped });
+    return { game: parseGameJsonFields(updated) };
+  });
+
   fastify.post('/library/:gameId/candidates/:candidateId/promote', async (request, reply) => {
     if (!requireAdmin(request, reply)) return;
     const game = await fastify.prisma.game.findUnique({ where: { id: request.params.gameId } });
     if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
     const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
     if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    if (row.removedAt) return reply.code(409).send({ code: 'CANDIDATE_FILES_REMOVED', message: 'Files for this build were removed; only its history record and build log remain.' });
     const updated = await promoteCandidateBuild(fastify, game, row, request.user?.userId || null);
     return { game: parseGameJsonFields(updated) };
   });
 
+  // Retire (not delete) a candidate: deletes build files from disk, keeps row, verdict,
+  // label, notes, jobId/log link, and records the removal reason.
   fastify.delete('/library/:gameId/candidates/:candidateId', async (request, reply) => {
     if (!requireAdmin(request, reply)) return;
     const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
     if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    if (row.removedAt) return { ok: true, bytesFreed: 0, alreadyRemoved: true };
     const candRoot = safeWebBuildPath(row.dirName);
     const expectedPrefix = safeWebBuildPath(`.vnm-candidates/${request.params.gameId}/`) + sepPath;
     if (!candRoot.startsWith(expectedPrefix)) return reply.code(400).send({ code: 'INVALID_CANDIDATE_PATH', message: 'Candidate path is invalid.' });
     const bytes = await directorySizeBytes(candRoot);
     await rm(candRoot, { recursive: true, force: true });
-    await fastify.prisma.webBuildCandidate.delete({ where: { id: row.id } });
+    const rawReason = typeof request.body?.reason === 'string' ? request.body.reason.trim().slice(0, 500) : '';
+    const removedReason = rawReason || null;
+    const now = new Date();
+    await fastify.prisma.webBuildCandidate.update({
+      where: { id: row.id },
+      data: { removedAt: now, removedReason, sizeBytes: null },
+    });
     await recordArtifactEvent(fastify.prisma, {
       gameId: request.params.gameId, action: 'candidate-removed', actorUserId: request.user?.userId || null,
-      bytesFreed: BigInt(bytes), previousSdkTarget: row.sdkTarget || null, reason: `Removed candidate ${row.id}`,
+      bytesFreed: BigInt(bytes), previousBuiltAt: row.builtAt || null, previousSdkTarget: row.sdkTarget || null,
+      reason: removedReason || `Candidate build removed (SDK ${row.sdkTarget || 'unknown'})`,
     });
-    return { ok: true, bytesFreed: bytes };
+    return { ok: true, bytesFreed: bytes, removedAt: now.toISOString() };
   });
 
   /**
