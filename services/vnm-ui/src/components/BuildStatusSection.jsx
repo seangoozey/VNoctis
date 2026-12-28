@@ -511,13 +511,37 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
         )}
       </div>
 
-      {/* Collapsed lab-notebook history: files deleted, records + evidence kept */}
+      {/* Collapsed lab-notebook history: failed attempts + removed files with records kept */}
       <details className="mt-3 rounded-md border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/30" data-testid="build-history-drawer">
         <summary className="cursor-pointer px-3 py-2 text-xs font-medium text-gray-600 dark:text-gray-300 select-none">
-          Build history ({(game.retiredBuilds?.length || 0) + (game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').length}) — removed builds, notes &amp; reasons (build files deleted, records kept)
+          Build history ({(game.failedBuilds?.length || 0) + (game.retiredBuilds?.length || 0) + (game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').length})
+          {' '}— {(game.failedBuilds?.length || 0)} failed · {(game.retiredBuilds?.length || 0) + (game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').length} removed (records &amp; logs kept)
         </summary>
         <div className="px-3 pb-3 pt-1 space-y-3">
+          {(game.failedBuilds || []).length > 0 && (
+            <div>
+              <h5 className="m-0 mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-red-700 dark:text-red-300">Failed build attempts (no files produced or replaced)</h5>
+              <ul className="space-y-2 m-0 p-0 list-none" data-testid="failed-builds-list">
+                {game.failedBuilds.map(f => (
+                  <li key={f.id} data-testid="failed-build-item" className="rounded border border-red-500/25 bg-red-500/5 px-2.5 py-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-red-600 text-white">Failed</span>
+                        <span className="font-medium text-gray-800 dark:text-gray-100">SDK {f.sdkTarget || 'unknown'}</span>
+                        {f.label && <span className="text-indigo-600 dark:text-indigo-300 font-medium">[{f.label}]</span>}
+                        <span className="text-gray-500">{f.slot === 'candidate' ? 'candidate slot' : 'active slot'} · {formatDateTime(f.completedAt || f.createdAt)}</span>
+                      </div>
+                      <Link to={`/build-log/${f.jobId}`} className="text-blue-600 dark:text-blue-400 hover:underline">View build log</Link>
+                    </div>
+                    {f.error && <p className="m-0 mt-1 text-[11px] font-mono text-red-700 dark:text-red-300 whitespace-pre-wrap break-words max-h-16 overflow-y-auto">{String(f.error).slice(0, 600)}</p>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {(game.retiredBuilds || []).length > 0 && (
+            <div>
+              <h5 className="m-0 mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Removed builds (files deleted, record kept)</h5>
             <ul className="space-y-2 m-0 p-0 list-none">
               {game.retiredBuilds.map(r => (
                 <li key={r.id} data-testid="retired-build-item" className="rounded border border-gray-200 dark:border-gray-700 px-2.5 py-2 text-xs">
@@ -542,6 +566,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                 </li>
               ))}
             </ul>
+            </div>
           )}
           {(game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').length > 0 && (
             <ul className="space-y-1.5 m-0 p-0 list-none text-[11px] text-gray-600 dark:text-gray-300">
@@ -554,8 +579,8 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               ))}
             </ul>
           )}
-          {!(game.retiredBuilds?.length) && !(game.artifactEvents || []).some(e => e.action === 'removed' || e.action === 'abandoned') && (
-            <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">No removed builds yet. Deleted build files leave their record, label, notes, verdict, and build log here.</p>
+          {!(game.failedBuilds?.length) && !(game.retiredBuilds?.length) && !(game.artifactEvents || []).some(e => e.action === 'removed' || e.action === 'abandoned') && (
+            <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">No failed or removed builds yet. Failed build logs and removed build records (labels, notes, verdicts, reasons) are kept here.</p>
           )}
         </div>
       </details>

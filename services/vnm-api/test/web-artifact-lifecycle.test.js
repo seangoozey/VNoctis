@@ -552,3 +552,32 @@ test('GET /jobs/:id/log honors maxBytes page size for fast catch-up', async t =>
   assert.equal(j.offset, j.size, 'single large page reads whole log in one request');
   assert.equal(j.done, true);
 });
+
+test('failed candidate and active builds appear in failedBuilds with sdkTarget, label, error, and jobId without polluting candidates', async t => {
+  const f = await fixture(t);
+  const { app, prisma } = f;
+  const { id } = await f.seedGame('FailedHistoryGame');
+
+  const qc = await app.inject({ method: 'POST', url: `/api/v1/build/${id}`, headers: admin, payload: { slot: 'candidate', buildLabel: 'Try SDK 9.9.9' } });
+  assert.equal(qc.statusCode, 202);
+  const failCand = await app.inject({ method: 'POST', url: `/api/v1/internal/build/${qc.json().jobId}/status`, headers: admin, payload: { status: 'failed', error: 'Compile error in script.rpy: syntax error' } });
+  assert.equal(failCand.statusCode, 200);
+
+  // Failed active rebuild on game with prior active files leaves buildStatus 'built' via buildFailureStatus.
+  await prisma.game.update({ where: { id }, data: { buildStatus: 'built', builtAt: new Date('2026-12-01T00:00:00Z'), webBuildPath: '/web-builds/FailedHistoryGame', webArtifactState: 'present' } });
+  const qa = await app.inject({ method: 'POST', url: `/api/v1/build/${id}`, headers: admin, payload: { slot: 'active', buildLabel: 'Try active rebuild' } });
+  await app.inject({ method: 'POST', url: `/api/v1/internal/build/${qa.json().jobId}/status`, headers: admin, payload: { status: 'failed', error: 'web_build command failed with exit code 1' } });
+
+  const body = (await app.inject({ method: 'GET', url: `/api/v1/library/${id}`, headers: admin })).json();
+  assert.equal(body.candidates.length, 0, 'failed candidate never becomes a live candidate card');
+  assert.equal(body.retiredBuilds.length, 0, 'failed candidate is not a retired build (never had files)');
+  assert.equal(body.failedBuilds.length, 2, 'both failed builds listed in failedBuilds');
+  const fc = body.failedBuilds.find(x => x.jobId === qc.json().jobId);
+  assert.ok(fc, 'failed candidate job present');
+  assert.equal(fc.label, 'Try SDK 9.9.9');
+  assert.equal(fc.slot, 'candidate');
+  assert.match(fc.error, /Compile error/);
+  const fa = body.failedBuilds.find(x => x.jobId === qa.json().jobId);
+  assert.equal(fa.slot, 'active');
+  assert.match(fa.error, /exit code 1/);
+});

@@ -1024,6 +1024,19 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 data-testid="build-label-input"
                 className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white placeholder-gray-400"
               />
+              {Array.isArray(game?.failedBuilds) && game.failedBuilds.length > 0 && (
+                <div data-testid="build-options-failed-history" className="mt-2 rounded-md bg-amber-500/10 border border-amber-500/25 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200 space-y-1">
+                  <p className="m-0 font-semibold">This game has {game.failedBuilds.length} failed build attempt{game.failedBuilds.length === 1 ? '' : 's'} — check what already failed before repeating an SDK target:</p>
+                  <ul className="m-0 p-0 list-none space-y-0.5">
+                    {game.failedBuilds.slice(0, 3).map(f => (
+                      <li key={f.id} className="flex flex-wrap items-center gap-2">
+                        <span>SDK {f.sdkTarget || 'unknown'}{f.label ? ` (${f.label})` : ''}</span>
+                        <Link to={`/build-log/${f.jobId}`} className="underline hover:text-amber-600 dark:hover:text-amber-100">View log</Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               <label className="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
                 <input
                   type="checkbox"

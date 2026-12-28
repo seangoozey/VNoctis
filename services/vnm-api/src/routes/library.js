@@ -279,8 +279,30 @@ export default async function libraryRoutes(fastify) {
 
     let candidates = undefined;
     let retiredBuilds = undefined;
+    let failedBuilds = undefined;
     let artifactEvents = undefined;
     if (request.user?.role === 'admin') {
+      if (typeof fastify.prisma.buildJob?.findMany === 'function') {
+        const fjobs = await fastify.prisma.buildJob.findMany({ where: { gameId, status: 'failed' }, orderBy: { createdAt: 'desc' }, take: 30 }).catch(() => []);
+        const ids = fjobs.map(j => j.id);
+        const wjobs = ids.length && typeof fastify.prisma.workJob?.findMany === 'function'
+          ? await fastify.prisma.workJob.findMany({ where: { id: { in: ids } } }).catch(() => [])
+          : [];
+        const inputById = new Map();
+        for (const w of wjobs) {
+          try { inputById.set(w.id, w.input ? JSON.parse(w.input) : {}); } catch { inputById.set(w.id, {}); }
+        }
+        failedBuilds = fjobs.map(j => {
+          const input = inputById.get(j.id) || {};
+          return {
+            id: j.id, jobId: j.id, status: j.status, sdkTarget: input.sdkTarget || null,
+            label: typeof input.buildLabel === 'string' && input.buildLabel ? input.buildLabel : null,
+            slot: input.candidateId ? 'candidate' : 'active',
+            usePatches: input.usePatches !== false,
+            error: j.error || null, createdAt: j.createdAt, startedAt: j.startedAt, completedAt: j.completedAt,
+          };
+        });
+      }
       if (typeof fastify.prisma.webBuildCandidate?.findMany === 'function') {
         const rows = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId, removedAt: null }, orderBy: { createdAt: 'desc' } }).catch(() => []);
         candidates = rows.map(serializeCandidate);
@@ -301,6 +323,7 @@ export default async function libraryRoutes(fastify) {
       activeBuildJob,
       ...(candidates !== undefined ? { candidates } : {}),
       ...(retiredBuilds !== undefined ? { retiredBuilds } : {}),
+      ...(failedBuilds !== undefined ? { failedBuilds } : {}),
       ...(artifactEvents !== undefined ? { artifactEvents } : {}),
     };
   });

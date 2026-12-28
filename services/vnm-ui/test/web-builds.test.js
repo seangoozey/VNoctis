@@ -152,3 +152,13 @@ test('Navbar Jobs button has house-style amber color and icon matching Native an
   assert.match(segment, /<span className="hidden sm:inline">Jobs<\/span>/);
   assert.doesNotMatch(segment, /bg-gray-700/);
 });
+
+test('Failed build attempts appear in Build History and pre-build warning box', () => {
+  const bsec = readFileSync(new URL('../src/components/BuildStatusSection.jsx', import.meta.url), 'utf8');
+  assert.match(bsec, /data-testid="failed-build-item"/);
+  assert.match(bsec, /data-testid="failed-builds-list"/);
+  assert.match(bsec, /game\.failedBuilds/);
+  const modal = readFileSync(new URL('../src/components/GameDetailModal.jsx', import.meta.url), 'utf8');
+  assert.match(modal, /data-testid="build-options-failed-history"/);
+  assert.match(modal, /game\.failedBuilds\.slice\(0, 3\)/);
+});
