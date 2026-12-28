@@ -140,3 +140,15 @@ test('Build Status exposes label/notes editors, Build History drawer, and Build 
   assert.equal(list[1].label, 'Cand lbl');
   assert.equal(list[1].notes, 'Cand note');
 });
+
+test('Navbar Jobs button has house-style amber color and icon matching Native and Users buttons', () => {
+  const nav = readFileSync(new URL('../src/components/Navbar.jsx', import.meta.url), 'utf8');
+  assert.match(nav, /data-testid="navbar-jobs-link"/);
+  const block = nav.match(/data-testid="navbar-jobs-link"([\s\S]*?)<\/Link>/) || nav.match(/data-testid="navbar-jobs-link"([\s\S]*?)<\/span>/);
+  const jobsIdx = nav.indexOf('data-testid="navbar-jobs-link"');
+  const segment = nav.slice(jobsIdx, jobsIdx + 650);
+  assert.match(segment, /bg-amber-600 hover:bg-amber-500/);
+  assert.match(segment, /<svg className="h-4 w-4"/);
+  assert.match(segment, /<span className="hidden sm:inline">Jobs<\/span>/);
+  assert.doesNotMatch(segment, /bg-gray-700/);
+});

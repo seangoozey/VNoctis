@@ -107,7 +107,19 @@ export default function Navbar({ onImport, onOrphanedSaves, onR2Settings, isDark
           <span className="hidden sm:inline">Game Gallery</span>
         </Link>
 
-        {isAdmin && <Link to="/admin/jobs" title="Jobs" className="px-2 sm:px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white text-sm font-medium rounded-lg">Jobs</Link>}
+        {isAdmin && (
+          <Link
+            to="/admin/jobs"
+            title="Jobs — build and background job queue"
+            data-testid="navbar-jobs-link"
+            className="flex items-center gap-2 px-2 sm:px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white text-sm font-medium rounded-lg transition-colors duration-200"
+          >
+            <svg className="h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" aria-hidden="true">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 12h16.5m-16.5 3.75h16.5M3.75 19.5h16.5M5.625 4.5h12.75a1.875 1.875 0 0 1 0 3.75H5.625a1.875 1.875 0 0 1 0-3.75Z" />
+            </svg>
+            <span className="hidden sm:inline">Jobs</span>
+          </Link>
+        )}
         {isAdmin && (
           <Link
             to="/admin/native"
