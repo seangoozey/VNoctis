@@ -3,7 +3,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import { getBuildStatusBadge } from '../lib/utils';
 import { hasPresentWebArtifact } from '../lib/launchMode';
-import { collectWebBuilds } from '../lib/webBuilds';
+import { collectWebBuilds, buildStateBadge, playwrightStateBadge, candidateActionState } from '../lib/webBuilds';
+import { laneBadgeInfo } from '../lib/lanes';
 
 function formatDateTime(value) {
   if (!value) return '—';
@@ -74,6 +75,74 @@ function ReasonConfirmDialog({ title, message, reason, onReasonChange, confirmLa
             {busy ? 'Working…' : confirmLabel}
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function CandidateEvidenceModal({ gameId, candidate, onClose }) {
+  const [report, setReport] = useState(null);
+  const [images, setImages] = useState([]);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    const urls = [];
+    const headers = {};
+    const token = localStorage.getItem('vnm-token');
+    if (token) headers.Authorization = `Bearer ${token}`;
+    (async () => {
+      try {
+        const base = `/api/v1/library/${gameId}/candidates/${candidate.candidateId}/evidence`;
+        const repRes = await fetch(base, { headers });
+        if (repRes.ok) {
+          const rep = await rep.json();
+          if (!cancelled) setReport(rep);
+        }
+        const names = Array.isArray(candidate.playwrightSummary?.screenshots) && candidate.playwrightSummary.screenshots.length
+          ? candidate.playwrightSummary.screenshots : ['before.png', 'movie.png'];
+        for (const name of names.slice(0, 6)) {
+          try {
+            const imgRes = await fetch(`${base}/${encodeURIComponent(name)}`, { headers });
+            if (!imgRes.ok) continue;
+            const blob = await imgRes.blob();
+            const u = URL.createObjectURL(blob);
+            urls.push(u);
+            if (!cancelled) setImages(prev => [...prev, { name, url: u }]);
+          } catch { /* skip individual screenshot */ }
+        }
+        if (!cancelled) setLoading(false);
+      } catch (err) {
+        if (!cancelled) { setError(err.message || 'Could not load evidence.'); setLoading(false); }
+      }
+    })();
+    return () => { cancelled = true; urls.forEach(u => URL.revokeObjectURL(u)); };
+  }, [gameId, candidate.candidateId]);
+
+  return (
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
+      <div role="dialog" aria-modal="true" aria-label="Verification evidence" className="bg-gray-900 text-white rounded-xl border border-white/15 shadow-2xl w-full max-w-3xl max-h-[85vh] overflow-y-auto p-5 space-y-3" data-testid="candidate-evidence-modal">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-base font-semibold m-0">Verification evidence — {candidate.label || candidate.sdkLabel}</h3>
+          <button type="button" onClick={onClose} className="px-2.5 py-1 text-xs rounded bg-white/10 hover:bg-white/20">Close</button>
+        </div>
+        {loading && <p className="text-xs text-gray-400 m-0">Loading evidence…</p>}
+        {error && <p className="text-xs text-red-400 m-0">{error}</p>}
+        {!loading && !report && !error && <p className="text-xs text-gray-400 m-0">No evidence bundle report on disk for this candidate (verification may not have run on this server).</p>}
+        {report && (
+          <pre className="m-0 text-[11px] font-mono bg-black/40 rounded p-3 overflow-x-auto max-h-56">{JSON.stringify({ status: report.status, checks: report.checks, metrics: report.metrics, fatalError: report.fatalError, consoleErrors: (report.consoleErrors || []).slice(0, 8), httpFailures: (report.httpFailures || []).slice(0, 8) }, null, 2)}</pre>
+        )}
+        {images.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {images.map(img => (
+              <div key={img.name} className="space-y-1">
+                <p className="m-0 text-[11px] text-gray-400">{img.name}</p>
+                <img src={img.url} alt={`Verification screenshot ${img.name}`} className="w-full rounded border border-white/10" />
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -175,7 +244,17 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
   const [actionError, setActionError] = useState('');
   const [zipBusy, setZipBusy] = useState(false);
   const [zipError, setZipError] = useState('');
+  const [evidenceTarget, setEvidenceTarget] = useState(null);
   const zipInputRef = useRef(null);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const hasActiveCandidateWork = (game?.candidates || []).some(c =>
+    ['queued', 'building'].includes(c.buildStatus) || ['running', 'queued'].includes(c.playwrightStatus));
+  useEffect(() => {
+    if (!hasActiveCandidateWork) return undefined;
+    const timer = setTimeout(() => { onRefreshRef.current?.(); }, 5000);
+    return () => clearTimeout(timer);
+  }, [hasActiveCandidateWork, game?.candidates]);
 
   const loadSize = useCallback(async () => {
     if (!game?.id) return;
@@ -230,6 +309,16 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
       setActionError(err.message || 'Action failed.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleVerifyCandidate = async (candidateId) => {
+    try {
+      setActionError('');
+      await api.post(`/library/${game.id}/candidates/${candidateId}/verify`);
+      await onRefresh?.();
+    } catch (err) {
+      setActionError(err.message || 'Could not start verification.');
     }
   };
 
@@ -323,6 +412,11 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               >
                 {artifactPresent ? 'Active for Web play' : (ARTIFACT_STATE_LABELS[artifactState] || 'No active web build')}
               </span>
+              {game?.activeWebLane && (
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneBadgeInfo(game.activeWebLane).className}`} data-testid="active-web-lane-badge">
+                  {laneBadgeInfo(game.activeWebLane).label}
+                </span>
+              )}
             </div>
             {artifactPresent ? (
               <p className="m-0 text-xs text-gray-600 dark:text-gray-300">
@@ -339,7 +433,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               </p>
             )}
             {artifactPresent && (
-              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">{compressionText}</p>
+              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                {compressionText}{game.activeWebOfflineSupported === false ? ' · Online-only build (offline caching disabled)' : ''}
+              </p>
             )}
             <BuildMetaEditor
               gameId={game.id}
@@ -431,6 +527,11 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
           <ul className="space-y-3 m-0 p-0 list-none" data-testid="other-builds-list">
             {otherBuilds.map((b) => {
               const v = VERDICT_LABELS[b.verdict] || VERDICT_LABELS.untested;
+              const laneInfo = laneBadgeInfo(b.lane);
+              const buildBadge = buildStateBadge(b.buildStatus);
+              const pwBadge = playwrightStateBadge(b.playwrightStatus);
+              const state = candidateActionState(b);
+              const pw = b.playwrightSummary || null;
               return (
                 <li
                   key={b.candidateId}
@@ -438,17 +539,57 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                   className="candidate-row rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/40 p-3.5 w-full"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
+                    <div className="min-w-0 space-y-1.5 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-semibold text-gray-900 dark:text-white">Built with {b.sdkLabel}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneInfo.className}`} data-testid="candidate-lane-badge">{laneInfo.label}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${buildBadge.className}`}>{buildBadge.label}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${pwBadge.className}`} data-testid="candidate-playwright-badge" data-status={b.playwrightStatus}>{pwBadge.label}</span>
                         {b.label && <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium">{b.label}</span>}
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${v.className}`}>{v.label}</span>
                       </div>
                       <p className="m-0 text-xs text-gray-600 dark:text-gray-300">
-                        Built {formatDateTime(b.builtAt)}
+                        Lane: {b.lane || 'auto / policy'}
+                        {b.sdkTarget && b.hostSdkVersion && b.sdkTarget !== b.hostSdkVersion ? ` · target release ${b.sdkTarget}` : ''}
+                        {b.builtAt ? ` · built ${formatDateTime(b.builtAt)}` : (b.createdAt ? ` · queued ${formatDateTime(b.createdAt)}` : '')}
                         {' · '}{formatBytes(b.sizeBytes)}
                         {b.patchRevision != null ? ` · patches rev ${b.patchRevision}` : ''}
                       </p>
+                      <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                        {b.normalizerSummary?.totalRewrites != null ? `Normalizer: ${b.normalizerSummary.totalRewrites} rewrites` : ''}
+                        {b.normalizerSummary?.totalRewrites != null && b.videoExternalizedCount != null ? ' · ' : ''}
+                        {b.videoExternalizedCount != null ? `${b.videoExternalizedCount} externalized videos` : ''}
+                        {b.offlineSupported === false ? ' · Online-only build (no offline cache)' : ''}
+                      </p>
+                      {b.saveDomain && (
+                        <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                          Candidate saves isolated from production (domain <span className="font-mono">{b.saveDomain}</span>); saves do not carry over on promotion.
+                        </p>
+                      )}
+                      {b.buildStatus === 'failed' && (b.failureSummary?.primaryError || b.failureSummary?.stage) && (
+                        <div className="mt-1.5 rounded-md bg-red-500/10 border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto" data-testid="candidate-failure-summary">
+                          {b.failureSummary.stage ? `[${b.failureSummary.stage}] ` : ''}{b.failureSummary.primaryError || ''}
+                        </div>
+                      )}
+                      {pw && (
+                        <details className="mt-1 rounded-md border border-gray-200 dark:border-gray-700 bg-white/60 dark:bg-gray-900/50 px-2.5 py-1.5 text-[11px]" data-testid="candidate-verification-details">
+                          <summary className="cursor-pointer text-gray-600 dark:text-gray-300 select-none">
+                            Verification details{pw.metrics?.bootMs != null ? ` · boot ${(pw.metrics.bootMs / 1000).toFixed(1)}s` : ''}{pw.durationMs != null ? ` · took ${Math.round(pw.durationMs / 1000)}s` : ''}
+                          </summary>
+                          <div className="mt-1.5 space-y-1 text-gray-600 dark:text-gray-300">
+                            <p className="m-0">Checks: {Object.entries(pw.checks || {}).map(([k, val]) => `${k}=${val}`).join(', ') || '—'}</p>
+                            {pw.metrics?.videoDimensions && <p className="m-0">Video probe: {pw.metrics.videoDimensions[0]}×{pw.metrics.videoDimensions[1]} · advanced {(pw.metrics.videoCurrentTimeDelta || 0).toFixed(2)}s{pw.metrics.probeVideo ? ` (${pw.metrics.probeVideo})` : ''}</p>}
+                            {pw.metrics?.movieSkipReason && <p className="m-0">Movie probe skipped: {pw.metrics.movieSkipReason}</p>}
+                            {pw.fatalError && <p className="m-0 text-red-600 dark:text-red-300 break-words">{pw.fatalError}</p>}
+                            {(pw.consoleErrors || []).slice(0, 4).map((ce, idx) => <p key={idx} className="m-0 font-mono text-[10px] text-amber-700 dark:text-amber-300 break-words">{String(ce).slice(0, 240)}</p>)}
+                            <div>
+                              <button type="button" onClick={() => setEvidenceTarget(b)} data-testid="candidate-evidence-button" className="mt-1 px-2 py-1 rounded bg-indigo-600/15 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-600/25 font-medium">
+                                View evidence report &amp; screenshots
+                              </button>
+                            </div>
+                          </div>
+                        </details>
+                      )}
                       <p className="m-0 text-[11px] font-mono text-gray-400 dark:text-gray-500 break-all">{b.webBuildPath}</p>
                       <BuildMetaEditor
                         gameId={game.id}
@@ -478,27 +619,41 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                       )}
                       <button
                         type="button"
-                        onClick={() => { onClose?.(); navigate(`/play/${game.id}?candidate=${b.candidateId}`); }}
+                        disabled={!state.canTestPlay}
+                        onClick={() => { if (!state.canTestPlay) return; onClose?.(); navigate(`/play/${game.id}?candidate=${b.candidateId}`); }}
                         data-testid="candidate-test-play"
-                        title="Test in an isolated browser-local session. Saves made here do not carry over on promotion."
-                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white"
+                        title={state.canTestPlay ? 'Saves made here do not carry over on promotion. Test in an isolated candidate save sandbox.' : 'Test Play is available once candidate build files are staged.'}
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 disabled:hover:bg-blue-600"
                       >
                         Test Play
                       </button>
                       <button
                         type="button"
+                        disabled={!state.canVerify}
+                        onClick={() => handleVerifyCandidate(b.candidateId)}
+                        data-testid="candidate-verify"
+                        title="Run Playwright browser smoke verification on this candidate build"
+                        className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-purple-600/15 text-purple-700 dark:text-purple-200 hover:bg-purple-600/25 disabled:opacity-40"
+                      >
+                        {state.verifyRunning ? 'Verifying…' : 'Re-run verify'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!state.canPromote}
                         onClick={() => openDialog('promote', b)}
                         data-testid="candidate-promote"
-                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white"
+                        title={state.canPromote ? (state.promoteNeedsWarning ? 'Promote manually despite unpassed verification' : 'Promote verified candidate to active Web play') : 'Promote is disabled until build succeeds and verification finishes.'}
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 disabled:hover:bg-emerald-600"
                       >
                         Use for Web play
                       </button>
                       <button
                         type="button"
+                        disabled={!state.canRemove}
                         onClick={() => openDialog('destroy-candidate', b)}
                         data-testid="candidate-delete"
-                        title="Deletes build files from disk. Label, verdict, notes, reason, and build log record are kept under Build history."
-                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20"
+                        title="Deletes build files and isolated candidate sandbox saves from disk. Label, verdict, notes, reason, and build log record are kept under Build history."
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20 disabled:opacity-40"
                       >
                         Remove files
                       </button>
@@ -600,8 +755,8 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             : dialog.kind === 'abandon'
               ? 'Removes the active web build files and records this web build as abandoned. Other retained builds are unaffected.'
               : dialog.kind === 'promote'
-                ? `Makes this build (${formatDateTime(dialog.build.builtAt)}) the active web build. The previous active build moves into this slot, so you can switch back at any time. Gallery launch mode is unchanged.`
-                : `Deletes this build's files from disk (${bLabel(dialog.build)}). Its label, SDK target, verdict, notes, removal reason, and build log link are kept under Build history.`}
+                ? `${dialog.build.playwrightStatus !== 'passed' ? `⚠ Browser verification is ${dialog.build.playwrightStatus === 'failed' ? 'FAILED' : (dialog.build.playwrightStatus || 'not run').toUpperCase()} — promote anyway? ` : ''}Makes this build (${formatDateTime(dialog.build.builtAt)}) the active web build. The previous active build moves into this slot, so you can switch back at any time. Gallery launch mode is unchanged.`
+                : `Deletes this build's files and its isolated candidate sandbox saves from disk (${bLabel(dialog.build)}). Its label, SDK target, verdict, notes, removal reason, and build log link are kept under Build history.`}
           reason={reason}
           onReasonChange={dialog.kind === 'remove' || dialog.kind === 'abandon' || dialog.kind === 'destroy-candidate' ? setReason : undefined}
           confirmLabel={dialog.kind === 'remove' ? 'Remove files' : dialog.kind === 'abandon' ? 'Mark abandoned' : dialog.kind === 'promote' ? 'Use for Web play' : 'Remove files (keep record)'}
@@ -610,6 +765,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
           onConfirm={runDialogAction}
           onCancel={() => setDialog(null)}
         />
+      )}
+      {evidenceTarget && (
+        <CandidateEvidenceModal gameId={game.id} candidate={evidenceTarget} onClose={() => setEvidenceTarget(null)} />
       )}
     </section>
   );

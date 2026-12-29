@@ -380,22 +380,21 @@ Design (engine-source-derived contracts):
      timeout of e.g. 15s). Optional local save creation into an isolated verifier
      save slot name (`_vnm_verify_<id>`) — cleaned up in the isolated test
      namespace only.
-- **Probe injection hygiene**: verifier probes are injected by a dedicated
-  verifier plugin (`overlay` probe `.rpy` or runtime `renpy_exec` screen creation).
-  Prefer **runtime `renpy_exec` creation** over permanent `.rpy` probes in
-  promoted production builds so the promoted artifact contains zero test-only
-  labels or `Movie` overrides. Runtime probe construction via `renpy_exec` can
-  build a `renpy.display.screen` or directly instantiate
-  `renpy.display.video.Movie` wrapped in a `renpy.display.render`/`add` container
-  on a temporary layer, then hide it — exact displayable constructor signature
-  verified per lane against `renpy/display/video.py` `Movie.__init__` (both 7.6.3
-  and 8.5.2 accept `play=...`, `size=...`, `loop=...`). Recommended probe display helper: install a small
-  passive inert screen `.rpy` (e.g. `screen _vnm_verify_movie_screen(m): add m`,
-  with no label overrides and no URL checks) and show it from the verifier via
-  `renpy.show_screen("_vnm_verify_movie_screen", Movie(...))` through `renpy_exec`.
-  It is never shown during normal play and is recorded in the build manifest
-  (`containsVerifierHook: true`). `renpy.jump` is avoided because jumping via
-  `renpy_exec` raises `JumpException` through `py_exec`.
+- **Probe injection hygiene (implemented)**: `playwright_verifier.py` uses pure
+  runtime `renpy_exec` probe construction — instantiating
+  `renpy.display.video.Movie(play=<rel>, size=(640,360), loop=True)` with its own
+  `ensure_channels()` + `play(None)` lifecycle methods and stopping the channel
+  after sampling. Zero test-only `.rpy` files, labels, or `Movie` overrides are
+  added to the staged or promoted artifact. `renpy.jump` is avoided because
+  jumping via `renpy_exec` raises `JumpException` through `py_exec`.
+  Note on pyapp: `renpy.show_screen` is not bound on the bare `renpy` package
+  namespace there (it lives in `renpy.exports`), and scene-list mutations from
+  `py_exec` apply on the next interaction cycle — direct `Movie` lifecycle calls
+  start real `<video>` playback immediately on both lanes without needing a
+  script-level screen jump. Primary pass signal is the `<video>` element's decoded
+  dimensions and advancing `currentTime`; screenshots are reviewable evidence
+  (saved alongside `report.json` in `/web-builds/.vnm-evidence/<candidateId>/`,
+  outside build folders, served only through admin-authenticated API endpoints).
 - **Playwright result object**: `{status: "passed" | "failed" | "timeout" | "error",
   checks: {boot, scriptEntry, videoSupported, movieProbe, menuSmoke}, metrics:
   {bootMs, samples, videoCurrentTimeDelta, videoDimensions}, consoleErrors: [...],

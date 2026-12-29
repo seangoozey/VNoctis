@@ -183,13 +183,24 @@ export async function removeWebArtifacts(fastify, game, { state, reason = null, 
  * Old active build moves into the candidate's slot (metadata updated to match),
  * so promoting again or picking the old candidate swaps back.
  */
-export async function promoteCandidateBuild(fastify, game, candidate, actorUserId = null) {
+export async function promoteCandidateBuild(fastify, game, candidate, actorUserId = null, options = {}) {
+  const skipFileSwap = options?.skipFileSwap === true;
   const activeDir = activeDirNameForArtifacts(game);
   const activeRoot = activeBuildRoot(game);
   const candRoot = safeWebBuildPath(candidate.dirName);
   const expectedPrefix = safeWebBuildPath(`.vnm-candidates/${game.id}/`) + sep;
   if (!candRoot.startsWith(expectedPrefix) || candRoot === activeRoot) throw Object.assign(new Error('Candidate path is invalid.'), { statusCode: 400 });
-  const candExists = await stat(candRoot).then((s) => s.isDirectory()).catch(() => false);
+  const promotedSnapshot = {
+    id: candidate.id,
+    jobId: candidate.jobId || null,
+    builtAt: candidate.builtAt || null,
+    sdkTarget: candidate.sdkTarget || null,
+    label: candidate.label || null,
+    notes: candidate.notes || null,
+    lane: candidate.lane || null,
+    offlineSupported: candidate.offlineSupported == null ? null : Boolean(candidate.offlineSupported),
+  };
+  const candExists = skipFileSwap || await stat(candRoot).then((s) => s.isDirectory()).catch(() => false);
   if (!candExists || !(await stat(join(candRoot, 'index.html')).then((s) => s.isFile()).catch(() => false))) {
     throw Object.assign(new Error('Candidate build files are not present on disk.'), { statusCode: 404 });
   }
@@ -198,45 +209,47 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
   const oldActiveSize = oldActiveExisted ? await directorySizeBytes(activeRoot) : null;
 
   // 3-step swap on the same /web-builds filesystem through staging dir.
-  const stagingSwap = safeWebBuildPath(join('.vnm-staging', `promote-${candidate.id}`));
-  await rm(stagingSwap, { recursive: true, force: true });
-  await mkdir(dirname(stagingSwap), { recursive: true });
-  // Ensure parent dirs and trees allow cross-user rename (best-effort when non-owner).
-  await bestEffortChmod(dirname(candRoot), false);
-  await bestEffortChmod(candRoot, true);
-  if (oldActiveExisted) {
-    await bestEffortChmod(activeRoot, true);
-  }
-  try {
+  if (!skipFileSwap) {
+    const stagingSwap = safeWebBuildPath(join('.vnm-staging', `promote-${candidate.id}`));
+    await rm(stagingSwap, { recursive: true, force: true });
+    await mkdir(dirname(stagingSwap), { recursive: true });
+    // Ensure parent dirs and trees allow cross-user rename (best-effort when non-owner).
+    await bestEffortChmod(dirname(candRoot), false);
+    await bestEffortChmod(candRoot, true);
     if (oldActiveExisted) {
-      await renameWithRetry(activeRoot, stagingSwap);
+      await bestEffortChmod(activeRoot, true);
     }
     try {
-      await renameWithRetry(candRoot, activeRoot);
       if (oldActiveExisted) {
-        await renameWithRetry(stagingSwap, candRoot);
+        await renameWithRetry(activeRoot, stagingSwap);
+      }
+      try {
+        await renameWithRetry(candRoot, activeRoot);
+        if (oldActiveExisted) {
+          await renameWithRetry(stagingSwap, candRoot);
+        }
+      } catch (err) {
+        // Restore prior layout best-effort so a failed swap never strands or loses builds.
+        if (oldActiveExisted) {
+          const candMoved = await stat(activeRoot).then((s) => s.isDirectory()).catch(() => false);
+          const candBack = await stat(candRoot).then(() => true).catch(() => false);
+          if (candMoved && !candBack) {
+            await renameWithRetry(activeRoot, candRoot).catch(() => {});
+          }
+          const prevAtStaging = await stat(stagingSwap).then((s) => s.isDirectory()).catch(() => false);
+          if (prevAtStaging) {
+            await renameWithRetry(stagingSwap, activeRoot).catch(() => {});
+          }
+        }
+        throw err;
       }
     } catch (err) {
-      // Restore prior layout best-effort so a failed swap never strands or loses builds.
-      if (oldActiveExisted) {
-        const candMoved = await stat(activeRoot).then((s) => s.isDirectory()).catch(() => false);
-        const candBack = await stat(candRoot).then(() => true).catch(() => false);
-        if (candMoved && !candBack) {
-          await renameWithRetry(activeRoot, candRoot).catch(() => {});
-        }
-        const prevAtStaging = await stat(stagingSwap).then((s) => s.isDirectory()).catch(() => false);
-        if (prevAtStaging) {
-          await renameWithRetry(stagingSwap, activeRoot).catch(() => {});
-        }
-      }
-      throw err;
+      throw toSwapError(err);
     }
-  } catch (err) {
-    throw toSwapError(err);
   }
 
   const now = new Date();
-  if (oldActiveExisted) {
+  if (oldActiveExisted && !skipFileSwap) {
     await fastify.prisma.webBuildCandidate.update({
       where: { id: candidate.id },
       data: {
@@ -259,8 +272,20 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       sdkTarget: game.builtSdkTarget || null,
       source: game.buildSource || 'builder',
     }).catch(() => {});
-  } else {
+  } else if (!oldActiveExisted && !skipFileSwap) {
     await fastify.prisma.webBuildCandidate.delete({ where: { id: candidate.id } }).catch(() => {});
+  }
+  if (!skipFileSwap) {
+    const existingMarker = await readBuildMarker(activeRoot) || {};
+    await writeBuildMarker(activeRoot, {
+      ...existingMarker,
+      gameId: game.id,
+      jobId: promotedSnapshot.jobId,
+      builtAt: promotedSnapshot.builtAt ? new Date(promotedSnapshot.builtAt).toISOString() : null,
+      sdkTarget: promotedSnapshot.sdkTarget,
+      candidateId: promotedSnapshot.id,
+      lane: promotedSnapshot.lane,
+    }).catch(() => {});
   }
 
   let builtPatchRevision = game.builtPatchRevision ?? 0;
@@ -283,14 +308,14 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       webArtifactState: 'present',
       webArtifactUpdatedAt: now,
       webArtifactReason: null,
-      builtAt: candidate.builtAt || now,
-      builtSdkTarget: candidate.sdkTarget || game.builtSdkTarget || null,
+      builtAt: promotedSnapshot.builtAt ? new Date(promotedSnapshot.builtAt) : now,
+      builtSdkTarget: promotedSnapshot.sdkTarget || game.builtSdkTarget || null,
       builtPatchRevision,
-      activeBuildJobId: candidate.jobId || null,
-      webBuildLabel: candidate.label || null,
-      webBuildNotes: candidate.notes || null,
-      activeWebLane: candidate.lane || null,
-      activeWebOfflineSupported: candidate.offlineSupported == null ? null : Boolean(candidate.offlineSupported),
+      activeBuildJobId: promotedSnapshot.jobId || null,
+      webBuildLabel: promotedSnapshot.label || null,
+      webBuildNotes: promotedSnapshot.notes || null,
+      activeWebLane: promotedSnapshot.lane || null,
+      activeWebOfflineSupported: promotedSnapshot.offlineSupported == null ? null : Boolean(promotedSnapshot.offlineSupported),
       buildSource: 'builder',
     },
   });
@@ -301,7 +326,7 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
     previousBuiltAt: game.builtAt || null,
     previousSdkTarget: game.builtSdkTarget || null,
     previousPatchRevision: game.builtPatchRevision ?? null,
-    reason: `Promoted candidate ${candidate.id}`,
+    reason: options?.reason || `Promoted candidate ${candidate.id}`,
   });
   return updated;
 }

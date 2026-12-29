@@ -18,8 +18,9 @@ import { activeWebDirName, hasPresentWebArtifact } from '../services/launchMode.
 import {
   activeBuildRoot, activeDirNameForArtifacts, directorySizeBytes, removeWebArtifacts, promoteCandidateBuild,
   serializeCandidate, serializeArtifactEvent, safeWebBuildPath, recordArtifactEvent,
-  writeBuildMarker, webBuildsRoot,
+  writeBuildMarker, webBuildsRoot, candidateSandboxDomain,
 } from '../services/buildArtifacts.js';
+import { requestCandidateVerification } from '../services/candidateVerification.js';
 
 /**
  * Parse JSON string fields (tags, screenshots) on a game object.
@@ -676,8 +677,25 @@ export default async function libraryRoutes(fastify) {
     if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
     if (row.removedAt) return reply.code(409).send({ code: 'CANDIDATE_FILES_REMOVED', message: 'Files for this build were removed; only its history record and build log remain.' });
     if ((row.buildStatus || 'succeeded') !== 'succeeded') return reply.code(409).send({ code: 'CANDIDATE_BUILD_FAILED', message: 'A failed or unfinished candidate build cannot be promoted.' });
+    if (row.playwrightStatus === 'running' || row.playwrightStatus === 'queued') {
+      return reply.code(409).send({ code: 'CANDIDATE_VERIFICATION_RUNNING', message: 'Browser verification is still running — wait for it to finish or inspect before promoting.' });
+    }
     const updated = await promoteCandidateBuild(fastify, game, row, request.user?.userId || null);
     return { game: parseGameJsonFields(updated) };
+  });
+
+  fastify.post('/library/:gameId/candidates/:candidateId/verify', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const game = await fastify.prisma.game.findUnique({ where: { id: request.params.gameId } });
+    if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
+    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
+    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    try {
+      const result = await requestCandidateVerification(fastify, game, row, request.user?.userId || null);
+      return reply.code(202).send(result);
+    } catch (err) {
+      return reply.code(err.statusCode || 500).send({ code: err.code || 'VERIFY_REQUEST_FAILED', message: err.message || 'Could not start verification' });
+    }
   });
 
   // Retire (not delete) a candidate: deletes build files from disk, keeps row, verdict,
@@ -687,11 +705,23 @@ export default async function libraryRoutes(fastify) {
     const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
     if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
     if (row.removedAt) return { ok: true, bytesFreed: 0, alreadyRemoved: true };
+    if (row.buildStatus === 'queued' || row.buildStatus === 'building') {
+      return reply.code(409).send({ code: 'CANDIDATE_BUILD_IN_PROGRESS', message: 'Cancel the running build job before removing this candidate.' });
+    }
     const candRoot = safeWebBuildPath(row.dirName);
     const expectedPrefix = safeWebBuildPath(`.vnm-candidates/${request.params.gameId}/`) + sepPath;
     if (!candRoot.startsWith(expectedPrefix)) return reply.code(400).send({ code: 'INVALID_CANDIDATE_PATH', message: 'Candidate path is invalid.' });
     const bytes = await directorySizeBytes(candRoot);
     await rm(candRoot, { recursive: true, force: true });
+    // Delete the candidate's isolated cand-* sandbox saves, never production saves.
+    const sandboxDomain = candidateSandboxDomain(row);
+    let sandboxSavesDeleted = 0;
+    if (sandboxDomain.startsWith('cand-') && typeof fastify.prisma.saveDomainSnapshot?.deleteMany === 'function') {
+      const deleted = await fastify.prisma.saveDomainSnapshot.deleteMany({
+        where: { gameId: request.params.gameId, saveDomain: sandboxDomain },
+      }).catch(() => ({ count: 0 }));
+      sandboxSavesDeleted = deleted?.count || 0;
+    }
     const rawReason = typeof request.body?.reason === 'string' ? request.body.reason.trim().slice(0, 500) : '';
     const removedReason = rawReason || null;
     const now = new Date();
@@ -704,7 +734,40 @@ export default async function libraryRoutes(fastify) {
       bytesFreed: BigInt(bytes), previousBuiltAt: row.builtAt || null, previousSdkTarget: row.sdkTarget || null,
       reason: removedReason || `Candidate build removed (SDK ${row.sdkTarget || 'unknown'})`,
     });
-    return { ok: true, bytesFreed: bytes, removedAt: now.toISOString() };
+    return { ok: true, bytesFreed: bytes, removedAt: now.toISOString(), sandboxSavesDeleted };
+  });
+
+  // Authenticated evidence bundle access (kept outside nginx-served build dirs).
+  const evidenceRootFor = (candidateId) => safeWebBuildPath(`.vnm-evidence/${candidateId}`);
+
+  fastify.get('/library/:gameId/candidates/:candidateId/evidence', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
+    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    try {
+      const raw = await readFile(join(evidenceRootFor(row.id), 'report.json'), 'utf8');
+      return JSON.parse(raw);
+    } catch {
+      return reply.code(404).send({ code: 'EVIDENCE_NOT_FOUND', message: 'No verification report bundle on disk for this candidate.' });
+    }
+  });
+
+  fastify.get('/library/:gameId/candidates/:candidateId/evidence/:fileName', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    const { fileName } = request.params;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.(?:png|jpe?g)$/i.test(fileName) || fileName.includes('..')) {
+      return reply.code(400).send({ code: 'INVALID_EVIDENCE_FILE', message: 'Invalid evidence filename.' });
+    }
+    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
+    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    try {
+      const buf = await readFile(join(evidenceRootFor(row.id), fileName));
+      return reply.type(fileName.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg')
+        .header('Cache-Control', 'private, max-age=60')
+        .send(buf);
+    } catch {
+      return reply.code(404).send({ code: 'EVIDENCE_NOT_FOUND', message: 'Evidence screenshot not found.' });
+    }
   });
 
   /**

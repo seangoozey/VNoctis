@@ -1,5 +1,7 @@
-import { prepareGameSdk } from '../services/sdkJobs.js';
+import { gameSdkStatus, prepareGameSdk } from '../services/sdkJobs.js';
 import { validatePatchSnapshot } from '../services/patches.js';
+import { getWebBuilderFlags } from '../services/featureFlags.js';
+import { candidateSandboxDomain } from '../services/buildArtifacts.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -43,9 +45,10 @@ export default async function buildRoutes(fastify) {
     if (requestedLane !== null && !['py3-modern', 'py2-pyapp'].includes(requestedLane)) {
       return reply.code(400).send({ code: 'INVALID_LANE', message: "lane must be py3-modern or py2-pyapp when provided." });
     }
+    const flags = getWebBuilderFlags();
     const promoteOnPass = typeof request.body?.promoteOnPass === 'boolean'
       ? request.body.promoteOnPass
-      : slotRequest === 'auto';
+      : (flags.playwrightGate ? (slotRequest !== 'candidate' && !requestedLane) : slotRequest === 'auto');
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
     if (!['auto', 'active', 'candidate'].includes(slotRequest)) return reply.code(400).send({ message: "slot must be auto, active, or candidate." });
     if (game.sourceMissing) return reply.code(409).send({ code: 'SOURCE_MISSING', message: 'Game source folder is missing on disk. Restore or rescan the source folder before building.' });
@@ -63,14 +66,23 @@ export default async function buildRoutes(fastify) {
     const installedPatches = usePatches ? await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } }) : [];
     const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
     await validatePatchSnapshot(gameId, patches);
-    const laneHostTarget = requestedLane === 'py2-pyapp' ? '7.6.3' : null;
+    let laneHostTarget = requestedLane === 'py2-pyapp' ? '7.6.3' : null;
+    if (!laneHostTarget && flags.pluginRegistry && flags.laneRouting) {
+      try {
+        const preview = await gameSdkStatus(fastify, game);
+        const major = preview?.gameVersion ? parseInt(String(preview.gameVersion).split('.')[0], 10) : null;
+        if (Number.isFinite(major) && major < 8) laneHostTarget = '7.6.3';
+      } catch { /* prepareGameSdk below surfaces status errors to caller */ }
+    }
     const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId, laneHostTarget);
     const sdkJobId = sdkPreparation.job?.id || null;
     const sdkTarget = sdkPreparation.status.targetRelease || sdkPreparation.status.release || null;
     const activePresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
     const activeDirName = game.webBuildDirName || game.directoryName;
     const sdkDiffers = Boolean(activePresent && sdkTarget && game.builtSdkTarget && sdkTarget !== game.builtSdkTarget);
-    const slot = slotRequest === 'auto' ? ((activePresent && (sdkDiffers || !usePatches)) ? 'candidate' : 'active') : slotRequest;
+    // When the Playwright gate is enabled, every build lands in candidate staging
+    // first so unverified output never overwrites the active web build.
+    const slot = flags.playwrightGate ? 'candidate' : (slotRequest === 'auto' ? ((activePresent && (sdkDiffers || !usePatches)) ? 'candidate' : 'active') : slotRequest);
     const candidateId = slot === 'candidate' ? randomUUID() : null;
     const targetSubdir = candidateId ? `.vnm-candidates/${gameId}/${candidateId}` : activeDirName;
 
@@ -109,14 +121,17 @@ export default async function buildRoutes(fastify) {
             label: buildLabel,
             promoteOnPass,
             playwrightStatus: 'not-run',
+            saveDomain: candidateSandboxDomain({ id: candidateId }),
           },
         });
       }
       return job;
     });
-    await fastify.jobRunner.log(buildJob.id, slot === 'candidate' ? `[queued] Candidate build accepted (SDK target ${sdkTarget || 'policy'}) — active web build will not be replaced.` : '[queued] Build accepted. Preparation continues in the background.');
+    await fastify.jobRunner.log(buildJob.id, slot === 'candidate'
+      ? `[queued] Candidate build accepted (SDK target ${sdkTarget || 'policy'}) — active web build will not be replaced.${flags.playwrightGate ? (promoteOnPass ? ' Playwright verification runs before auto-promotion.' : ' Candidate stays staged for manual review.') : ''}`
+      : '[queued] Build accepted. Preparation continues in the background.');
     fastify.jobRunner.wake();
-    return reply.code(202).send({ jobId: buildJob.id, status: 'queued', slot, ...(candidateId ? { candidateId } : {}), sdkJobId });
+    return reply.code(202).send({ jobId: buildJob.id, status: 'queued', slot, ...(candidateId ? { candidateId, promoteOnPass } : {}), sdkJobId });
   });
 
   /**

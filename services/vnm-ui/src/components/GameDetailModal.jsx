@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import CompressionOptions from './CompressionOptions';
 import GameSdkStatus from './GameSdkStatus';
+import { laneDefaultForEngineVersion, laneHostRelease, laneBadgeInfo, defaultPromoteOnPass } from '../lib/lanes';
 import WebPreflight from './WebPreflight';
 import ScreenshotLightbox from './ScreenshotLightbox';
 import MetadataEditModal from './MetadataEditModal';
@@ -71,6 +72,11 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showBuildOptions, setShowBuildOptions] = useState(false);
   const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, slot: 'auto', usePatches: true, ready: false });
+  const [lanePreviewSdk, setLanePreviewSdk] = useState(null);
+  const [laneOverride, setLaneOverride] = useState('');
+  const [promoteOnPassDraft, setPromoteOnPassDraft] = useState(true);
+  const [promoteOnPassTouched, setPromoteOnPassTouched] = useState(false);
+  const [laneHostCache, setLaneHostCache] = useState([]);
   const [buildNotice, setBuildNotice] = useState('');
   const [modeArtifactPrompt, setModeArtifactPrompt] = useState(null);
   const [artifactActionBusy, setArtifactActionBusy] = useState(false);
@@ -258,7 +264,20 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const handleBuild = useCallback(() => {
     if (buildTriggered) return;
     setShowBuildOptions(true);
+    setLaneOverride('');
+    setPromoteOnPassTouched(false);
   }, [buildTriggered]);
+
+  useEffect(() => {
+    if (!showBuildOptions) return undefined;
+    let active = true;
+    api.get('/sdk').then(res => { if (active) setLaneHostCache(Array.isArray(res?.items) ? res.items : []); })
+      .catch(() => { if (active) setLaneHostCache([]); });
+    api.get(`/games/${gameId}/sdk`)
+      .then(res => { if (active) setLanePreviewSdk({ gameVersion: res?.gameVersion || null, lanePreview: res?.lanePreview || null }); })
+      .catch(() => { if (active) setLanePreviewSdk(null); });
+    return () => { active = false; };
+  }, [showBuildOptions, gameId]);
 
   const handleCompressionChange = useCallback((opts) => {
     setBuildOptions(previous => ({ ...previous, ...opts }));
@@ -271,6 +290,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     setBuildNotice('');
     setBuildSubmitting(true);
     const slot = buildOptions.slot || 'auto';
+    const pwGateEnabled = lanePreviewSdk?.lanePreview?.flags?.playwrightGate === true;
+    const effectivePromote = promoteOnPassTouched
+      ? promoteOnPassDraft
+      : defaultPromoteOnPass(slot, laneOverride, pwGateEnabled);
     try {
         const result = await api.post(`/build/${gameId}`, {
           compressAssets: buildOptions.compressAssets,
@@ -278,13 +301,18 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
           slot,
           usePatches: buildOptions.usePatches !== false,
           ...(buildLabel.trim() ? { buildLabel: buildLabel.trim() } : {}),
+          ...(laneOverride ? { lane: laneOverride } : {}),
+          ...(pwGateEnabled ? { promoteOnPass: effectivePromote } : {}),
         });
         // Close Build Options only after the server accepted the job (202).
         setBuildLabel('');
         setShowBuildOptions(false);
         if (result.slot === 'candidate') {
-          // Candidate builds never touch active buildStatus.
-          setBuildNotice(`Candidate build queued (SDK target ${result.sdkTarget || 'policy'}). Active web build is unchanged.`);
+          // Candidate builds never touch active buildStatus directly.
+          const autoNote = pwGateEnabled
+            ? (result.promoteOnPass ? ' Will auto-promote if build and browser verification pass.' : ' Stays in candidate slot for manual review.')
+            : '';
+          setBuildNotice(`Candidate build queued (SDK target ${result.sdkTarget || 'policy'}). Active web build is unchanged.${autoNote}`);
           await refetchGame();
         } else {
           setGame(previous => ({ ...previous, buildStatus: 'queued', buildJobId: result.jobId }));
@@ -296,7 +324,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
         buildSubmittingRef.current = false;
         setBuildSubmitting(false);
     }
-  }, [gameId, buildTriggered, buildOptions, buildLabel, refetchGame]);
+  }, [gameId, buildTriggered, buildOptions, buildLabel, laneOverride, lanePreviewSdk, promoteOnPassDraft, promoteOnPassTouched, refetchGame]);
 
   const handleModeArtifactChoice = useCallback(async (choice) => {
     if (artifactActionBusy) return;
@@ -1051,6 +1079,71 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
               </p>
             </div>
             <WebPreflight gameId={gameId} />
+            {(() => {
+              const laneFlags = lanePreviewSdk?.lanePreview?.flags || null;
+              const laneRoutingOn = Boolean(laneFlags?.laneRouting && laneFlags?.pluginRegistry);
+              const pwGateOn = laneFlags?.playwrightGate === true;
+              const defaultLane = laneDefaultForEngineVersion(lanePreviewSdk?.gameVersion, laneRoutingOn);
+              const effectiveLane = laneOverride || defaultLane;
+              const effectiveHostRelease = laneHostRelease(effectiveLane);
+              const effectivePromote = promoteOnPassTouched ? promoteOnPassDraft : defaultPromoteOnPass(buildOptions.slot || 'auto', laneOverride, pwGateOn);
+              const hostCached = laneHostCache.some(item => item.release === effectiveHostRelease);
+              const laneBadge = laneBadgeInfo(effectiveLane);
+              return (
+                <div className="mb-3 rounded-lg border border-indigo-500/25 bg-indigo-500/5 p-3 space-y-2 text-left text-xs" data-testid="build-lane-preview">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-gray-800 dark:text-gray-100">Web lane preview</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneBadge.className}`} data-testid="build-lane-badge">{laneBadge.label}</span>
+                  </div>
+                  <p className="m-0 text-gray-600 dark:text-gray-300">
+                    Game engine: <strong>Ren'Py {lanePreviewSdk?.gameVersion || 'unknown'}</strong>
+                    {' · '}Lane: <span className="font-mono">{effectiveLane}</span>
+                    {laneOverride ? ' (admin override)' : ' (lane default)'}
+                    {' · '}Pinned host SDK: <strong>{effectiveHostRelease}</strong>
+                  </p>
+                  <p className={`m-0 ${hostCached ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`} data-testid="build-lane-host-cache">
+                    {hostCached ? `✓ Host SDK ${effectiveHostRelease} is cached on this server.` : `Host SDK ${effectiveHostRelease} is not cached yet — Start Build queues a dedicated SDK download Job first.`}
+                  </p>
+                  {effectiveLane === 'py2-pyapp' && (
+                    <p className="m-0 text-purple-700 dark:text-purple-300">Py2 lane notes: online play only in v1 (no offline cache); saves use an isolated py2 save domain; host SDK is always 7.6.3 regardless of target dropdown.</p>
+                  )}
+                  <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                    {pwGateOn
+                      ? 'Browser smoke verification is enabled: builds stage as candidates and only verified ones auto-promote.'
+                      : 'Browser verification gate is off (WEB_PLAYWRIGHT_GATE=false on server) — selected build destination applies directly.'}
+                  </p>
+                  <details className="pt-1" data-testid="build-lane-advanced">
+                    <summary className="cursor-pointer text-gray-600 dark:text-gray-300 select-none font-medium">Advanced lane override &amp; auto-promotion</summary>
+                    <div className="mt-2 space-y-2">
+                      <label className="block text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-lane-select">Lane override</label>
+                      <select
+                        id="build-lane-select"
+                        data-testid="build-lane-select"
+                        value={laneOverride}
+                        onChange={(e) => setLaneOverride(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
+                      >
+                        <option value="">Auto (lane default from engine version)</option>
+                        <option value="py3-modern">Modern Py3 (py3-modern — host SDK 8.5.2)</option>
+                        <option value="py2-pyapp">Py2 Native Runtime (py2-pyapp — pinned host SDK 7.6.3)</option>
+                      </select>
+                      {pwGateOn && (
+                        <label className="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={effectivePromote}
+                            onChange={(e) => { setPromoteOnPassTouched(true); setPromoteOnPassDraft(e.target.checked); }}
+                            data-testid="build-promote-on-pass"
+                            className="w-3.5 h-3.5 rounded border-gray-400 text-blue-600"
+                          />
+                          Auto-promote if build and browser verification pass
+                        </label>
+                      )}
+                    </div>
+                  </details>
+                </div>
+              );
+            })()}
             {buildError && (
               <div role="alert" data-testid="build-options-error" className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 space-y-2">
                 <p className="m-0 font-semibold">Could not start build</p>

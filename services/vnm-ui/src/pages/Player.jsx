@@ -218,8 +218,11 @@ export default function Player() {
     (async () => {
       try {
         const old = await offlineGame(game.id).catch(() => null);
-        const result = (isOffline || navigator.onLine === false) && old?.prepared && old.game.builtAt === game.builtAt
-          ? { src: old.scope + 'index.html' } : await prepareGameCache(game);
+        const onlineOnlyLane = game.activeWebOfflineSupported === false;
+        const result = onlineOnlyLane
+          ? { src: game.webBuildPath + '/index.html' }
+          : ((isOffline || navigator.onLine === false) && old?.prepared && old.game.builtAt === game.builtAt
+            ? { src: old.scope + 'index.html' } : await prepareGameCache(game));
         await retainGameAccess(game, user?.userId, result).catch(() => {});
         if (!cancelled) { setCacheLaunch({ ...result, key: launchKey }); setCacheWarning(result.warning || ''); }
       } catch { if (!cancelled) setCacheLaunch({ src: game.webBuildPath + '/index.html', key: launchKey }); }

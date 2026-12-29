@@ -1,0 +1,598 @@
+"""Headless Chromium smoke verifier for staged candidate web builds.
+
+Runs inside vnm-builder with local-only static serving (ephemeral 127.0.0.1 port,
+byte-range support for video) and service workers blocked. Never uses a human
+user's token or save domain; local saves are round-tripped only inside the
+throwaway browser context. Results and screenshots are written to an evidence
+directory outside the candidate build folder so promotion/retirement never moves
+or deletes the evidence bundle.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERIFIER_VERSION = 1
+VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
+MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
+_CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
+
+_EXTRA_MIME = {
+    ".js": "application/javascript",
+    ".wasm": "application/wasm",
+    ".zip": "application/zip",
+    ".webp": "image/webp",
+    ".webm": "video/webm",
+    ".mp4": "video/mp4",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
+    ".data": "application/octet-stream",
+}
+
+_PYAPP_VERBOSE_RE = re.compile(r"^(?:#|import [A-Za-z0-9_.]+ #)")
+
+
+def _concurrency_semaphore() -> threading.Semaphore:
+    try:
+        limit = max(1, int(os.environ.get("PLAYWRIGHT_CONCURRENCY", "1")))
+    except ValueError:
+        limit = 1
+    with MIN_CONCURRENCY_SEM_GUARD:
+        sem = _CONCURRENCY_SEMAPHORES.get(limit)
+        if sem is None:
+            sem = threading.Semaphore(limit)
+            _CONCURRENCY_SEMAPHORES[limit] = sem
+        return sem
+
+
+def pick_probe_video(output_dir: str | Path) -> str | None:
+    """Return a browser-decodable .webm path relative to game/ (images/ preferred)."""
+    game_dir = Path(output_dir) / "game"
+    if not game_dir.is_dir():
+        return None
+    candidates: list[str] = []
+    for root, dirs, files in os.walk(game_dir):
+        dirs.sort()
+        for name in sorted(files):
+            if name.lower().endswith(".webm"):
+                rel = (Path(root) / name).relative_to(game_dir).as_posix()
+                candidates.append(rel)
+    if not candidates:
+        return None
+
+    def _rank(rel: str):
+        in_images = rel.lower().startswith("images/")
+        return (0 if in_images else 1, len(rel), rel)
+
+    return sorted(candidates, key=_rank)[0]
+
+
+def count_externalized_videos(output_dir: str | Path) -> int:
+    """Count externalized video entries in renpyweb_remote_files.txt, else disk videos."""
+    manifest = Path(output_dir) / "game" / "renpyweb_remote_files.txt"
+    if manifest.is_file():
+        count = 0
+        try:
+            lines = manifest.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            stripped = line.strip().lower()
+            if stripped.startswith("video ") or stripped in ("video -", "video"):
+                count += 1
+        if count:
+            return count
+    count = 0
+    for root, _dirs, files in os.walk(Path(output_dir) / "game"):
+        for name in files:
+            if name.lower().endswith(VIDEO_EXTENSIONS):
+                count += 1
+    return count
+
+
+def _is_ignored_console_error(text: str, url: str = "") -> bool:
+    if "favicon.ico" in (url or "") or "favicon.ico" in text:
+        return True
+    if _PYAPP_VERBOSE_RE.match(text.strip()):
+        return True
+    return False
+
+
+def _make_static_handler(root: Path):
+    root_resolved = root.resolve()
+    mime_map = dict(mimetypes.types_map)
+    mime_map.update(_EXTRA_MIME)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):  # keep verifier quiet; report collects HTTP >=400
+            return
+
+        def _serve(self, head_only: bool):
+            parsed = urllib.parse.urlsplit(self.path)
+            rel = urllib.parse.unquote(parsed.path).lstrip("/") or "index.html"
+            if rel == "favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+            fp = (root_resolved / rel).resolve()
+            if not str(fp).startswith(str(root_resolved) + os.sep) and fp != root_resolved:
+                self.send_response(403)
+                self.end_headers()
+                return
+            if fp.is_dir():
+                fp = fp / "index.html"
+            if not fp.is_file():
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            size = fp.stat().st_size
+            ctype = mime_map.get(fp.suffix.lower()) or "application/octet-stream"
+            range_header = self.headers.get("Range")
+            start, end = 0, size - 1
+            status = 200
+            if range_header and range_header.startswith("bytes="):
+                m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+                if m and (m.group(1) or m.group(2)):
+                    if m.group(1):
+                        start = int(m.group(1))
+                        end = int(m.group(2)) if m.group(2) else size - 1
+                    else:
+                        suffix = int(m.group(2))
+                        start = max(0, size - suffix)
+                    end = min(end, size - 1)
+                    if start > end or start >= size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+                    status = 206
+            length = max(0, end - start + 1)
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            if head_only:
+                return
+            try:
+                with fp.open("rb") as fh:
+                    fh.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = fh.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            self._serve(False)
+
+        def do_HEAD(self):
+            self._serve(True)
+
+    return Handler
+
+
+_REXEC_JS = r"""async ({ script, ms }) => {
+  if (typeof window.renpy_exec !== 'function') return { ok: false, timeout: false, error: 'no-bridge' };
+  let timer = null;
+  try {
+    const run = Promise.resolve().then(() => window.renpy_exec(script));
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('__vnm_verify_timeout__')), ms);
+    });
+    const value = await Promise.race([run, timeout]);
+    return { ok: true, timeout: false, value: value === undefined ? null : value };
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : String(err);
+    return {
+      ok: false,
+      timeout: msg.indexOf('__vnm_verify_timeout__') !== -1,
+      error: msg.slice(0, 600),
+      traceback: err && err.traceback ? String(err.traceback).slice(0, 1500) : null,
+    };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}"""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _save_json(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    tmp.replace(path)
+
+
+def concise_summary(report: dict, evidence_rel_dir: str | None = None) -> dict:
+    """Bounded DB-safe summary from a full verifier report."""
+    metrics = report.get("metrics") or {}
+    return {
+        "status": report.get("status", "error"),
+        "checks": report.get("checks") or {},
+        "metrics": {
+            "bootMs": metrics.get("bootMs"),
+            "renderer": metrics.get("renderer"),
+            "videoDimensions": metrics.get("videoDimensions"),
+            "videoCurrentTimeDelta": metrics.get("videoCurrentTimeDelta"),
+            "probeVideo": metrics.get("probeVideo"),
+            "screenshotBytesDiffer": metrics.get("screenshotBytesDiffer"),
+            "movieSkipReason": metrics.get("movieSkipReason"),
+            "localSaveRoundtrip": metrics.get("localSaveRoundtrip"),
+        },
+        "consoleErrors": (report.get("consoleErrors") or [])[:10],
+        "tracebacks": (report.get("tracebacks") or [])[:5],
+        "httpFailures": (report.get("httpFailures") or [])[:10],
+        "screenshots": report.get("screenshots") or [],
+        "durationMs": report.get("durationMs"),
+        "verifierVersion": VERIFIER_VERSION,
+        "evidenceDir": evidence_rel_dir,
+        "fatalError": report.get("fatalError"),
+    }
+
+
+def run_web_build_verification(
+    output_dir: str | Path,
+    evidence_dir: str | Path,
+    *,
+    lane: str = "py3-modern",
+    boot_timeout_sec: int | None = None,
+    expect_video: bool = True,
+    keep_open: bool = False,
+) -> dict:
+    """Run Playwright verification synchronously (call via asyncio.to_thread)."""
+    try:
+        limit_timeout = int(boot_timeout_sec or os.environ.get("PLAYWRIGHT_BOOT_TIMEOUT_SEC", "180"))
+    except ValueError:
+        limit_timeout = 180
+
+    out_dir = Path(output_dir)
+    ev_dir = Path(evidence_dir)
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    started_at = _utc_now_iso()
+    t_start = time.monotonic()
+
+    report = {
+        "status": "error",
+        "lane": lane,
+        "checks": {
+            "boot": "not-run",
+            "scriptEntry": "not-run",
+            "videoSupported": "not-run",
+            "movieProbe": "not-run",
+            "menuSmoke": "not-run",
+        },
+        "metrics": {},
+        "consoleErrors": [],
+        "tracebacks": [],
+        "httpFailures": [],
+        "screenshots": [],
+        "startedAt": started_at,
+        "finishedAt": None,
+        "durationMs": None,
+        "verifierVersion": VERIFIER_VERSION,
+        "fatalError": None,
+    }
+
+    def _finish(status: str, fatal_error: str | None = None):
+        report["status"] = status
+        report["fatalError"] = fatal_error
+        report["finishedAt"] = _utc_now_iso()
+        report["durationMs"] = int((time.monotonic() - t_start) * 1000)
+        _save_json(ev_dir / "report.json", report)
+        return report
+
+    if not (out_dir / "index.html").is_file():
+        report["checks"]["boot"] = "failed"
+        return _finish("failed", "index.html missing from staged build")
+
+    with _concurrency_semaphore():
+        from playwright.sync_api import sync_playwright  # lazy import: optional outside gate
+
+        handler_cls = _make_static_handler(out_dir)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_address[1]}/index.html"
+        browser = None
+        context = None
+
+        try:
+            with sync_playwright() as p:
+                launch_kwargs = {
+                    "headless": True,
+                    "args": [
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--autoplay-policy=no-user-gesture-required",
+                        "--use-gl=angle",
+                        "--use-angle=swiftshader",
+                        "--enable-webgl",
+                    ],
+                }
+                exe_override = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+                if exe_override:
+                    launch_kwargs["executable_path"] = exe_override
+                browser = p.chromium.launch(**launch_kwargs)
+                context = browser.new_context(
+                    service_workers="block",
+                    viewport={"width": 1280, "height": 720},
+                )
+                page = context.new_page()
+
+                def _on_console(msg):
+                    try:
+                        if msg.type != "error":
+                            return
+                        text = msg.text or ""
+                        loc = (msg.location or {}).get("url", "") if isinstance(msg.location, dict) else ""
+                    except Exception:
+                        return
+                    if not _is_ignored_console_error(text, loc):
+                        report["consoleErrors"].append(text[:600])
+
+                page.on("console", _on_console)
+                page.on("pageerror", lambda err: report["tracebacks"].append(str(err)[:1000]))
+
+                def _on_response(resp):
+                    try:
+                        if resp.status >= 400 and "favicon.ico" not in resp.url:
+                            report["httpFailures"].append(f"{resp.status} {resp.url[-160:]}")
+                    except Exception:
+                        pass
+
+                page.on("response", _on_response)
+
+                def rexec(script: str, ms: int):
+                    try:
+                        return page.evaluate(_REXEC_JS, {"script": script, "ms": ms})
+                    except Exception as exc:
+                        return {"ok": False, "timeout": False, "error": str(exc)[:500], "traceback": None}
+
+                page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+                t_boot = time.monotonic()
+                ready = False
+                boot_status_text = ""
+                while time.monotonic() - t_boot < limit_timeout:
+                    hb = rexec("result = 6 * 7", 5000)
+                    if hb.get("ok") and hb.get("value") == 42:
+                        ready = True
+                        break
+                    try:
+                        boot_status_text = page.evaluate(
+                            "() => { const el = document.getElementById('status'); return el ? String(el.textContent || '').slice(0, 200) : ''; }"
+                        )
+                    except Exception:
+                        pass
+                    time.sleep(2)
+
+                report["metrics"]["bootMs"] = int((time.monotonic() - t_boot) * 1000)
+                if not ready:
+                    report["checks"]["boot"] = "timeout"
+                    report["metrics"]["bootStatusText"] = boot_status_text
+                    try:
+                        before = ev_dir / "boot-timeout.png"
+                        page.screenshot(path=str(before), timeout=10000)
+                        report["screenshots"].append(before.name)
+                    except Exception:
+                        pass
+                    return _finish("timeout", f"Game did not reach interaction loop within {limit_timeout}s")
+
+                report["checks"]["boot"] = "passed"
+                try:
+                    before_path = ev_dir / "before.png"
+                    page.screenshot(path=str(before_path), timeout=15000)
+                    report["screenshots"].append(before_path.name)
+                except Exception:
+                    before_path = None
+
+                entry = rexec(
+                    "import renpy, json\n"
+                    "try:\n"
+                    "    import renpy.audio.webaudio as _wa\n"
+                    "    _vs = bool(_wa.video_supported())\n"
+                    "except Exception:\n"
+                    "    _vs = False\n"
+                    "result = json.dumps({\n"
+                    "    'renderer': str(renpy.session.get('renderer')),\n"
+                    "    'videoSupported': _vs,\n"
+                    "    'savedir': str(renpy.config.savedir),\n"
+                    "    'laneCheck': True,\n"
+                    "})",
+                    15000,
+                )
+                entry_data = {}
+                if entry.get("ok") and isinstance(entry.get("value"), str):
+                    try:
+                        entry_data = json.loads(entry["value"])
+                    except Exception:
+                        entry_data = {}
+                if entry.get("ok"):
+                    report["checks"]["scriptEntry"] = "passed"
+                else:
+                    report["checks"]["scriptEntry"] = "timeout" if entry.get("timeout") else "failed"
+                    report["metrics"]["scriptEntryError"] = entry.get("error")
+                report["metrics"]["renderer"] = entry_data.get("renderer")
+                report["metrics"]["rendererVideoSupported"] = entry_data.get("videoSupported")
+
+                if report["checks"]["scriptEntry"] == "passed":
+                    renderer_ok = entry_data.get("renderer") in ("gl2", "gles2")
+                    video_ok = bool(renderer_ok and entry_data.get("videoSupported"))
+                    report["checks"]["videoSupported"] = "passed" if video_ok else ("failed" if expect_video else "skipped")
+
+                # Movie probe with a local .webm relative to game/.
+                probe_rel = pick_probe_video(out_dir) if expect_video else None
+                report["metrics"]["probeVideo"] = probe_rel
+                matched_video_delta = 0.0
+                dimensions = None
+                if not expect_video:
+                    report["checks"]["movieProbe"] = "skipped"
+                    report["metrics"]["movieSkipReason"] = "expect-video-false"
+                elif not probe_rel:
+                    report["checks"]["movieProbe"] = "skipped"
+                    report["metrics"]["movieSkipReason"] = "no-webm-assets"
+                elif report["checks"]["scriptEntry"] != "passed":
+                    report["checks"]["movieProbe"] = "not-run"
+                else:
+                    start_py = (
+                        "import renpy, json, renpy.display.video as dv\n"
+                        f"_vm = dv.Movie(play={json.dumps(probe_rel)}, size=(640, 360), loop=True)\n"
+                        "_vm.ensure_channels()\n"
+                        "_vm.play(None)\n"
+                        "renpy.game._vnm_verify_movie = _vm\n"
+                        "result = json.dumps({'channel': str(_vm.channel), 'ok': True})\n"
+                    )
+                    started_probe = rexec(start_py, 15000)
+                    if not started_probe.get("ok"):
+                        report["checks"]["movieProbe"] = "timeout" if started_probe.get("timeout") else "failed"
+                        report["metrics"]["movieError"] = started_probe.get("error")
+                        report["metrics"]["movieTraceback"] = started_probe.get("traceback")
+                    else:
+                        channel_info = {}
+                        try:
+                            channel_info = json.loads(started_probe.get("value") or "{}")
+                        except Exception:
+                            pass
+                        channel_name = channel_info.get("channel") or "movie"
+                        samples = []
+                        for _ in range(6):
+                            time.sleep(1.0)
+                            snap = page.evaluate(
+                                "() => Array.from(document.querySelectorAll('video')).map(v => ({"
+                                "src: v.currentSrc || v.src || '', readyState: v.readyState, currentTime: v.currentTime || 0,"
+                                " videoWidth: v.videoWidth || 0, videoHeight: v.videoHeight || 0,"
+                                " error: v.error ? v.error.code : null}))"
+                            )
+                            samples.append(snap)
+                        report["metrics"]["samples"] = samples
+                        base_name = probe_rel.rsplit("/", 1)[-1]
+                        matching = []
+                        for snap in samples:
+                            for v in snap:
+                                decoded_src = urllib.parse.unquote(v.get("src") or "")
+                                if probe_rel in decoded_src or decoded_src.endswith("/" + base_name):
+                                    if v.get("error") is None:
+                                        matching.append(v)
+                        if matching:
+                            times = [m["currentTime"] for m in matching]
+                            matched_video_delta = max(times) - min(times)
+                            dims = (matching[-1].get("videoWidth"), matching[-1].get("videoHeight"))
+                            if dims[0]:
+                                dimensions = [dims[0], dims[1]]
+                        report["metrics"]["videoCurrentTimeDelta"] = matched_video_delta
+                        report["metrics"]["videoDimensions"] = dimensions
+                        ok_video = bool(dimensions and dimensions[0] > 0 and matched_video_delta > 0.5)
+                        report["checks"]["movieProbe"] = "passed" if ok_video else "failed"
+                        try:
+                            after_path = ev_dir / "movie.png"
+                            page.screenshot(path=str(after_path), timeout=15000)
+                            report["screenshots"].append(after_path.name)
+                        except Exception:
+                            after_path = None
+                        if before_path and after_path and before_path.is_file() and after_path.is_file():
+                            report["metrics"]["screenshotBytesDiffer"] = (
+                                before_path.read_bytes() != after_path.read_bytes()
+                            )
+                        # Stop channel cleanly after sampling.
+                        rexec(
+                            "import renpy\n"
+                            f"renpy.audio.music.stop(channel={json.dumps(channel_name)}, fadeout=0)\n"
+                            "result = True\n",
+                            8000,
+                        )
+
+                # Non-destructive menu/loop smoke + local isolated save roundtrip.
+                if report["checks"]["scriptEntry"] == "passed":
+                    save_py = (
+                        "import os, json, renpy\n"
+                        "import renpy.loadsave as ls\n"
+                        "try:\n"
+                        "    ls.save('_vnm_verify_local')\n"
+                        "except Exception:\n"
+                        "    ls.save('1-1')\n"
+                        "sd = str(renpy.config.savedir)\n"
+                        "names = sorted(os.listdir(sd)) if os.path.isdir(sd) else []\n"
+                        "result = json.dumps({'savedir': sd, 'found': any('_vnm_verify_local' in n for n in names), 'count': len(names)})\n"
+                    )
+                    s_res = rexec(save_py, 20000)
+                    fs_flushed = False
+                    try:
+                        fs_flushed = bool(page.evaluate(
+                            "() => new Promise(resolve => { const f = (window.Module && window.Module.FS) || window.FS;"
+                            " if (!f || !f.syncfs) return resolve(false); f.syncfs(false, e => resolve(!e)); })"
+                        ))
+                    except Exception:
+                        fs_flushed = False
+                    s_data = {}
+                    if s_res.get("ok") and isinstance(s_res.get("value"), str):
+                        try:
+                            s_data = json.loads(s_res["value"])
+                        except Exception:
+                            s_data = {}
+                    roundtrip_ok = bool(s_res.get("ok") and s_data.get("found") and fs_flushed)
+                    report["metrics"]["localSaveRoundtrip"] = roundtrip_ok
+                    report["checks"]["menuSmoke"] = "passed" if roundtrip_ok else "failed"
+                else:
+                    report["checks"]["menuSmoke"] = "not-run"
+
+                failed_checks = []
+                timeout_checks = []
+                for key in ("boot", "scriptEntry", "menuSmoke"):
+                    if report["checks"][key] == "failed":
+                        failed_checks.append(key)
+                    elif report["checks"][key] == "timeout":
+                        timeout_checks.append(key)
+                if expect_video:
+                    if report["checks"]["videoSupported"] == "failed":
+                        failed_checks.append("videoSupported")
+                    if report["checks"]["movieProbe"] == "failed":
+                        failed_checks.append("movieProbe")
+                    elif report["checks"]["movieProbe"] == "timeout":
+                        timeout_checks.append("movieProbe")
+
+                if report["tracebacks"] or failed_checks:
+                    return _finish("failed", ("Failed checks: " + ", ".join(failed_checks)) if failed_checks else "Unhandled page errors recorded")
+                if timeout_checks:
+                    return _finish("timeout", "Timeout in: " + ", ".join(timeout_checks))
+                return _finish("passed")
+
+        except Exception as exc:  # verifier infrastructure or Playwright failure
+            report["tracebacks"].append(str(exc)[:1500])
+            return _finish("error", f"Verifier exception: {str(exc)[:600]}")
+        finally:
+            try:
+                if context is not None:
+                    context.close()
+            except Exception:
+                pass
+            try:
+                if browser is not None:
+                    browser.close()
+            except Exception:
+                pass
+            server.shutdown()
+            server.server_close()

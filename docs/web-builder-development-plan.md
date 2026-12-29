@@ -819,6 +819,81 @@ Tests & gates for Phase 5:
 - UI unit tests (`vitest`/existing UI test setup) + real Playwright end-to-end test
   of candidate card actions and Build Options default `promoteOnPass` behavior.
 
+Implementation notes (Phase 5 verified):
+- `playwright_verifier.py` uses Python Playwright `1.63.0` (aligned with UI's
+  Playwright version) and Chromium installed into `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`
+  (world-readable so `gosu $PUID` non-root users can launch it). Local static
+  server binds `127.0.0.1` on an ephemeral port with byte-range support and runs
+  in a thread; `service_workers="block"`; no `vnm-token` or real user save domain
+  is used. Probe constructs `renpy.display.video.Movie` at runtime via `renpy_exec`
+  (`ensure_channels()` + `play(None)`) — zero test-only `.rpy` files or labels are
+  shipped into production builds (pipeline §Stage 7 preferred hygiene). Primary
+  pass signal is `<video>` `videoWidth > 0`, `readyState >= 2`, `currentTime` delta
+  `> 0.5s`, and `error === null`; screenshots are saved as reviewable evidence.
+  Without local `.webm` assets `movieProbe` is `skipped` (`no-webm-assets`) rather
+  than failing. Menu smoke includes an isolated local save roundtrip into
+  `config.savedir` flushed via `FS.syncfs(false)`. Full `report.json` + PNG
+  screenshots are written to `/web-builds/.vnm-evidence/<candidateId>/` — outside
+  both build folders and nginx-served routes — and exposed only via admin API
+  evidence endpoints. `PLAYWRIGHT_CONCURRENCY` (default 1) caps concurrent runs.
+- When `WEB_PLAYWRIGHT_GATE=true` (default false):
+  - API `POST /build` routes every slot request into candidate staging
+    (`.vnm-candidates/<gameId>/<candidateId>`), so unverified builds never touch
+    active production files or `Game.buildStatus`. `promoteOnPass` defaults to
+    true for normal `auto`/`active` requests without explicit `lane` override and
+    false for explicit `candidate` slot or explicit `lane` override.
+  - Builder publishes staged output into the candidate directory, sends a
+    `building` callback with `stage="verifying"` (candidate becomes
+    `buildStatus: 'succeeded'`, `playwrightStatus: 'running'`, Test Play enabled),
+    runs Playwright verification, and sends final `done` with `playwrightStatus`,
+    `playwrightSummary`, and `videoExternalizedCount`. Failed `web_build` records
+    a failed candidate card and never runs verification. Verifier exceptions map
+    to `playwrightStatus: 'error'` without failing an already completed build.
+  - API auto-promotes only when `playwrightStatus === 'passed'` and
+    `promoteOnPass` is true, via `promoteCandidateOnce` (per-candidate async lock
+    + fresh DB re-checks + `game.activeBuildJobId !== jobId` idempotency guard).
+    Existing reversible `promoteCandidateBuild` swap preserves prior active files
+    and leaves manual `Game.launchMode` unchanged. Promoted active `.vnm-build.json`
+    carries `candidateId` and `lane` for startup reconciliation.
+  - Manual `promote` returns `409 CANDIDATE_VERIFICATION_RUNNING` while
+    verification is running. Candidate `verify` endpoint (admin) queues builder
+    `/verify-candidate` re-verification and reports via
+    `POST /internal/candidates/:candidateId/verification`. Candidate destroy
+    (`DELETE`) is blocked while queued/building, deletes build files and the
+    candidate's `cand-*` `SaveDomainSnapshot` rows (never `default`/`py2` saves),
+    and keeps the retired record, label/notes/reason, logs, and evidence bundle.
+  - Startup `reconcileCandidatePromotions` restores leftover
+    `.vnm-staging/promote-<cid>` folders into missing active/candidate slots
+    (never deleting build folders) and syncs `Game` pointers from active
+    `.vnm-build.json` markers when disk swap completed before DB commit.
+  - Auto lane routing: when `WEB_PLUGIN_REGISTRY` and `WEB_LANE_ROUTING` are on
+    and no explicit lane is given, API inspects `gameVersion` and prepares pinned
+    host SDK `7.6.3` via the SDK Job for `< 8.0` games so builder's `py2-pyapp`
+    host lookup is satisfied. Build Options shows lane preview, pinned host SDK
+    cache status, advanced lane override, and `promoteOnPass` checkbox (auto-default
+    via `defaultPromoteOnPass` until manually touched). Candidate cards render
+    lane badge (`Modern Py3` indigo / `Py2 Native Runtime` purple — distinct from
+    Gallery Web blue/Native green badges), host SDK, build and Playwright badges,
+    normalizer/video facts, sandbox save note, failure summary, expandable
+    verification details, evidence report/screenshot modal, and independent
+    Test Play / Re-run verify / Use for Web play / Remove files actions. Active
+    card shows lane badge and online-only note; `Player.jsx` skips game-cache
+    preparation when `activeWebOfflineSupported === false`.
+- Verification run locally:
+  - API: 147 tests (146 pass, 1 skip, 0 fail), including 4 candidate-verification
+    integration tests covering the 4 outcome combinations, promote-during-verify
+    block, re-run verify flow, evidence admin auth, sandbox save cleanup on
+    destroy, 7.6.3 auto-host preparation, and idempotent crash reconciliation.
+  - UI: 182 tests pass and `npm run build` succeeds.
+  - Builder: 85 feature unit tests pass in a full dependency venv; real Python
+    Playwright verifier passed in Chrome on staged pyapp build (`bootMs` ~3.2s,
+    1080p Movie probe advancing 5.0s, local save roundtrip true) and modern 8.5.2
+    build (`bootMs` ~3.1s, GL2 videoSupported, `movieProbe` cleanly skipped for
+    zero `.webm`, local save roundtrip true); full `build_game` with
+    `WEB_PLAYWRIGHT_GATE=true` and `candidate_id` completed in ~14s build + real
+    Playwright pass, writing `.vnm-evidence/<cid>/report.json` + screenshots and
+    sending `verifying` stage + `done` with `playwrightStatus: 'passed'`.
+
 ### Phase 6 — Monkeypatch screening in preflight & routing (Size M)
 
 Deliverables:

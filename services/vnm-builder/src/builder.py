@@ -1,6 +1,7 @@
 """Core Ren'Py web-build logic — SDK detection, subprocess execution, API callbacks."""
 
 import asyncio
+import json
 import os
 import shutil
 import signal
@@ -315,6 +316,7 @@ class RenPyBuilder:
         target_subdir: str | None = None,
         lane: str | None = None,
         plugin_overrides: dict | None = None,
+        candidate_id: str | None = None,
     ):
         """Execute the Ren'Py web build for a game.
 
@@ -660,6 +662,12 @@ class RenPyBuilder:
             # ── Success ─────────────────────────────────────
             reusable = await owned_file_work(write_assets, output_dir, compress_stats)
             await _log(f'[vnm-builder] {reusable} optimized images indexed in the published build; no separate image cache retained.')
+            from playwright_verifier import count_externalized_videos, concise_summary
+            video_externalized_count = count_externalized_videos(output_dir)
+            if candidate_id or plugin_mode:
+                callback_extra["videoExternalizedCount"] = video_externalized_count
+                callback_extra.setdefault("lane", effective_lane)
+                callback_extra.setdefault("hostSdkVersion", sdk_version)
             write_build_marker(
                 output_dir, game_id, job_id, sdk_version, "builder",
                 extra=({"lane": effective_lane, "hostSdkVersion": sdk_version, "manifestVersion": 1}
@@ -676,6 +684,35 @@ class RenPyBuilder:
                 f"({elapsed:.1f}s)"
             )
             save_directory = read_save_metadata(metadata_file)
+
+            if candidate_id and _env_flag("WEB_PLAYWRIGHT_GATE"):
+                await self._notify_api_status(job_id, "building", stage="verifying", extra={"candidateId": candidate_id})
+                await _log(f"[vnm-builder] Running Playwright smoke verification (lane={effective_lane})…")
+                ev_dir = self.web_builds_path / ".vnm-evidence" / candidate_id
+                try:
+                    from playwright_verifier import run_web_build_verification
+                    pw_report = await asyncio.to_thread(
+                        run_web_build_verification,
+                        target_dir,
+                        ev_dir,
+                        lane=effective_lane,
+                        expect_video=True,
+                    )
+                    callback_extra["playwrightStatus"] = pw_report.get("status", "error")
+                    callback_extra["playwrightSummary"] = concise_summary(pw_report, f".vnm-evidence/{candidate_id}")
+                    boot_ms = ((pw_report.get("metrics") or {}).get("bootMs"))
+                    await _log(
+                        f"[vnm-builder] Playwright verification result: {pw_report.get('status')} "
+                        f"(boot {boot_ms} ms; checks {json.dumps(pw_report.get('checks') or {})})"
+                    )
+                except Exception as verify_exc:
+                    logger.exception("Playwright verifier crashed for candidate %s", candidate_id)
+                    callback_extra["playwrightStatus"] = "error"
+                    callback_extra["playwrightSummary"] = {
+                        "status": "error", "fatalError": str(verify_exc)[:400], "checks": {},
+                    }
+                    await _log(f"[vnm-builder] Playwright verifier error (candidate build retained): {verify_exc}")
+
             await self._notify_api_status(
                 job_id,
                 "done",
