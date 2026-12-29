@@ -178,9 +178,24 @@ init python:
             return original_get_web_destination(project_arg)
 
         globals()["get_web_destination"] = vnm_get_web_destination
+        # Python 2 zipfile defaults allowZip64=False; legacy build_web zips the
+        # whole web folder into destination + '.zip' (which the builder deletes),
+        # failing with LargeZipFile once central directory offsets exceed 2-4 GB.
+        import zipfile as _vnm_zipfile
+        _vnm_orig_zipfile_cls = _vnm_zipfile.ZipFile
+
+        class _VnmZip64ZipFile(_vnm_orig_zipfile_cls):
+            def __init__(self, file, mode="r", compression=_vnm_zipfile.ZIP_STORED,
+                         allowZip64=True, *args, **kwargs):
+                _vnm_orig_zipfile_cls.__init__(
+                    self, file, mode=mode, compression=compression,
+                    allowZip64=True, *args, **kwargs)
+
+        _vnm_zipfile.ZipFile = _VnmZip64ZipFile
         try:
             build_web(p=p, gui=False)
         finally:
+            _vnm_zipfile.ZipFile = _vnm_orig_zipfile_cls
             globals()["get_web_destination"] = original_get_web_destination
         return False
 
