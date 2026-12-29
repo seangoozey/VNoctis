@@ -89,15 +89,32 @@ export async function recordArtifactEvent(prisma, data) {
   return prisma.gameArtifactEvent.create({ data }).catch(() => null);
 }
 
+export const SAVE_DOMAIN_PATTERN = /^(?:default|py2|cand-[0-9a-f]{12})$/;
+
+export function candidateSandboxDomain(c) {
+  if (c?.saveDomain && SAVE_DOMAIN_PATTERN.test(c.saveDomain) && c.saveDomain !== 'default') return c.saveDomain;
+  const hex = String(c?.id || '').replace(/[^a-f0-9]/gi, '').toLowerCase();
+  return `cand-${hex.slice(0, 12).padEnd(12, '0')}`;
+}
+
+function safeJson(value) {
+  if (value == null || value === '') return null;
+  if (typeof value === 'object') return value;
+  try { return JSON.parse(String(value)); } catch { return null; }
+}
+
 export function serializeCandidate(c) {
   if (!c) return null;
+  const buildStatus = c.buildStatus || 'succeeded';
   return {
     id: c.id,
     gameId: c.gameId,
     dirName: c.dirName,
     jobId: c.jobId || null,
     sdkTarget: c.sdkTarget || null,
+    hostSdkVersion: c.hostSdkVersion || c.sdkTarget || null,
     builtAt: c.builtAt || null,
+    completedAt: c.completedAt || null,
     sizeBytes: c.sizeBytes != null ? Number(c.sizeBytes) : null,
     verdict: c.verdict || 'untested',
     label: c.label || null,
@@ -105,6 +122,21 @@ export function serializeCandidate(c) {
     removedAt: c.removedAt || null,
     removedReason: c.removedReason || null,
     createdAt: c.createdAt,
+    buildStatus,
+    artifactsAvailable: !c.removedAt && buildStatus === 'succeeded',
+    failureSummary: safeJson(c.failureSummary),
+    lane: c.lane || null,
+    sourceProfile: c.sourceProfile || null,
+    saveDomain: candidateSandboxDomain(c),
+    promoteOnPass: c.promoteOnPass == null ? false : Boolean(c.promoteOnPass),
+    offlineSupported: c.offlineSupported == null ? null : Boolean(c.offlineSupported),
+    videoExternalizedCount: c.videoExternalizedCount != null ? Number(c.videoExternalizedCount) : null,
+    normalizerSummary: safeJson(c.normalizerSummary),
+    pluginSummary: safeJson(c.pluginSummary),
+    playwrightStatus: c.playwrightStatus || 'not-run',
+    playwrightSummary: safeJson(c.playwrightSummary),
+    verifiedAt: c.verifiedAt || null,
+    promotedAt: c.promotedAt || null,
     webBuildPath: `/web-builds/${c.dirName}`,
   };
 }

@@ -3,6 +3,7 @@ import { currentFile, currentManifest } from '../services/saveManifest.js';
 import { extractSavePreview, SAVE_PREVIEW_VERSION } from '../services/savePreview.js';
 import { expandReferences, referenceSnapshot } from '../services/saveReferences.js';
 import { archive, canonical, collectBlobs, digest, ensureCurrentVersion, prepareFiles, prune, pruneAll, readCurrent, readVersion, saveChecksum, saveKind, writeCurrent, writeTransaction } from '../services/saveHistory.js';
+import { SAVE_DOMAIN_PATTERN } from '../services/buildArtifacts.js';
 
 export const MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024;
 
@@ -81,6 +82,88 @@ export default async function savesRoutes(fastify) {
     retentionTimer.unref();
   });
   fastify.addHook('onClose', async () => { clearInterval(retentionTimer); await retentionTask; });
+  const SIDECAR_DOMAIN_ROUTES = new Set([
+    '/games/:gameId/saves', '/games/:gameId/saves/directory', '/games/:gameId/saves/files/:hash',
+  ]);
+  fastify.addHook('preHandler', async (request, reply) => {
+    const domain = request.query?.saveDomain ?? request.body?.saveDomain;
+    if (domain === undefined || domain === null) return;
+    if (typeof domain !== 'string' || !SAVE_DOMAIN_PATTERN.test(domain)) {
+      return reply.code(400).send({ code: 'INVALID_SAVE_DOMAIN', message: 'Invalid save domain.' });
+    }
+    const routePath = request.routeOptions?.url || String(request.url).split('?')[0];
+    const templatePath = routePath.includes('/games/') ? routePath.slice(routePath.indexOf('/games/')) : routePath;
+    if (domain !== 'default' && !SIDECAR_DOMAIN_ROUTES.has(templatePath)) {
+      return reply.code(400).send({ code: 'SAVE_DOMAIN_UNSUPPORTED', message: 'This save operation does not support alternate save domains.' });
+    }
+  });
+  const requestDomain = (request) => request.query?.saveDomain || request.body?.saveDomain || 'default';
+  const domainWhere = (request, domain) => ({ userId: request.user.userId, gameId: request.params.gameId, saveDomain: domain });
+
+  const sidecarDirectory = async (request, reply, domain) => {
+    const { directory } = request.body || {};
+    await fastify.prisma.saveDomainSnapshot.upsert({
+      where: { userId_gameId_saveDomain: domainWhere(request, domain) },
+      create: { ...domainWhere(request, domain), directory },
+      update: { directory },
+    });
+    return { directory };
+  };
+
+  const sidecarDownload = async (request, domain) => {
+    const key = domainWhere(request, domain);
+    const row = await fastify.prisma.saveDomainSnapshot.findUnique({ where: { userId_gameId_saveDomain: key } });
+    const ack = request.query.uploadId && row?.uploadId === request.query.uploadId ? {
+      revision: row.revision, serverRevision: row.revision, checksum: row.checksum,
+      disposition: 'current', versionId: null, branchId: null, saveChecksum: row.saveChecksum,
+    } : null;
+    return {
+      revision: row?.revision || 0, checksum: row?.checksum || undefined, uploadId: row?.uploadId || null,
+      deltaUploads: false, previewDownloads: false, referenceUploads: false, fileDownloads: false,
+      snapshot: row?.payload ? JSON.parse(row.payload) : null,
+      saveDirectory: row?.directory || null, saveBuildVersion: null,
+      saveChecksum: row?.saveChecksum || saveChecksum({ files: [] }), saveDomain: domain, acknowledgement: ack,
+    };
+  };
+
+  const sidecarUpload = async (request, reply, domain) => {
+    const { revision, snapshot, delta, fileSnapshot, uploadId = null, alternate = false } = request.body || {};
+    if (delta !== undefined || fileSnapshot !== undefined) {
+      return reply.code(409).send({ message: 'Full snapshot required for this save domain.', code: 'SAVE_BASE_CHANGED' });
+    }
+    if (!Number.isSafeInteger(revision) || revision < 0 || revision >= 2147483647 ||
+        !validateSnapshot(snapshot) ||
+        (uploadId !== null && (typeof uploadId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(uploadId))) ||
+        typeof alternate !== 'boolean') {
+      return reply.code(400).send(snapshotValidationError(snapshot) || { code: 'SAVE_INVALID_SNAPSHOT', message: 'A full save snapshot is required for this save domain.' });
+    }
+    const copy = canonical(snapshot);
+    const payload = JSON.stringify(copy);
+    const checksum = digest(payload);
+    const slotsChecksum = saveChecksum(copy);
+    const id = uploadId || digest(`${revision}:${payload}`);
+    const key = domainWhere(request, domain);
+    const result = await writeTransaction(fastify.prisma, async tx => {
+      const state = await tx.saveDomainSnapshot.findUnique({ where: { userId_gameId_saveDomain: key } });
+      if (state?.uploadId === id && state.checksum === checksum) {
+        return { revision: state.revision, serverRevision: state.revision, checksum: state.checksum,
+          disposition: 'current', versionId: null, branchId: null, saveChecksum: state.saveChecksum };
+      }
+      if (state && revision !== state.revision && !alternate) {
+        return { error: 'Server saves changed; retry with the complete snapshot.', code: 'SAVE_BASE_CHANGED', status: 409 };
+      }
+      const nextRevision = (state?.revision || 0) + 1;
+      const data = { revision: nextRevision, payload, checksum, saveChecksum: slotsChecksum, uploadId: id };
+      await tx.saveDomainSnapshot.upsert({
+        where: { userId_gameId_saveDomain: key },
+        create: { ...key, ...data }, update: data,
+      });
+      return { revision: nextRevision, serverRevision: nextRevision, checksum,
+        disposition: 'current', versionId: null, branchId: null, saveChecksum: slotsChecksum };
+    });
+    return result.error ? reply.code(result.status || 409).send({ message: result.error, code: result.code }) : result;
+  };
+
   const options = {
     bodyLimit: Math.ceil(MAX_SNAPSHOT_BYTES * 4 / 3) + 8 * 1024 * 1024,
     onRequest: async request => { request.saveStartedAt = performance.now(); },
@@ -89,6 +172,7 @@ export default async function savesRoutes(fastify) {
     } }, querystring: { type: 'object', properties: {
       uploadId: { type: 'string', maxLength: 128, pattern: '^[A-Za-z0-9_-]+$' },
       manifest: { type: 'string', enum: ['1'] },
+      saveDomain: { type: 'string', pattern: '^(?:default|py2|cand-[0-9a-f]{12})$' },
     } } },
     preHandler: async (request, reply) => {
       if (!request.user?.userId) return reply.code(401).send({ message: 'Authentication required' });
@@ -107,6 +191,8 @@ export default async function savesRoutes(fastify) {
         (buildVersion !== null && (typeof buildVersion !== 'string' || buildVersion.length > 40))) {
       return reply.code(400).send({ message: 'Invalid runtime save directory.' });
     }
+    const domain = requestDomain(request);
+    if (domain !== 'default') return sidecarDirectory(request, reply, domain);
     const key = { userId: request.user.userId, gameId: request.params.gameId };
     const accepted = await writeTransaction(fastify.prisma, async tx => {
       const game = await tx.game.findUnique({ where: { id: key.gameId }, select: { builtAt: true } });
@@ -118,6 +204,8 @@ export default async function savesRoutes(fastify) {
     return { directory };
   });
   fastify.get('/games/:gameId/saves', options, async request => {
+    const domain = requestDomain(request);
+    if (domain !== 'default') return sidecarDownload(request, domain);
     return writeTransaction(fastify.prisma, async tx => {
       const state = await tx.saveSyncState.findUnique({ where: {
         userId_gameId: { userId: request.user.userId, gameId: request.params.gameId },
@@ -154,10 +242,12 @@ export default async function savesRoutes(fastify) {
       } },
       querystring: { type: 'object', required: ['revision'], properties: {
         revision: { type: 'integer', minimum: 0, maximum: 2147483647 },
+        saveDomain: { type: 'string', pattern: '^(?:default|py2|cand-[0-9a-f]{12})$' },
       } },
     },
   };
   fastify.get('/games/:gameId/saves/files/:hash', fileOptions, async (request, reply) => {
+    if (requestDomain(request) !== 'default') return reply.code(404).send({ message: 'Save file not found.' });
     const result = await writeTransaction(fastify.prisma, async tx => {
       const state = await tx.saveSyncState.findUnique({ where: { userId_gameId: {
         userId: request.user.userId, gameId: request.params.gameId,
@@ -232,6 +322,8 @@ export default async function savesRoutes(fastify) {
       measuredAt = now;
     };
     mark('beforeHandlerMs');
+    const domain = requestDomain(request);
+    if (domain !== 'default') return sidecarUpload(request, reply, domain);
     const { revision, snapshot, delta, fileSnapshot, uploadId = null, baseSaveChecksum = null, alternate = false, branchId = null, deviceLabel = 'Browser' } = request.body || {};
     const incremental = delta !== undefined;
     const referenced = fileSnapshot !== undefined, encoded = incremental || referenced;

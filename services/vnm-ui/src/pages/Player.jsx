@@ -232,6 +232,9 @@ export default function Player() {
   const iframeBuildVersion = isCandidateMode && candidate
     ? (candidate.builtAt || candidate.id)
     : (game?.builtAt || '');
+  const iframeSaveDomain = isCandidateMode && candidate
+    ? (candidate.saveDomain || `cand-${String(candidate.id).replace(/[^a-f0-9]/gi, '').toLowerCase().slice(0, 12).padEnd(12, '0')}`)
+    : ((game?.activeWebLane === 'py2-pyapp' || game?.webBuildLane === 'py2-pyapp') ? 'py2' : 'default');
 
   // ------------------------------------------------------------------
   // Fullscreen helpers (disabled on iOS where the API is unsupported)
@@ -435,7 +438,7 @@ export default function Player() {
           <>
             <iframe
               ref={iframeRef}
-              src={`${cacheLaunch.src}${cacheLaunch.src.includes('?') ? '&' : '?'}vnmGame=${encodeURIComponent(gameId)}&vnmUser=${encodeURIComponent(user?.userId || '')}&vnmBuild=${encodeURIComponent(iframeBuildVersion)}&vnmBridge=${__SAVE_SYNC_VERSION__}`}
+              src={`${cacheLaunch.src}${cacheLaunch.src.includes('?') ? '&' : '?'}vnmGame=${encodeURIComponent(gameId)}&vnmUser=${encodeURIComponent(user?.userId || '')}&vnmBuild=${encodeURIComponent(iframeBuildVersion)}&vnmSaveDomain=${encodeURIComponent(iframeSaveDomain)}&vnmBridge=${__SAVE_SYNC_VERSION__}`}
               title={title}
               sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-downloads"
               allow="autoplay; fullscreen"
@@ -457,7 +460,7 @@ export default function Player() {
                     Exit to active build
                   </button>
                 </div>
-                <p data-testid="candidate-save-notice" className="m-0 text-[11px] text-amber-200/90 text-center">Game saves from Test Play will not carry over on promotion (kept in this browser only).</p>
+                <p data-testid="candidate-save-notice" className="m-0 text-[11px] text-amber-200/90 text-center">Game saves from Test Play will not carry over on promotion (isolated Test Play save sandbox).</p>
               </div>
             )}
             {cacheWarning && <div role="status" aria-label="Game download notice" className="absolute z-40 top-16 left-4 right-4 sm:left-auto sm:max-w-md rounded-lg bg-amber-950/95 text-amber-100 p-3 text-sm flex items-start gap-3 shadow-lg">

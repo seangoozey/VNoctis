@@ -675,6 +675,7 @@ export default async function libraryRoutes(fastify) {
     const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
     if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
     if (row.removedAt) return reply.code(409).send({ code: 'CANDIDATE_FILES_REMOVED', message: 'Files for this build were removed; only its history record and build log remain.' });
+    if ((row.buildStatus || 'succeeded') !== 'succeeded') return reply.code(409).send({ code: 'CANDIDATE_BUILD_FAILED', message: 'A failed or unfinished candidate build cannot be promoted.' });
     const updated = await promoteCandidateBuild(fastify, game, row, request.user?.userId || null);
     return { game: parseGameJsonFields(updated) };
   });

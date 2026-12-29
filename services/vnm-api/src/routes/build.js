@@ -39,6 +39,13 @@ export default async function buildRoutes(fastify) {
     if (rawLabel.length > 120) return reply.code(400).send({ message: 'buildLabel must be 120 characters or fewer.' });
     const buildLabel = rawLabel || null;
     const slotRequest = request.body?.slot || 'auto';
+    const requestedLane = request.body?.lane ?? null;
+    if (requestedLane !== null && !['py3-modern', 'py2-pyapp'].includes(requestedLane)) {
+      return reply.code(400).send({ code: 'INVALID_LANE', message: "lane must be py3-modern or py2-pyapp when provided." });
+    }
+    const promoteOnPass = typeof request.body?.promoteOnPass === 'boolean'
+      ? request.body.promoteOnPass
+      : slotRequest === 'auto';
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
     if (!['auto', 'active', 'candidate'].includes(slotRequest)) return reply.code(400).send({ message: "slot must be auto, active, or candidate." });
     if (game.sourceMissing) return reply.code(409).send({ code: 'SOURCE_MISSING', message: 'Game source folder is missing on disk. Restore or rescan the source folder before building.' });
@@ -78,10 +85,32 @@ export default async function buildRoutes(fastify) {
       if (!usePatches) jobInput.usePatches = false;
       if (targetSubdir !== game.directoryName) jobInput.targetSubdir = targetSubdir;
       if (slot !== 'active') jobInput.slot = slot;
-      if (candidateId) jobInput.candidateId = candidateId;
+      if (candidateId) {
+        jobInput.candidateId = candidateId;
+        jobInput.promoteOnPass = promoteOnPass;
+        if (requestedLane) jobInput.lane = requestedLane;
+      }
       if (sdkJobId) jobInput.sdkJobId = sdkJobId;
       await tx.workJob.create({ data: { id: job.id, kind: 'build', ownerId: request.user?.userId, gameId,
         title: game.vndbTitle || game.extractedTitle, input: JSON.stringify(jobInput) } });
+      if (candidateId && tx.webBuildCandidate?.create) {
+        await tx.webBuildCandidate.create({
+          data: {
+            id: candidateId,
+            gameId,
+            dirName: targetSubdir,
+            jobId: job.id,
+            sdkTarget: sdkTarget || null,
+            hostSdkVersion: sdkTarget || null,
+            lane: requestedLane || null,
+            buildStatus: 'queued',
+            verdict: 'untested',
+            label: buildLabel,
+            promoteOnPass,
+            playwrightStatus: 'not-run',
+          },
+        });
+      }
       return job;
     });
     await fastify.jobRunner.log(buildJob.id, slot === 'candidate' ? `[queued] Candidate build accepted (SDK target ${sdkTarget || 'policy'}) — active web build will not be replaced.` : '[queued] Build accepted. Preparation continues in the background.');
@@ -307,6 +336,15 @@ export default async function buildRoutes(fastify) {
         completedAt: new Date(),
       },
     });
+    try {
+      const cancelledInput = work?.input ? JSON.parse(work.input) : {};
+      if (cancelledInput.candidateId && fastify.prisma.webBuildCandidate?.updateMany) {
+        await fastify.prisma.webBuildCandidate.updateMany({
+          where: { id: cancelledInput.candidateId, buildStatus: { in: ['queued', 'building'] } },
+          data: { buildStatus: 'cancelled', completedAt: new Date() },
+        });
+      }
+    } catch { /* candidate cancellation metadata is best-effort */ }
 
     // Reset the game's build status
     await fastify.prisma.game.updateMany({

@@ -12,11 +12,12 @@ const saveHash = copy => createHash('sha256').update(JSON.stringify((copy?.files
   .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))).digest('hex');
 
 // Model the IDBFS populate/flush boundary rather than Ren'Py save semantics.
-function browser(server, databases, { user = 'A', game = 'X', metadata = new Map(), choices = [], savedir, buildVersion = null, adapter = false } = {}) {
+function browser(server, databases, { user = 'A', game = 'X', metadata = new Map(), choices = [], savedir, buildVersion = null, adapter = false, saveDomain = null } = {}) {
   server.receipts ||= new Map(); server.alternates ||= [];
   server.uploads ||= [];
   server.referenceVersions ||= new Map();
   const files = new Map(); const dirs = new Set([root]); const statuses = [], warnings = [], requestTimeouts = [];
+  const idbNames = [];
   const events = [];
   const backups = new Map();
   let interval, offline = false, encodings = 0;
@@ -53,7 +54,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
     }),
   };
   const context = {
-    location: { search: `?vnmGame=${game}&vnmUser=${user}&vnmBuild=${encodeURIComponent(buildVersion || '')}`, origin: 'https://vnm.test' },
+    location: { search: `?vnmGame=${game}&vnmUser=${user}&vnmBuild=${encodeURIComponent(buildVersion || '')}${saveDomain ? `&vnmSaveDomain=${encodeURIComponent(saveDomain)}` : ''}`, origin: 'https://vnm.test' },
     URLSearchParams, Uint8Array, AbortController, DOMException,
     ...(server.fileDownloads ? { crypto: webcrypto } : {}),
     ...(adapter ? { __VNM_SAVE_ADAPTER__: { version: 1, engine: '8.5.2.26010301' } } : {}),
@@ -69,6 +70,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
     Module: { FS: fs },
     ...(savedir === undefined ? {} : { renpy_get: async expression => { assert.equal(expression, 'config.savedir'); return savedir; } }),
     IDBFS: { getDB: (name, callback) => {
+      idbNames.push(name);
       if (!databases.has(name)) databases.set(name, { files: new Map() });
       const db = databases.get(name);
       db.transaction = () => {
@@ -120,6 +122,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
       }); return req;
     } },
     fetch: async (url, options) => {
+      server.requestUrls ||= []; server.requestUrls.push(`${options.method} ${url}`);
       if (options.method === 'GET') server.downloadAttempts = (server.downloadAttempts || 0) + 1;
       if (offline) throw new Error('network down');
       const key = `${user}:${game}`;
@@ -164,7 +167,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
           acknowledgement: server.receipts.get(`${key}:${id}`)?.response || null }) };
       }
       const body = JSON.parse(options.body);
-      if (url.endsWith('/directory') && options.method === 'POST') {
+      if (url.split('?')[0].endsWith('/directory') && options.method === 'POST') {
         server.directoryRequests = (server.directoryRequests || 0) + 1;
         if (server.directoryStatus === 409) return { ok: false, status: 409, json: async () => ({ code: 'SAVE_BUILD_CHANGED' }) };
         server.directories ||= new Map(); server.directories.set(key, body.directory);
@@ -221,7 +224,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
   context.window = context;
   vm.createContext(context); vm.runInContext(source, context);
   return {
-    fs, statuses, events, metadata, namespace, backups, prompts, warnings, requestTimeouts,
+    fs, statuses, events, metadata, namespace, backups, prompts, warnings, requestTimeouts, idbNames,
     flushMetrics: () => ({ active: activeFlushes, max: maxFlushes, calls: nativeFlushCalls }),
     runtime: () => context.vnmSaves,
     menuExport: () => context.onSavegamesExport(),
@@ -242,6 +245,33 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
     async retry() { await interval(); await settle(); },
   };
 }
+
+test('save domains isolate browser IDBFS and metadata namespaces and scope server requests', async () => {
+  const server = new Map();
+  const databases = new Map(), metadata = new Map();
+  const legacy = browser(server, databases, { metadata }); await legacy.start();
+  assert.ok(legacy.idbNames.includes('vnm-saves:A:X'), 'default domain keeps the legacy IDBFS name');
+  assert.ok(metadata.has('vnm-saves:A:X:meta'));
+  assert.ok(server.requestUrls.every(u => !u.includes('saveDomain=')), 'default domain never adds saveDomain query params');
+
+  const urlsBefore = server.requestUrls.length;
+  const py2 = browser(server, databases, { metadata, saveDomain: 'py2' }); await py2.start();
+  assert.ok(py2.idbNames.includes('vnm-saves:A:X:py2'), 'py2 domain uses its own IDBFS database');
+  assert.ok(py2.metadata.has('vnm-saves:A:X:py2:meta'));
+  const py2Urls = server.requestUrls.slice(urlsBefore);
+  assert.ok(py2Urls.length > 0 && py2Urls.every(u => u.includes('saveDomain=py2')), `every py2 request carries saveDomain=py2: ${py2Urls.join(', ')}`);
+
+  const candDomain = 'cand-0123456789ab';
+  const candBefore = server.requestUrls.length;
+  const cand = browser(server, databases, { metadata, saveDomain: candDomain }); await cand.start();
+  assert.ok(cand.idbNames.includes(`vnm-saves:A:X:${candDomain}`));
+  assert.ok(server.requestUrls.slice(candBefore).every(u => u.includes(`saveDomain=${candDomain}`)));
+
+  const badBefore = server.requestUrls.length;
+  const bad = browser(server, databases, { metadata, saveDomain: '../evil' }); await bad.start();
+  assert.ok(!bad.idbNames.some(n => n.includes('evil')), 'invalid domain never alters namespace');
+  assert.ok(server.requestUrls.slice(badBefore).every(u => !u.includes('saveDomain=')), 'invalid domain falls back to default requests');
+});
 
 test('guarded lazy startup loads the newest slot and keeps remote slots visible and loadable after a save', async () => {
   const make = (slot, mtime) => ({ path: `game/${slot}-LT1.save`, mtime, data: Buffer.from(slot).toString('base64') });

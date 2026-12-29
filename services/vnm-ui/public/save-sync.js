@@ -12,7 +12,10 @@
   } catch { return; }
   const root = '/home/web_user/.renpy';
   const maxSnapshotBytes = 128 * 1024 * 1024;
-  const namespace = `vnm-saves:${encodeURIComponent(userId)}:${encodeURIComponent(gameId)}`;
+  const baseNamespace = `vnm-saves:${encodeURIComponent(userId)}:${encodeURIComponent(gameId)}`;
+  const rawSaveDomain = params.get('vnmSaveDomain') || 'default';
+  const saveDomain = /^(?:default|py2|cand-[0-9a-f]{12})$/.test(rawSaveDomain) ? rawSaveDomain : 'default';
+  const namespace = saveDomain === 'default' ? baseNamespace : `${baseNamespace}:${encodeURIComponent(saveDomain)}`;
   const metaKey = `${namespace}:meta`;
   let meta;
   try { meta = JSON.parse(localStorage.getItem(metaKey)) || { revision: 0, dirty: false }; }
@@ -174,8 +177,10 @@
     if (localStorage.getItem('vnm-token') !== token) throw new Error('Account changed');
     const saveStage = method === 'GET' ? 'download' : 'upload';
     let response;
+    const urlQuery = saveDomain === 'default' ? query
+      : `${query}${query.includes('?') ? '&' : '?'}saveDomain=${encodeURIComponent(saveDomain)}`;
     try {
-      response = await fetch(`/api/v1/games/${encodeURIComponent(gameId)}/saves${query}`, {
+      response = await fetch(`/api/v1/games/${encodeURIComponent(gameId)}/saves${urlQuery}`, {
         method, cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000),
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         ...(encodedBody === undefined ? {} : { body: encodedBody }),

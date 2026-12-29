@@ -170,9 +170,12 @@ test('candidate build slots never clobber active state, promote reversibly, upda
   // Detail includes candidates + artifact events for admin only.
   const detailAdmin = await app.inject({ method: 'GET', url: `/api/v1/library/${id}`, headers: auth });
   const bodyAdmin = detailAdmin.json();
-  assert.equal(bodyAdmin.candidates.length, 1);
-  assert.equal(bodyAdmin.candidates[0].id, cand1);
-  assert.equal(typeof bodyAdmin.candidates[0].sizeBytes, 'number');
+  assert.equal(bodyAdmin.candidates.length, 2, 'built candidate plus still-queued candidate both have card records');
+  assert.equal(bodyAdmin.candidates.find(c => c.id === cand1).id, cand1);
+  const cand2FromQueue = bodyAdmin.candidates.find(c => c.id !== cand1);
+  assert.equal(cand2FromQueue.id, q2.json().candidateId);
+  assert.equal(cand2FromQueue.buildStatus, 'queued');
+  assert.equal(typeof bodyAdmin.candidates.find(c => c.id === cand1).sizeBytes, 'number');
   assert.ok(bodyAdmin.artifactEvents.some(e => e.action === 'candidate-built'));
   const detailViewer = await app.inject({ method: 'GET', url: `/api/v1/library/${id}`, headers: viewer });
   assert.equal(detailViewer.json().candidates, undefined);
@@ -553,7 +556,7 @@ test('GET /jobs/:id/log honors maxBytes page size for fast catch-up', async t =>
   assert.equal(j.done, true);
 });
 
-test('failed candidate and active builds appear in failedBuilds with sdkTarget, label, error, and jobId without polluting candidates', async t => {
+test('failed candidate builds keep a candidate failure card and appear in failedBuilds alongside failed active builds', async t => {
   const f = await fixture(t);
   const { app, prisma } = f;
   const { id } = await f.seedGame('FailedHistoryGame');
@@ -569,8 +572,11 @@ test('failed candidate and active builds appear in failedBuilds with sdkTarget, 
   await app.inject({ method: 'POST', url: `/api/v1/internal/build/${qa.json().jobId}/status`, headers: admin, payload: { status: 'failed', error: 'web_build command failed with exit code 1' } });
 
   const body = (await app.inject({ method: 'GET', url: `/api/v1/library/${id}`, headers: admin })).json();
-  assert.equal(body.candidates.length, 0, 'failed candidate never becomes a live candidate card');
-  assert.equal(body.retiredBuilds.length, 0, 'failed candidate is not a retired build (never had files)');
+  assert.equal(body.candidates.length, 1, 'failed candidate keeps its candidate card for inspection');
+  assert.equal(body.candidates[0].buildStatus, 'failed');
+  assert.equal(body.candidates[0].artifactsAvailable, false);
+  assert.equal(body.candidates[0].removedAt, null, 'failed candidate is never auto-removed');
+  assert.equal(body.retiredBuilds.length, 0, 'failed candidate is not retired until admin explicitly retires it');
   assert.equal(body.failedBuilds.length, 2, 'both failed builds listed in failedBuilds');
   const fc = body.failedBuilds.find(x => x.jobId === qc.json().jobId);
   assert.ok(fc, 'failed candidate job present');
