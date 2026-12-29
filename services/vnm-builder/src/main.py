@@ -125,6 +125,8 @@ class BuildRequest(BaseModel):
     patches: list[dict] = Field(default_factory=list)
     sdkTarget: str | None = None
     targetSubdir: str | None = None
+    lane: str | None = None
+    pluginOverrides: dict | None = None
 
 
 class BuildAccepted(BaseModel):
@@ -387,6 +389,8 @@ async def start_build(body: BuildRequest):
 
     if body.sdkTarget is not None and release_version(body.sdkTarget) != body.sdkTarget:
         raise HTTPException(status_code=400, detail="sdkTarget must be an exact major.minor.patch release")
+    if body.lane is not None and body.lane not in ("py3-modern", "py2-pyapp"):
+        raise HTTPException(status_code=400, detail="lane must be py3-modern or py2-pyapp")
 
     # Enqueue
     await build_queue.add(
@@ -398,6 +402,8 @@ async def start_build(body: BuildRequest):
         patches=body.patches,
         sdk_target=body.sdkTarget,
         target_subdir=body.targetSubdir,
+        lane=body.lane,
+        plugin_overrides=body.pluginOverrides,
     )
 
     return BuildAccepted(jobId=body.jobId)

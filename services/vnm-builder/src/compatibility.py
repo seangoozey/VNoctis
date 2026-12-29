@@ -53,8 +53,8 @@ def create_uncompressed_overlay(game_path: str, overlay_path: str) -> None:
             (destination / name).symlink_to(Path(root) / name)
 
 
-def prepare_build_overlay(overlay_path: str, legacy_image_lookup: bool) -> None:
-    """Keep compiler outputs/settings local and optionally install the shim."""
+def detach_overlay_script_links(overlay_path: str) -> None:
+    """Keep compiler outputs/settings local by detaching script symlinks in place."""
     overlay = Path(overlay_path)
     # The SDK can recompile scripts. Do not let its writes follow links back
     # into the imported game, with or without asset compression enabled.
@@ -68,6 +68,12 @@ def prepare_build_overlay(overlay_path: str, legacy_image_lookup: bool) -> None:
                 source = path.resolve()
                 path.unlink()
                 shutil.copy2(source, path)
+
+
+def prepare_build_overlay(overlay_path: str, legacy_image_lookup: bool) -> None:
+    """Detach compiler-writable links and optionally install the legacy shim."""
+    overlay = Path(overlay_path)
+    detach_overlay_script_links(overlay_path)
     if legacy_image_lookup:
         shim = overlay / "game" / _SHIM_NAME
         if shim.exists() or shim.with_suffix(".rpyc").exists():

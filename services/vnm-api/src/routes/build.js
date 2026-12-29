@@ -85,10 +85,10 @@ export default async function buildRoutes(fastify) {
       if (!usePatches) jobInput.usePatches = false;
       if (targetSubdir !== game.directoryName) jobInput.targetSubdir = targetSubdir;
       if (slot !== 'active') jobInput.slot = slot;
+      if (requestedLane) jobInput.lane = requestedLane;
       if (candidateId) {
         jobInput.candidateId = candidateId;
         jobInput.promoteOnPass = promoteOnPass;
-        if (requestedLane) jobInput.lane = requestedLane;
       }
       if (sdkJobId) jobInput.sdkJobId = sdkJobId;
       await tx.workJob.create({ data: { id: job.id, kind: 'build', ownerId: request.user?.userId, gameId,

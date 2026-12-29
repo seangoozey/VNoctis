@@ -1,0 +1,18 @@
+{
+  "id": "modern_offline_manifest",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "title": "Offline asset inventory manifest",
+  "phases": ["shell"],
+  "supportedLanes": ["py3-modern"],
+  "defaultEnabled": true,
+  "required": false,
+  "requires": [],
+  "conflictsWith": [],
+  "priority": 200,
+  "initPriority": null,
+  "ownsOverlayFiles": [],
+  "ownsShellFiles": [".vnm-offline-manifest.json"],
+  "runtimeMarkers": [],
+  "offlineImpact": "requires-offline-support"
+}

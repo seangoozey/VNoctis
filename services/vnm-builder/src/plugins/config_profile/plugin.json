@@ -1,0 +1,18 @@
+{
+  "id": "config_profile",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "title": "Bundled engine config-default profile",
+  "phases": ["overlay"],
+  "supportedLanes": ["py3-modern", "py2-pyapp"],
+  "defaultEnabled": true,
+  "required": false,
+  "requires": [],
+  "conflictsWith": [],
+  "priority": 10,
+  "initPriority": -950,
+  "ownsOverlayFiles": ["game/_vnm_config_profile.rpy"],
+  "ownsShellFiles": [],
+  "runtimeMarkers": [],
+  "offlineImpact": "none"
+}
