@@ -200,6 +200,16 @@ runtime directory changed after the preview. Saves go directly in the configured
 directory; no extra `saves/` suffix is added. Directories outside the bridge's
 mounted root are not recorded automatically.
 
+On `py2-pyapp` lane builds (7.6.3 pyapp runtime), `pyapp_shell` sets
+`config.savedir` to `/home/web_user/.renpy/<name>` via an early bootstrap hook so
+saves also stay inside this IDBFS mount (stock pyapp otherwise uses `/game/saves`
+on RAM-only MEMFS for games without `config.save_directory`). Non-default save
+domains (`py2` for pyapp production, `cand-<12hex>` for Test Play) namespace both
+the IndexedDB database (`<baseNamespace>:<saveDomain>`) and local metadata keys,
+and are served by the isolated `SaveDomainSnapshot` sidecar table so older app
+versions ignore them safely on rollback. Non-default domains support full
+snapshots only (delta/file-reference uploads return `409 SAVE_BASE_CHANGED`).
+
 New web builds also capture a single top-level literal `config.save_directory`
 declaration using the SDK's existing initialized build reflection pass. The
 capture requires the effective setting to match the literal and the default

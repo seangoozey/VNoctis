@@ -147,6 +147,8 @@ export default async function internalRoutes(fastify) {
       gameUpdate.activeBuildJobId = jobId;
       gameUpdate.webBuildLabel = typeof workInput.buildLabel === 'string' && workInput.buildLabel ? workInput.buildLabel : null;
       gameUpdate.webBuildNotes = null;
+      gameUpdate.activeWebLane = request.body?.lane || workInput.lane || null;
+      gameUpdate.activeWebOfflineSupported = request.body?.offlineSupported !== undefined ? Boolean(request.body.offlineSupported) : null;
       gameUpdate.webBuildDirName = webBuildPath ? String(webBuildPath).split('/').filter(Boolean).pop() : (gameRecord?.webBuildDirName || gameRecord?.directoryName);
       if (webBuildPath) {
         gameUpdate.webBuildPath = webBuildPath;

@@ -4,7 +4,7 @@
   "apiVersion": 1,
   "title": "Save directory build metadata hook",
   "phases": ["overlay"],
-  "supportedLanes": ["py3-modern"],
+  "supportedLanes": ["py3-modern", "py2-pyapp"],
   "defaultEnabled": true,
   "required": false,
   "requires": [],

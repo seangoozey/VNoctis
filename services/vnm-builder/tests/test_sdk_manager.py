@@ -33,6 +33,10 @@ def write_version(root, version):
 def make_usable_sdk(root, version):
     (root / "web").mkdir(parents=True, exist_ok=True)
     (root / "web/index.html").write_text("web", encoding="utf-8")
+    if version.startswith("7."):
+        (root / "web/index.js").write_text("// pyapp", encoding="utf-8")
+        (root / "web/index.wasm").write_bytes(b"\x00asm")
+        (root / "web/hash.txt").write_text("abc123", encoding="utf-8")
     (root / "renpy.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     write_version(root, version)
 
@@ -52,10 +56,15 @@ def make_sdk_archive(path, release):
 
 
 def make_web_archive(path, release):
-    legacy = release.startswith("7.4")
+    legacy = release.startswith("7")
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(f"renpy-{release}-web/index.html", "legacy index" if legacy else "original")
-        archive.writestr(f"renpy-{release}-web/{'index.js' if legacy else 'renpy.js'}", "runtime")
+        if legacy:
+            archive.writestr(f"renpy-{release}-web/index.js", "runtime")
+            archive.writestr(f"renpy-{release}-web/index.wasm", b"\x00asm")
+            archive.writestr(f"renpy-{release}-web/hash.txt", "abc123")
+        else:
+            archive.writestr(f"renpy-{release}-web/renpy.js", "runtime")
 
 
 def make_live2d_archive(path, kind, marker):

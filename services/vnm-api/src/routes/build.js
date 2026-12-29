@@ -63,7 +63,8 @@ export default async function buildRoutes(fastify) {
     const installedPatches = usePatches ? await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } }) : [];
     const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
     await validatePatchSnapshot(gameId, patches);
-    const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId);
+    const laneHostTarget = requestedLane === 'py2-pyapp' ? '7.6.3' : null;
+    const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId, laneHostTarget);
     const sdkJobId = sdkPreparation.job?.id || null;
     const sdkTarget = sdkPreparation.status.targetRelease || sdkPreparation.status.release || null;
     const activePresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';

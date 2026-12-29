@@ -65,8 +65,8 @@ def discover_plugins(plugins_root: str | Path | None = None) -> dict[str, dict[s
     root = Path(plugins_root) if plugins_root is not None else Path(__file__).resolve().parent
     bands = load_init_bands(root)
     manifests: dict[str, dict[str, Any]] = {}
-    overlay_owners: dict[str, str] = {}
-    shell_owners: dict[str, str] = {}
+    overlay_owners: dict[str, list[tuple[str, set[str]]]] = {}
+    shell_owners: dict[str, list[tuple[str, set[str]]]] = {}
 
     if not root.is_dir():
         raise ManifestError(f"Plugins directory not found: {root}")
@@ -85,14 +85,17 @@ def discover_plugins(plugins_root: str | Path | None = None) -> dict[str, dict[s
         pid = m["id"]
         if pid in manifests:
             raise ManifestError(f"Duplicate plugin id: {pid}")
+        lanes_set = set(m["supportedLanes"])
         for rel in m["ownsOverlayFiles"]:
-            if rel in overlay_owners:
-                raise ManifestError(f"Overlay ownership conflict on {rel}: {overlay_owners[rel]} vs {pid}")
-            overlay_owners[rel] = pid
+            for other_pid, other_lanes in overlay_owners.get(rel, []):
+                if lanes_set & other_lanes:
+                    raise ManifestError(f"Overlay ownership conflict on {rel}: {other_pid} vs {pid}")
+            overlay_owners.setdefault(rel, []).append((pid, lanes_set))
         for rel in m["ownsShellFiles"]:
-            if rel in shell_owners:
-                raise ManifestError(f"Shell ownership conflict on {rel}: {shell_owners[rel]} vs {pid}")
-            shell_owners[rel] = pid
+            for other_pid, other_lanes in shell_owners.get(rel, []):
+                if lanes_set & other_lanes:
+                    raise ManifestError(f"Shell ownership conflict on {rel}: {other_pid} vs {pid}")
+            shell_owners.setdefault(rel, []).append((pid, lanes_set))
         if m["initPriority"] is not None:
             if pid not in bands:
                 raise ManifestError(f"{pid}: initPriority {m['initPriority']} has no band in init_bands.json")

@@ -31,6 +31,7 @@ from sdk_policy import resolve_sdk_target
 from startup import prepare_startup
 from startup_web import publish_startup_scheduler
 from script_normalizer import normalize_game_overlay, source_profile_for_engine
+from lanes import LANES, resolve_lane
 from logger import setup_logger
 
 logger = setup_logger("vnm-builder.builder")
@@ -347,11 +348,13 @@ class RenPyBuilder:
         sdk_path: Path | None = None
         sdk_acquired = False
         plugin_mode = _env_flag("WEB_PLUGIN_REGISTRY")
+        lane_routing = _env_flag("WEB_LANE_ROUTING")
+        game_version = detect_renpy_version(game_path)
         effective_lane = lane or "py3-modern"
-        source_profile = source_profile_for_engine(detect_renpy_version(game_path))
+        source_profile = source_profile_for_engine(game_version)
         normalizer_summary = None
         plugin_summary_data = None
-        offline_supported = effective_lane != "py2-pyapp"
+        offline_supported = True
         failure_stage: str | None = None
         exit_code: int | None = None
         callback_extra: dict = {}
@@ -370,17 +373,27 @@ class RenPyBuilder:
 
             # Notify API: building
             await self._notify_api_status(job_id, "building")
-            if effective_lane not in ("py3-modern", "py2-pyapp"):
+            try:
+                effective_lane = resolve_lane(lane, game_version, lane_routing, plugin_mode)
+            except ValueError:
                 failure_stage = "lane-routing"
-                raise ValueError(f"Unsupported build lane: {effective_lane}")
-            if effective_lane != "py3-modern" and plugin_mode:
-                # Phase 4 enables the py2-pyapp lane; refuse early before building.
+                raise
+            if effective_lane == "py2-pyapp" and not plugin_mode:
                 failure_stage = "lane-routing"
-                raise RuntimeError(f"Lane {effective_lane} is not yet enabled in this builder version")
+                raise RuntimeError("py2-pyapp lane requires WEB_PLUGIN_REGISTRY=true")
+            lane_cfg = LANES[effective_lane]
+            offline_supported = lane_cfg.offline_supported
 
-            # Select the SDK prepared by the API's dedicated SDK job.
+            # Select the SDK prepared by the API's dedicated SDK job (py2-pyapp pins its pyapp host).
             await self._notify_api_status(job_id, "building", stage="selecting-sdk")
-            sdk_path, sdk_version = await self._select_sdk(game_path, _log, sdk_target)
+            select_target = lane_cfg.pinned_host_release if (plugin_mode and effective_lane == "py2-pyapp") else sdk_target
+            sdk_path, sdk_version = await self._select_sdk(game_path, _log, select_target)
+            if plugin_mode and effective_lane == "py2-pyapp":
+                await _log(f"[vnm-builder] Web lane: {effective_lane} (pinned pyapp host release {lane_cfg.pinned_host_release})")
+                if not (Path(sdk_path) / "web" / "index.js").is_file() or not (Path(sdk_path) / "web" / "index.wasm").is_file():
+                    raise RuntimeError(
+                        f"Pyapp web platform runtime is missing from SDK at {sdk_path}/web (index.js / index.wasm required)"
+                    )
             self.sdk_manager.acquire(sdk_path)
             sdk_acquired = True
             await _log(f"[vnm-builder] Build SDK version: {sdk_version}")

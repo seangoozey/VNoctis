@@ -137,7 +137,7 @@ def detect_renpy_version(base_path: str | Path) -> str | None:
             continue
 
         match = re.search(
-            r"(?m)^\s*version\s*=\s*[\"']([0-9]+\.[0-9]+(?:\.[0-9]+){1,2})[\"']",
+            r"(?m)^\s*version\s*=\s*(?:[rR][uU]?|[uU][rR]?)?[\"']([0-9]+\.[0-9]+(?:\.[0-9]+){1,2})[\"']",
             text,
         )
         if match:
@@ -301,11 +301,23 @@ class RenPySDKManager:
         # Legacy RenPyWeb uses index.js; a modern renpy.js shell cannot run it.
         return "renpy.js" not in shell and "renpy.wasm" not in shell
 
+    @staticmethod
+    def _pyapp_web_complete(path: Path) -> bool:
+        web = path / "web"
+        return all((web / name).is_file() for name in ("index.js", "index.wasm", "hash.txt"))
+
+    def _web_complete(self, path: Path, release: str) -> bool:
+        if not self._usable(path):
+            return False
+        if int(release.split(".")[0]) < 8:
+            return self._pyapp_web_complete(path)
+        return True
+
     def cached(self, release: str) -> Path | None:
         if release_version(release) != release:
             return None
         target = self.cache_root / release
-        return target if self._usable(target) else None
+        return target if self._web_complete(target, release) else None
 
     def describe(self, path: Path, release: str | None, is_default: bool = False) -> dict:
         return {
@@ -441,8 +453,44 @@ class RenPySDKManager:
         try:
             self.install_persistent_live2d_support()
             with self._lock(release):
-                if self._usable(target):
+                if self._web_complete(target, release):
                     return target
+                if self._usable(target) and int(release.split(".")[0]) < 8:
+                    # SDK tarball supplied launcher + bare web/index.html but pyapp
+                    # runtime files are absent (or an older partial cache). Repair
+                    # only web/ inside the SDK preparation job step.
+                    work = Path(tempfile.mkdtemp(prefix=f".{release}-web-", dir=self.cache_root))
+                    try:
+                        web_archive = work / "web.zip"
+                        self._download(
+                            f"https://www.renpy.org/dl/{release}/renpy-{release}-web.zip",
+                            web_archive,
+                            cancel_event,
+                        )
+                        staged_web = work / "web"
+                        _extract_web(web_archive, staged_web)
+                        for required in ("index.js", "index.wasm", "hash.txt"):
+                            if not (staged_web / required).is_file():
+                                raise RuntimeError(f"Downloaded pyapp web runtime missing {required}")
+                        web_dir = target / "web"
+                        old_web = target / ".web-old"
+                        if old_web.exists():
+                            shutil.rmtree(old_web)
+                        if web_dir.exists():
+                            web_dir.rename(old_web)
+                        try:
+                            staged_web.rename(web_dir)
+                        except Exception:
+                            if old_web.exists() and not web_dir.exists():
+                                old_web.rename(web_dir)
+                            raise
+                        if old_web.exists():
+                            shutil.rmtree(old_web, ignore_errors=True)
+                        if self._web_complete(target, release):
+                            logger.info("Repaired pyapp web runtime for cached Ren'Py SDK %s", release)
+                            return target
+                    finally:
+                        shutil.rmtree(work, ignore_errors=True)
                 self.cache_root.mkdir(parents=True, exist_ok=True)
                 work = Path(tempfile.mkdtemp(prefix=f".{release}-", dir=self.cache_root))
                 try:
@@ -476,7 +524,7 @@ class RenPySDKManager:
                     launcher = payload / "renpy.sh"
                     if launcher.is_file():
                         launcher.chmod(launcher.stat().st_mode | 0o111)
-                    if not self._usable(payload):
+                    if not self._web_complete(payload, release):
                         raise RuntimeError("Downloaded SDK or web platform is incomplete")
                     if target.exists():
                         if self._usable(target):

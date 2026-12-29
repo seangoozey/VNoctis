@@ -42,7 +42,8 @@ async function fixture(t) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     if (String(input).includes('/sdk/status')) {
-      const release = process.env.SDK_TEST_RELEASE || '7.6.3';
+      const requestedTarget = new URL(String(input), 'http://localhost').searchParams.get('targetRelease');
+      const release = requestedTarget || process.env.SDK_TEST_RELEASE || '7.6.3';
       return new Response(JSON.stringify({ gameVersion: `${release}.1`, release, targetRelease: release, configuredVersion: release, status: 'configured', cached: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     return originalFetch(input, init);
@@ -86,7 +87,8 @@ test('candidate rows exist from queue, failed builds stay as history, and explic
 
   assert.equal((await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: { lane: 'bogus' } })).statusCode, 400);
 
-  // Explicit candidate with lane override: promoteOnPass defaults to false.
+  // Explicit candidate with lane override: promoteOnPass defaults to false, and py2-pyapp pins host 7.6.3.
+  process.env.SDK_TEST_RELEASE = '8.5.2';
   const q1 = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin,
     payload: { slot: 'candidate', lane: 'py2-pyapp', buildLabel: 'Py2 trial' } });
   assert.equal(q1.statusCode, 202, q1.body);
@@ -98,6 +100,8 @@ test('candidate rows exist from queue, failed builds stay as history, and explic
   assert.equal(row1.lane, 'py2-pyapp');
   assert.equal(row1.promoteOnPass, false);
   assert.equal(row1.label, 'Py2 trial');
+  assert.equal(row1.sdkTarget, '7.6.3');
+  assert.equal(row1.hostSdkVersion, '7.6.3');
 
   const listed = await app.inject({ method: 'GET', url: `/api/v1/library/${gameId}/candidates`, headers: admin });
   assert.equal(listed.statusCode, 200);

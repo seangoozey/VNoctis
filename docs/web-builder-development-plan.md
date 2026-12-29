@@ -651,6 +651,37 @@ Gate P4:
   IDBFS restore → load works; domain isolation verified.
 - Python 2 compatibility verified for every overlay `.rpy` emitted on `py2-pyapp`.
 
+Implementation notes (Phase 4 verified):
+- `pyapp_shell/index_template.html` adds a Python 2.7-compatible pre-`bootstrap`
+  hook around `renpy.bootstrap.bootstrap` that sets `renpy.config.savedir` to
+  `/home/web_user/.renpy/<name>` before `main.py` computes it. Stock pyapp falls
+  back to `/game/saves` (RAM-only MEMFS) when a game has no `config.save_directory`,
+  outside the IDBFS mount. Placing `savedir` under `/home/web_user/.renpy/` keeps
+  `save-sync.js` on its standard single-root contract on both lanes and namespaces
+  IDBFS IndexedDB names per `saveDomain` (`default`, `py2`, `cand-<12hex>`), avoiding
+  cross-Emscripten IndexedDB schema/version collisions.
+- `RenPySDKManager.cached()` and `ensure()` treat 7.x SDKs as complete for web only
+  when `web/index.js`, `web/index.wasm`, and `web/hash.txt` exist alongside the
+  launcher/shell; `ensure()` repairs a partial `web/` in place from `renpy-<release>-web.zip`
+  inside the existing SDK preparation Job (API `/sdk/status` then reports
+  `cached: false` until repaired).
+- `detect_renpy_version` accepts Python 2 string prefixes (`u'...'`, `ur'...'`).
+- Gate P4 passed in real headless Chrome on locally staged builds:
+  - Synthetic bundled 7.4.6 game with no `config.save_directory` and an unseparated
+    `r"..."` speaker string auto-routed to `py2-pyapp` (pinned host 7.6.3 even when
+    SDK target 7.4.11 was requested); `<video>` 1920×1080 `readyState 4` advanced
+    and canvas frames changed; save uploaded only to `cand-<12hex>` domain (0 writes
+    to `default`), IDBFS DB namespaced accordingly, and a fresh browser context
+    restored the slot into `savedir` with `renpy.loadsave.can_load` True; `py2`
+    domain on a production URL stayed isolated from both `default` and `cand-*`.
+  - Unmodified Cult (bundled 7.4.x, 7,869 pre-parse normalizer rewrites) built on
+    `py2-pyapp` with `offlineSupported: false`, 735 externalized videos, and
+    `config_profile` restoring `search_prefixes = ['', 'images/']`. In Chrome it
+    reached the command bridge in 7 s with 0 HTTP/console/page errors, played its
+    own `Movie` `Animaciones/Adelanto1.webm` (the bare path that raised `IOError` on
+    7.4.11) at 1920×1080 `readyState 4` advancing 15.2 s, and persisted a save only
+    to the `py2` sidecar domain.
+
 ### Phase 5 — Playwright verifier, candidate lifecycle, auto-promotion & UI (Size L)
 
 Goal: make verification and candidate evidence authoritative, and never

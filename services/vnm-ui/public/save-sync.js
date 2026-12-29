@@ -1092,7 +1092,8 @@
         _vnm_contents = [(name, _vnm_zip.read(info)) for name, info in _vnm_members]
     # All paths, sizes and CRCs have been checked before the first destination write.
     import os as _vnm_os
-    _vnm_os.makedirs(renpy.config.savedir, exist_ok=True)
+    if not _vnm_os.path.isdir(renpy.config.savedir):
+        _vnm_os.makedirs(renpy.config.savedir)
     for _vnm_name, _vnm_data in _vnm_contents:
         with open(_vnm_os.path.join(renpy.config.savedir, _vnm_name), 'wb') as _vnm_out:
             _vnm_out.write(_vnm_data)

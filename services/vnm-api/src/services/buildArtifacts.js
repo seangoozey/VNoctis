@@ -246,6 +246,8 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
         sizeBytes: oldActiveSize != null ? BigInt(oldActiveSize) : null,
         label: game.webBuildLabel || null,
         notes: game.webBuildNotes || null,
+        lane: game.activeWebLane || null,
+        offlineSupported: game.activeWebOfflineSupported == null ? null : Boolean(game.activeWebOfflineSupported),
         removedAt: null,
         removedReason: null,
       },
@@ -287,6 +289,8 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       activeBuildJobId: candidate.jobId || null,
       webBuildLabel: candidate.label || null,
       webBuildNotes: candidate.notes || null,
+      activeWebLane: candidate.lane || null,
+      activeWebOfflineSupported: candidate.offlineSupported == null ? null : Boolean(candidate.offlineSupported),
       buildSource: 'builder',
     },
   });

@@ -52,6 +52,8 @@ model Game {
   webArtifactFreedBytes BigInt?                           // Bytes reclaimed by last artifact removal
   webBuildLabel     String?                               // Optional admin label for the active web build
   webBuildNotes     String?                               // Admin notes/limitations for the active web build
+  activeWebLane     String?                               // Lane of the active/promoted web build (py3-modern | py2-pyapp)
+  activeWebOfflineSupported Boolean?                     // Whether the active web build supports offline caching
   sourceMissing     Boolean        @default(false)        // Source folder not seen in latest scan (never auto-deletes DB row)
   sourceLastSeenAt  DateTime?                             // Last scan where source directory was present
   webPreflightJson  String?                               // Last static web preflight report (JSON)

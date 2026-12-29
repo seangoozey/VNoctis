@@ -90,9 +90,13 @@ web_src = Path(os.environ["SIM_SDK_WEB_DIR"])
 for name in ("renpy.js", "renpy-pre.js"):
     (dest / name).write_bytes((web_src / name).read_bytes())
 with zipfile.ZipFile(dest / "game.zip", "w") as z:
-    z.writestr("game/script.rpyc", b"compiled-script")
-    z.writestr("game/_vnm_lazy_saves.rpyc", b"compiled-lazy")
-    z.writestr("game/_vnm_startup.rpyc", b"compiled-startup")
+    for arcname, payload in (
+        ("game/script.rpyc", b"compiled-script"),
+        ("game/_vnm_lazy_saves.rpyc", b"compiled-lazy"),
+        ("game/_vnm_startup.rpyc", b"compiled-startup"),
+    ):
+        info = zipfile.ZipInfo(arcname, date_time=(2020, 1, 1, 0, 0, 0))
+        z.writestr(info, payload)
 dest.with_suffix(".zip").write_bytes(b"redundant sibling zip")
 sys.stdout.write("sim web_build complete\n")
 """
@@ -279,6 +283,7 @@ class BuilderPluginParityTests(unittest.TestCase):
             "modern_startup_scheduler": "applied",
             "progressive_policy": "applied",
             "save_metadata": "applied",
+            "pyapp_shell": "skipped",
         })
         self.assertEqual(plugin_cb["done_or_failed"]["lane"], "py3-modern")
         self.assertEqual(plugin_cb["done_or_failed"]["hostSdkVersion"], "8.5.2.26010301")
