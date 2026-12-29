@@ -1086,7 +1086,9 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
               const pwGateOn = laneFlags?.playwrightGate === true;
               const defaultLane = laneDefaultForEngineVersion(lanePreviewSdk?.gameVersion, laneRoutingOn);
               const effectiveLane = laneOverride || defaultLane;
-              const effectiveHostRelease = laneHostRelease(effectiveLane);
+              const py3HostConfigured = lanePreviewSdk?.lanePreview?.lanes?.['py3-modern']?.hostRelease
+                || lanePreviewSdk?.lanePreview?.flags?.py3ModernHostSdk || null;
+              const effectiveHostRelease = laneHostRelease(effectiveLane, py3HostConfigured);
               const mpBlocked = monkeypatchBlocksAuto(game?.monkeypatchScreen);
               const effectivePromote = !mpBlocked && (promoteOnPassTouched ? promoteOnPassDraft : defaultPromoteOnPass(buildOptions.slot || 'auto', laneOverride, pwGateOn, mpBlocked));
               const hostCached = laneHostCache.some(item => item.release === effectiveHostRelease);
@@ -1108,6 +1110,9 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   </p>
                   {effectiveLane === 'py2-pyapp' && (
                     <p className="m-0 text-purple-700 dark:text-purple-300">Py2 lane notes: online play only in v1 (no offline cache); saves use an isolated py2 save domain; host SDK is always 7.6.3 regardless of target dropdown.</p>
+                  )}
+                  {effectiveLane === 'py3-modern' && laneRoutingOn && (
+                    <p className="m-0 text-indigo-700 dark:text-indigo-300">Modern lane notes: compiles against pinned lane host SDK {effectiveHostRelease} with compatibility profile (not the game target dropdown); saves use the default production save domain once promoted.</p>
                   )}
                   <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
                     {pwGateOn

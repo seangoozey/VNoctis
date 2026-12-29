@@ -47,6 +47,18 @@ export default async function buildRoutes(fastify) {
       return reply.code(400).send({ code: 'INVALID_LANE', message: "lane must be py3-modern or py2-pyapp when provided." });
     }
     const flags = getWebBuilderFlags();
+    if (flags.flagMismatch) {
+      return reply.code(409).send({
+        code: 'FLAG_MISMATCH',
+        message: 'WEB_PLUGIN_REGISTRY and WEB_TEMPLATE_SHELL_HOOKS must be enabled or disabled together on the server.',
+      });
+    }
+    if (requestedLane === 'py2-pyapp' && !flags.pluginRegistry) {
+      return reply.code(400).send({
+        code: 'LANE_REQUIRES_PLUGIN_REGISTRY',
+        message: 'py2-pyapp lane requires WEB_PLUGIN_REGISTRY=true and WEB_TEMPLATE_SHELL_HOOKS=true on the server.',
+      });
+    }
     const promoteOnPass = typeof request.body?.promoteOnPass === 'boolean'
       ? request.body.promoteOnPass
       : ((flags.playwrightGate ? (slotRequest !== 'candidate' && !requestedLane) : slotRequest === 'auto') && !monkeypatchBlocksAutoPromote(game.webPreflightJson));
@@ -67,12 +79,19 @@ export default async function buildRoutes(fastify) {
     const installedPatches = usePatches ? await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } }) : [];
     const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
     await validatePatchSnapshot(gameId, patches);
-    let laneHostTarget = requestedLane === 'py2-pyapp' ? '7.6.3' : null;
-    if (!laneHostTarget && flags.pluginRegistry && flags.laneRouting) {
+    // Resolve the effective lane so API SDK preparation and builder lane host
+    // selection agree. In plugin mode every lane pins its host SDK; in legacy
+    // mode laneHostTarget stays null and the game's SDK target policy applies.
+    let effectiveLane = requestedLane || (flags.pluginRegistry ? 'py3-modern' : null);
+    let laneHostTarget = effectiveLane === 'py2-pyapp' ? '7.6.3' : (effectiveLane === 'py3-modern' && flags.pluginRegistry ? flags.py3ModernHostSdk : null);
+    if (flags.pluginRegistry && flags.laneRouting && !requestedLane) {
       try {
         const preview = await gameSdkStatus(fastify, game);
         const major = preview?.gameVersion ? parseInt(String(preview.gameVersion).split('.')[0], 10) : null;
-        if (Number.isFinite(major) && major < 8) laneHostTarget = '7.6.3';
+        if (Number.isFinite(major) && major < 8) {
+          effectiveLane = 'py2-pyapp';
+          laneHostTarget = '7.6.3';
+        }
       } catch { /* prepareGameSdk below surfaces status errors to caller */ }
     }
     const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId, laneHostTarget);
@@ -99,7 +118,7 @@ export default async function buildRoutes(fastify) {
       if (!usePatches) jobInput.usePatches = false;
       if (targetSubdir !== game.directoryName) jobInput.targetSubdir = targetSubdir;
       if (slot !== 'active') jobInput.slot = slot;
-      if (requestedLane) jobInput.lane = requestedLane;
+      if (effectiveLane) jobInput.lane = effectiveLane;
       if (candidateId) {
         jobInput.candidateId = candidateId;
         jobInput.promoteOnPass = promoteOnPass;
@@ -115,8 +134,8 @@ export default async function buildRoutes(fastify) {
             dirName: targetSubdir,
             jobId: job.id,
             sdkTarget: sdkTarget || null,
-            hostSdkVersion: sdkTarget || null,
-            lane: requestedLane || null,
+            hostSdkVersion: laneHostTarget || sdkTarget || null,
+            lane: effectiveLane || requestedLane || null,
             buildStatus: 'queued',
             verdict: 'untested',
             label: buildLabel,

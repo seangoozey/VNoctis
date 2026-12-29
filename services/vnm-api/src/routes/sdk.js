@@ -22,16 +22,17 @@ async function sdkStatusPayload(app, game) {
   const gameVersion = typeof status.gameVersion === 'string' ? status.gameVersion : null;
   const major = gameVersion ? parseInt(gameVersion.split('.')[0], 10) : null;
   const defaultLane = Number.isFinite(major) && major < 8 ? 'py2-pyapp' : 'py3-modern';
+  const flags = getWebBuilderFlags();
   return {
     ...status,
     ...(active ? { status: 'preparing', jobId: active.job.id, jobStatus: active.job.status } : {}),
     lanePreview: {
       defaultLane,
       lanes: {
-        'py3-modern': { hostRelease: '8.5.2', offlineSupported: true, label: 'Modern Py3' },
+        'py3-modern': { hostRelease: flags.py3ModernHostSdk, offlineSupported: true, label: 'Modern Py3' },
         'py2-pyapp': { hostRelease: '7.6.3', offlineSupported: false, label: 'Py2 Native Runtime' },
       },
-      flags: getWebBuilderFlags(),
+      flags,
     },
   };
 }

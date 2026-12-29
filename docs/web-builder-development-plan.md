@@ -1031,11 +1031,71 @@ never touch production containers without explicit instruction):
      controlled by setting/env default so cutover is one config flip and rollback
      is flipping back to `8.5.2.26010301`).
 
+**Phase 7 implementation & verification notes (complete within repo boundary; server
+deploy/soak runs are owner-executed):**
+- **Lane host pinning fix (real bug caught in Phase 7 audit):** previously
+  `py3-modern` in plugin mode used `sdk_target` (game target/policy SDK, e.g.
+  `7.4.11` or `8.2.0`) instead of its pinned lane host `8.5.2`, and an explicit
+  `py3-modern` override on a `<8.0` game caused API to prepare `7.6.3` via SDK job.
+  Fixed: in `plugin_mode`, builder pins `lane_host_release(effective_lane)` for both
+  lanes; API `build.js` resolves `effectiveLane` (`requestedLane` → lane router
+  default when `laneRouting` on → `py3-modern` in plugin mode) and passes that exact
+  lane in `jobInput.lane` and candidate row `lane`/`hostSdkVersion`. API prepares the
+  matching host release via dedicated SDK Job. Legacy non-plugin builds are unchanged.
+- **`PY3_MODERN_HOST_SDK` cutover knob (implemented):** exact `major.minor.patch`
+  release, default `8.5.2`, validated in Python (`lanes.py`) and normalized in JS
+  (`featureFlags.js`), wired through `compose.yml` to both services and shown in
+  Build Options lane preview/host cache status. Flipping back to `8.5.2` is the
+  one-flip rollback.
+- **Flag coherence guard:** `WEB_PLUGIN_REGISTRY` and `WEB_TEMPLATE_SHELL_HOOKS`
+  must match. Enforced fail-closed in builder `lifespan` startup, `build_game`
+  (`failure_stage="config-flags"`), and API `/build` (`409 FLAG_MISMATCH`);
+  `py2-pyapp` override with plugin registry off returns `400 LANE_REQUIRES_PLUGIN_REGISTRY`.
+- **Plugin mapping audit:** `live2d_support` intentionally remains a core overlay
+  materialization step (`sdk_manager.prepare_live2d_support`), documented in
+  pipeline §6.5 with rationale (works identically with flags off, not an optional
+  optimization, never double-applied). Exact registry manifest IDs documented for
+  `plugin_overrides` (underscore IDs, unknown keys ignored). `live2d_support` never
+  double-runs; plugin mode runs it once in core before overlay plugins.
+- **Catalog validation matrix tool (`src/catalog_matrix.py`):** codename-safe JSON +
+  Markdown reports; read-only static mode (preflight `schemaVersion: 2`, disposable
+  overlay normalizer dry-run with exact `byRule` counts, plugin `select_and_plan`
+  with skip reasons, lane/host resolution); optional `--build` mode inside Linux
+  builder container using a private temp `web_builds_path` and in-process stubbed
+  API callback (zero DB rows, zero HTTP to `vnm-api`, never touches production
+  `/web-builds` slots) with Playwright gate integration. Windows non-privileged
+  hosts use a `.rpy`/`.rpa`-only copy/hardlink overlay fallback. Source immutability
+  and path/title non-leakage covered by unit tests. Real read-only run on 5 local
+  games succeeded: in lane mode AC (7.4.4) and Cult (7.4.6) routed `py2-pyapp`
+  host `7.6.3` (Cult normalizer dry-run measured 7,869 speaker/colon rewrites);
+  LI and two `.rpa`-only/unknown-version samples reported unknown engine version
+  and defaulted to `py3-modern` host `8.5.2` (all MP screen `none` / 0 findings).
+- **8.6.2 parity ledger (`docs/web-builder-862-parity.md`):** computed directly from
+  tag `8.5.2.26010301` vs `8.6.2.26112614` sources and official `8.6.2` web zip.
+  Upstream `index.html` and `service-worker.js` are byte-identical; `renpy-pre.js`
+  uses the exact same 13 DOM IDs; `PyExpr` pickle tuple unchanged (`PY_STRICT=0x80`
+  packed in `py` byte); `web_build` `'video -'` externalization format unchanged.
+  On 8.6.2 `select_and_plan`, `modern_startup_scheduler` and `lazy_saves` cleanly
+  skip with `host-fingerprint-mismatch` (never half-patch). Main behavioral risk is
+  new `Lexer.strict_expression=True` default (load-time expression syntax errors).
+  Default `py3-modern` host remains `8.5.2` pending owner live-build soak and go/no-go.
+- **Operator runbook & verification:** full staged rollout/rollback procedures,
+  manifest format, container commands, and post-`v1.3.0` rollback caveats in
+  `docs/web-builder-rollout.md`. Prisma migration SQL contains no `;` in comments.
+- **Phase 7 test evidence:** API `node --test test/*.test.js` 153 tests (152 pass,
+  1 Windows symlink skip, 0 fail); UI 185/185 pass and production `vite build` OK;
+  builder non-POSIX module suite 130 tests OK (4 optional skips; full discovery's
+  22 non-passing tests are all confirmed Windows host environment-only cases:
+  8 `os.sched_getaffinity`, 4 symlink privilege `WinError 1314`, 6 shell launcher
+  `WinError 2`, 4 `renpy.sh` `WinError 193`); `docker compose config` passes;
+  rollback verification script passes (`v1.3.0` Prisma client reads/writes migrated
+  DB cleanly and ignores sidecar tables).
+
 ## 4. Rollback playbook (for each cutover step)
 
 | Failure scenario | Rollback action | Why it is safe |
 | --- | --- | --- |
-| New plugin refactor or template regression on `py3-modern` | Set flags `WEB_PLUGIN_REGISTRY=false`, `WEB_TEMPLATE_SHELL_HOOKS=false` in `.env` / compose env and recreate builder container | Legacy code path retained during cutover release; legacy `docker-entrypoint.sh` path re-applies `index_mod.html` to `/renpy-sdk/web` (v1.3 behavior) without DB downgrade |
+| New plugin refactor or template regression on `py3-modern` | Set flags `WEB_PLUGIN_REGISTRY=false` **and** `WEB_TEMPLATE_SHELL_HOOKS=false` **together** in `.env` and recreate `vnm-api` and `vnm-builder` containers | Legacy code path retained during cutover release; legacy `docker-entrypoint.sh` path re-applies `index_mod.html` to `/renpy-sdk/web` (v1.3 behavior) without DB downgrade. Mismatched pairs are refused by API `/build` (`409 FLAG_MISMATCH`) and builder startup/build (`config-flags`) so half-legacy shells cannot be produced |
 | Py2 lane builds failing on catalog broadly | Set `WEB_LANE_ROUTING=false` | New builds use prior SDK policy; previously promoted Py2 builds and candidate records remain intact and playable; no production rows deleted |
 | Playwright gate false-negatives blocking good builds | Set `WEB_AUTO_PROMOTE_REQUIRES_PASS=false` (keeps verification running for evidence, restores auto-promote on build pass) or `WEB_PLAYWRIGHT_GATE=false` | Instant policy rollback via env without schema change |
 | Full application rollback to previous release tag | Switch `main`/image tags back to previous release and `docker compose up -d --build` | P0 migrations are additive; non-default saves live in separate storage prefixes/sidecar namespace; legacy save tables and `/renpy-sdk` layout untouched; candidates from new schema are ignored or listed gracefully by v1.3 code (verified in P0 rollback drill) |

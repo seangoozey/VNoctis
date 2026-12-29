@@ -32,7 +32,7 @@ from sdk_policy import resolve_sdk_target
 from startup import prepare_startup
 from startup_web import publish_startup_scheduler
 from script_normalizer import normalize_game_overlay, source_profile_for_engine
-from lanes import LANES, resolve_lane
+from lanes import LANES, assert_coherent_web_flags, lane_host_release, resolve_lane
 from logger import setup_logger
 
 logger = setup_logger("vnm-builder.builder")
@@ -376,7 +376,13 @@ class RenPyBuilder:
             # Notify API: building
             await self._notify_api_status(job_id, "building")
             try:
+                assert_coherent_web_flags()
+            except ValueError as flag_exc:
+                failure_stage = "config-flags"
+                raise RuntimeError(str(flag_exc)) from flag_exc
+            try:
                 effective_lane = resolve_lane(lane, game_version, lane_routing, plugin_mode)
+                host_release_pin = lane_host_release(effective_lane) if plugin_mode else None
             except ValueError:
                 failure_stage = "lane-routing"
                 raise
@@ -386,12 +392,18 @@ class RenPyBuilder:
             lane_cfg = LANES[effective_lane]
             offline_supported = lane_cfg.offline_supported
 
-            # Select the SDK prepared by the API's dedicated SDK job (py2-pyapp pins its pyapp host).
+            # Select the SDK prepared by the API's dedicated SDK job. In plugin lane
+            # mode both lanes pin their lane host SDK (py2-pyapp -> 7.6.3, py3-modern ->
+            # 8.5.2 by default or PY3_MODERN_HOST_SDK); legacy mode keeps sdk_target.
             await self._notify_api_status(job_id, "building", stage="selecting-sdk")
-            select_target = lane_cfg.pinned_host_release if (plugin_mode and effective_lane == "py2-pyapp") else sdk_target
+            select_target = host_release_pin if plugin_mode else sdk_target
             sdk_path, sdk_version = await self._select_sdk(game_path, _log, select_target)
+            if plugin_mode:
+                await _log(
+                    f"[vnm-builder] Web lane: {effective_lane} "
+                    f"(pinned host SDK release {host_release_pin}, building with {sdk_version})"
+                )
             if plugin_mode and effective_lane == "py2-pyapp":
-                await _log(f"[vnm-builder] Web lane: {effective_lane} (pinned pyapp host release {lane_cfg.pinned_host_release})")
                 if not (Path(sdk_path) / "web" / "index.js").is_file() or not (Path(sdk_path) / "web" / "index.wasm").is_file():
                     raise RuntimeError(
                         f"Pyapp web platform runtime is missing from SDK at {sdk_path}/web (index.js / index.wasm required)"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 
@@ -31,6 +32,61 @@ LANES: dict[str, LaneConfig] = {
         save_domain="py2",
     ),
 }
+
+
+DEFAULT_PY3_MODERN_HOST_RELEASE = "8.5.2"
+PY3_MODERN_HOST_ENV = "PY3_MODERN_HOST_SDK"
+_RELEASE_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def env_flag(name: str, default: bool = False, environ: dict | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    raw = env.get(name)
+    if raw is None or raw == "":
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def py3_modern_host_release(environ: dict | None = None) -> str:
+    """Configured py3-modern host SDK release (one-flip cutover/rollback knob)."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get(PY3_MODERN_HOST_ENV, "") or "").strip()
+    if not raw:
+        return DEFAULT_PY3_MODERN_HOST_RELEASE
+    if not _RELEASE_RE.match(raw):
+        raise ValueError(
+            f"{PY3_MODERN_HOST_ENV} must be an exact major.minor.patch release (e.g. 8.5.2), got {raw!r}"
+        )
+    return raw
+
+
+def lane_host_release(lane_id: str, environ: dict | None = None) -> str:
+    """Pinned host release for a lane. py2-pyapp is fixed to its pyapp runtime release."""
+    if lane_id == "py3-modern":
+        return py3_modern_host_release(environ)
+    if lane_id == "py2-pyapp":
+        return LANES["py2-pyapp"].pinned_host_release
+    raise ValueError(f"Unsupported build lane: {lane_id}")
+
+
+def assert_coherent_web_flags(environ: dict | None = None) -> bool:
+    """Template shell hooks and plugin registry are a matched pair.
+
+    Mixing plugin-built overlays with legacy SDK-mutated index.html (or vice
+    versa) produces shells missing VNoctis hooks or applying optimizations
+    twice. Reject mismatched flag combinations instead of building bad shells.
+    Returns effective plugin_mode when coherent.
+    """
+    env = os.environ if environ is None else environ
+    plugin_mode = env_flag("WEB_PLUGIN_REGISTRY", False, env)
+    shell_hooks = env_flag("WEB_TEMPLATE_SHELL_HOOKS", False, env)
+    if plugin_mode != shell_hooks:
+        raise ValueError(
+            "WEB_PLUGIN_REGISTRY and WEB_TEMPLATE_SHELL_HOOKS must be enabled or disabled together "
+            f"(got WEB_PLUGIN_REGISTRY={'true' if plugin_mode else 'false'}, "
+            f"WEB_TEMPLATE_SHELL_HOOKS={'true' if shell_hooks else 'false'})"
+        )
+    return plugin_mode
 
 
 def lane_for_engine_version(engine_version: str | None, default: str = "py3-modern") -> str:

@@ -38,6 +38,7 @@ async function fixture(t, { activePresent = true, launchMode = 'auto' } = {}) {
     WEB_BUILDS_PATH: process.env.WEB_BUILDS_PATH, GAMES_PATH: process.env.GAMES_PATH,
     WEB_PLAYWRIGHT_GATE: process.env.WEB_PLAYWRIGHT_GATE,
     WEB_PLUGIN_REGISTRY: process.env.WEB_PLUGIN_REGISTRY,
+    WEB_TEMPLATE_SHELL_HOOKS: process.env.WEB_TEMPLATE_SHELL_HOOKS,
     WEB_LANE_ROUTING: process.env.WEB_LANE_ROUTING,
     GAME_ENGINE_VERSION: process.env.GAME_ENGINE_VERSION,
   };
@@ -269,6 +270,7 @@ test('Re-run Playwright route, verification callback, evidence auth, and destroy
 test('Auto lane routing prepares pinned 7.6.3 host SDK via SDK job target override', async t => {
   process.env.WEB_PLAYWRIGHT_GATE = 'true';
   process.env.WEB_PLUGIN_REGISTRY = 'true';
+  process.env.WEB_TEMPLATE_SHELL_HOOKS = 'true';
   process.env.WEB_LANE_ROUTING = 'true';
   process.env.GAME_ENGINE_VERSION = '7.4.6.1234567';
   const { app, gameId, prisma } = await fixture(t);

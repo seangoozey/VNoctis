@@ -92,6 +92,10 @@ signal.signal(signal.SIGINT, _handle_shutdown_signal)
 async def lifespan(_app: FastAPI):
     global builder, build_queue
 
+    # Fail closed before accepting jobs if template hooks and plugin registry are mixed.
+    from lanes import assert_coherent_web_flags
+    assert_coherent_web_flags()
+
     builder = RenPyBuilder(
         sdk_path=SDK_PATH,
         games_path=GAMES_PATH,

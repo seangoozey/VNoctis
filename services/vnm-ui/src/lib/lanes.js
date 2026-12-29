@@ -11,8 +11,9 @@ export function laneDefaultForEngineVersion(gameVersion, laneRoutingEnabled = tr
   return Number.isFinite(major) && major < 8 ? 'py2-pyapp' : 'py3-modern';
 }
 
-export function laneHostRelease(lane) {
-  return lane === 'py2-pyapp' ? '7.6.3' : '8.5.2';
+export function laneHostRelease(lane, py3HostOverride = null) {
+  if (lane === 'py2-pyapp') return '7.6.3';
+  return py3HostOverride || '8.5.2';
 }
 
 export function laneBadgeInfo(lane) {

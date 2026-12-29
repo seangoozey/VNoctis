@@ -198,7 +198,7 @@ class BuilderPluginParityTests(unittest.TestCase):
                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
 
         env_flag = "true" if plugin_mode else "false"
-        with mock.patch.dict(os.environ, {"WEB_PLUGIN_REGISTRY": env_flag}):
+        with mock.patch.dict(os.environ, {"WEB_PLUGIN_REGISTRY": env_flag, "WEB_TEMPLATE_SHELL_HOOKS": env_flag}):
             with mock.patch("asyncio.create_subprocess_exec", side_effect=fake_exec), \
                     mock.patch("builder.create_source_overlay", side_effect=copy_overlay_for_test):
                 result = asyncio.run(instance.build_game(
@@ -346,7 +346,7 @@ class BuilderPluginParityTests(unittest.TestCase):
             return await orig_exec(sys.executable, str(self.sim_script), build_source, str(dest), env=env,
                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
 
-        with mock.patch.dict(os.environ, {"WEB_PLUGIN_REGISTRY": "true"}):
+        with mock.patch.dict(os.environ, {"WEB_PLUGIN_REGISTRY": "true", "WEB_TEMPLATE_SHELL_HOOKS": "true"}):
             with mock.patch("asyncio.create_subprocess_exec", side_effect=fake_exec), \
                     mock.patch("builder.create_source_overlay", side_effect=copy_overlay_for_test):
                 with self.assertRaises(RuntimeError) as ctx:

@@ -32,9 +32,12 @@ async function fixture(t) {
   database.close();
   const prisma = new PrismaClient({ datasources: { db: { url: `file:${join(root, 'test.db').replaceAll('\\', '/')}` } } });
   const app = Fastify({ logger: false });
-  const prev = { WEB_BUILDS_PATH: process.env.WEB_BUILDS_PATH, GAMES_PATH: process.env.GAMES_PATH, SDK_TEST_RELEASE: process.env.SDK_TEST_RELEASE };
+  const prev = { WEB_BUILDS_PATH: process.env.WEB_BUILDS_PATH, GAMES_PATH: process.env.GAMES_PATH, SDK_TEST_RELEASE: process.env.SDK_TEST_RELEASE,
+    WEB_PLUGIN_REGISTRY: process.env.WEB_PLUGIN_REGISTRY, WEB_TEMPLATE_SHELL_HOOKS: process.env.WEB_TEMPLATE_SHELL_HOOKS };
   process.env.WEB_BUILDS_PATH = builds;
   process.env.GAMES_PATH = games;
+  process.env.WEB_PLUGIN_REGISTRY = 'true';
+  process.env.WEB_TEMPLATE_SHELL_HOOKS = 'true';
   process.env.SDK_TEST_RELEASE = '7.6.3';
   process.env.COVERS_PATH = join(root, 'covers');
   process.env.SCREENSHOTS_PATH = join(root, 'screenshots');

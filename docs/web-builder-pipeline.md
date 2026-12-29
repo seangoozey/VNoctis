@@ -79,7 +79,7 @@ not used to switch semantics).
 | Property | `py3-modern` lane | `py2-pyapp` lane |
 | --- | --- | --- |
 | Default source cohort | Bundled engine `>= 8.0` (Python 3), plus compatible 7.x games promoted forward if clean | Bundled engine `< 8.0` (Python 2) |
-| Pinned host SDK | `8.5.2.26010301` initially (already pinned by existing optimizations); `8.6.2` parity evaluated in a separate milestone | `7.6.3.23091805` (pyapp web runtime) |
+| Pinned host SDK | `8.5.2.26010301` initially (already pinned by existing optimizations); `PY3_MODERN_HOST_SDK` env override supported for one-flip cutover/rollback after 8.6.2 parity sign-off | `7.6.3.23091805` (pyapp web runtime, fixed) |
 | Shell family | `modern` (`renpy.js`, `renpy-pre.js`, `service-worker.js`) | `pyapp` (`index.js`, `index.wasm`, `pyapp.data`) |
 | Runtime Python | Python 3 (host native) | Python 2.7 (native Py2 semantics) |
 | `<video>` bridge | Native in `renpy/audio/webaudio.py` + `renpy/common/_audio.js` | Present in 7.6.3 `webaudio.py` and `_audio.js` (bridge entered Py2 between 7.5.3 and 7.6.3) |
@@ -87,7 +87,7 @@ not used to switch semantics).
 | Externalized video layout | `'video -'` entries in `game/renpyweb_remote_files.txt` inside `game.zip`; HTTP files under `./game/` (`web_video_base`) | Same manifest and `./game/` layout (`ProgressiveFilter` in 7.6.3 `launcher/game/web.rpy`) |
 | Build CLI command | Native `web_build` | Legacy `build_web()` via `prepare_legacy_web_launcher` adapter + ZIP64 fix |
 | Offline cache policy (v1) | Existing `write_offline_manifest` + modern service-worker/offline flow | Online play first; `offlineSupported: false` recorded explicitly until a pyapp offline plugin exists |
-| Save domain default | `py3` | `py2` |
+| Save domain default (once promoted to active) | `default` (legacy save tables — keeps production saves in the v1.3 schema; candidate test builds always use isolated `cand-<12hex>` sandboxes) | `py2` (isolated sidecar `SaveDomainSnapshot` domain) |
 
 Explicit admin candidate overrides may request the other lane (for A/B comparison).
 These are flagged as non-default lane builds on the candidate card and default to
@@ -189,9 +189,13 @@ Decision order:
    in v1 — Py2 games that an admin wants tried on modern host can be built as a
    candidate override lane (keeping UI burden low on default imports).
 3. If `pyMajor == 3`: `py3-modern`.
-4. Unknown `engineVersion`: `Untested` preflight posture; default candidate build
-   allowed on `py3-modern` with `promoteOnPass=False` until facts or Playwright pass
-   establishes eligibility.
+4. Unknown `engineVersion`: `Untested` preflight posture; routes to `py3-modern`
+   (`lane_for_engine_version` default). Auto-promotion on Playwright pass follows
+   the standard `promoteOnPass` policy (default `True` for normal `auto`/`active`
+   slot without explicit lane override; `False` for explicit candidate slot, lane
+   override, or Playwright gate disabled). Playwright is the behavioral gate for
+   unknown-engine games; admins can also force explicit `lane` override from Build
+   Options.
 
 Router output (`LaneDecision`): `{lane, hostSdkVersion, shellFamily, saveDomain,
 sourceProfile, policyReason}`.
@@ -983,7 +987,7 @@ toggles that an admin could turn off into a broken build:
 | `_prepare_archives` (`unrpa` extraction) | Core overlay stage (Stage 3) | Pre-plugin | All lanes |
 | `apply_patches` | Core overlay stage (Stage 3) | Pre-plugin | All lanes |
 | `create_compressed_overlay` | Core overlay stage (compression step) | Pre-plugin | All lanes |
-| `prepare_live2d_support` | `live2d-support` plugin | overlay | `py3-modern` hosts with verified web Live2D support (host version / support file check in manifest `supportedHostVersions` or `check(ctx)` hook returning skip reason); `py2-pyapp` skipped explicitly unless verified |
+| `prepare_live2d_support` | **Core overlay materialization (Stage 3)** — stays in `sdk_manager.prepare_live2d_support`, not a plugin | Pre-plugin core overlay | Runs identically for legacy and plugin builds right after overlay creation and before overlay plugins. Decision (Phase 7): Live2D support installation is SDK support-file materialization into the overlay (same class as archive extraction and `apply_patches`), not an optional optimization, and must keep working with `WEB_PLUGIN_REGISTRY=false`. Never duplicated by plugins. |
 | `prepare_build_overlay` symlink detach | Core overlay stage (Stage 3 step 5) | Pre-plugin | All lanes |
 | `prepare_build_overlay` `search_prefixes` shim + `needs_legacy_image_lookup` | `config-profile` plugin (`legacy-search-prefixes` subsumed) | overlay | Both lanes (bundled default read + host default check — host-agnostic logic comparing bundled vs host values) |
 | `adapt_legacy_urlopen_imports` | `legacy-urlopen` plugin | overlay | `py3-modern` only (matches its existing SDK major >= 8 guard) |
@@ -993,6 +997,17 @@ toggles that an admin could turn off into a broken build:
 | `progressive_download.txt` default rules | `progressive-policy` plugin | overlay | Both lanes with per-lane rule templates (`py2-pyapp` includes video extensions matching 7.6.3 `ProgressiveFilter` list) |
 | `write_offline_manifest` | `modern-offline-manifest` plugin | shell | `py3-modern` (until pyapp offline rules are designed) |
 | `write_assets`, `write_build_marker`, sibling zip cleanup | Core shell staging step (Stage 6) | Post-plugin | All lanes; `write_build_marker` adds `lane`, `hostSdkVersion`, `manifestVersion` |
+
+**Registry plugin IDs (exact `plugin.json` `id` values, used by `plugin_overrides`
+and candidate `pluginSummary`):** `config_profile`, `lazy_saves`, `legacy_urlopen`,
+`modern_offline_manifest`, `modern_shell`, `modern_startup_scheduler`,
+`progressive_policy`, `pyapp_shell`, `save_metadata`. Human-readable names in the
+table above (`lazy-saves`, `save-metadata`, etc.) are documentation labels; override
+maps must use the underscore IDs above. Override keys that do not match a discovered
+manifest ID are ignored — `select_and_plan` only looks up `overrides[pid]` for known
+manifest IDs. `modern_shell` and `pyapp_shell` are `required: true` base-shell plugins
+(`modern_shell` owns `py3-modern` `index.html`, `pyapp_shell` owns `py2-pyapp`
+`index.html`); they are not independent optional optimizations.
 
 ## 7. Post-build shell hooks — complete engine-source design
 
