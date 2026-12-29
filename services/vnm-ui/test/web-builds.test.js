@@ -77,7 +77,10 @@ test('Candidate test play disables Ren\'Py offline service worker and uses candi
   const candBlock = nginx.match(/location \^~ \/web-builds\/\.vnm-candidates\/ \{([\s\S]*?)\n    \}/);
   assert.ok(candBlock, 'candidate nginx location present');
   assert.match(candBlock[1], /\/candidate-play\.js\?v=VNM_SAVE_SYNC_VERSION/);
-  assert.doesNotMatch(candBlock[1], /save-sync\.js/, 'candidate test-play must not mount the live server save-sync bridge');
+  assert.match(candBlock[1], /\/save-sync\.js\?v=VNM_SAVE_SYNC_VERSION/, 'candidate test-play mounts save-sync into its isolated domain');
+  assert.ok(candBlock[1].indexOf('/candidate-play.js') < candBlock[1].indexOf('/save-sync.js'),
+    'offline SW suppression must run before save-sync.js');
+  assert.match(candBlock[1], /never the live SaveSyncState catalog|isolated sidecar/);
   assert.match(candBlock[1], /Cache-Control "no-store"/);
   assert.match(nginx, /location = \/candidate-play\.js/);
 });

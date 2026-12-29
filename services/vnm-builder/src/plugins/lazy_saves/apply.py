@@ -1,8 +1,9 @@
 """Lazy save hydration plugin — overlay adapter and verified index marker hook."""
 
 import hashlib
+import zipfile
 
-from lazy_saves import FINGERPRINTS, prepare_lazy_saves, publish_lazy_marker
+from lazy_saves import FINGERPRINTS, HOOK_NAME, MARKER, prepare_lazy_saves
 
 
 def check(ctx):
@@ -25,7 +26,11 @@ def apply_overlay(ctx):
 def apply_shell(ctx):
     if not ctx.shared.get("lazy_applied"):
         return {"status": "skipped", "reason": "overlay-not-applied"}
-    ok = ctx.apply_shell_wrapper(publish_lazy_marker, ctx.output_dir / "index.html")
-    if ok:
-        return {"status": "applied", "reason": None}
-    return {"status": "skipped", "reason": "lazy-rpyc-not-in-archive"}
+    try:
+        with zipfile.ZipFile(ctx.output_dir / "game.zip") as archive:
+            if archive.getinfo("game/" + HOOK_NAME.replace(".rpy", ".rpyc")).file_size <= 0:
+                return {"status": "skipped", "reason": "lazy-rpyc-not-in-archive"}
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return {"status": "skipped", "reason": "lazy-rpyc-not-in-archive"}
+    ctx.inject_shell_hook("VNM_SHELL_HEAD", MARKER)
+    return {"status": "applied", "reason": None}

@@ -12,7 +12,7 @@ const saveHash = copy => createHash('sha256').update(JSON.stringify((copy?.files
   .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))).digest('hex');
 
 // Model the IDBFS populate/flush boundary rather than Ren'Py save semantics.
-function browser(server, databases, { user = 'A', game = 'X', metadata = new Map(), choices = [], savedir, buildVersion = null, adapter = false, saveDomain = null } = {}) {
+function browser(server, databases, { user = 'A', game = 'X', metadata = new Map(), choices = [], savedir, buildVersion = null, adapter = false, saveDomain = null, pathname = '/web-builds/GameDir/index.html' } = {}) {
   server.receipts ||= new Map(); server.alternates ||= [];
   server.uploads ||= [];
   server.referenceVersions ||= new Map();
@@ -54,7 +54,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
     }),
   };
   const context = {
-    location: { search: `?vnmGame=${game}&vnmUser=${user}&vnmBuild=${encodeURIComponent(buildVersion || '')}${saveDomain ? `&vnmSaveDomain=${encodeURIComponent(saveDomain)}` : ''}`, origin: 'https://vnm.test' },
+    location: { pathname, search: `?vnmGame=${game}&vnmUser=${user}&vnmBuild=${encodeURIComponent(buildVersion || '')}${saveDomain ? `&vnmSaveDomain=${encodeURIComponent(saveDomain)}` : ''}`, origin: 'https://vnm.test' },
     URLSearchParams, Uint8Array, AbortController, DOMException,
     ...(server.fileDownloads ? { crypto: webcrypto } : {}),
     ...(adapter ? { __VNM_SAVE_ADAPTER__: { version: 1, engine: '8.5.2.26010301' } } : {}),
@@ -271,6 +271,24 @@ test('save domains isolate browser IDBFS and metadata namespaces and scope serve
   const bad = browser(server, databases, { metadata, saveDomain: '../evil' }); await bad.start();
   assert.ok(!bad.idbNames.some(n => n.includes('evil')), 'invalid domain never alters namespace');
   assert.ok(server.requestUrls.slice(badBefore).every(u => !u.includes('saveDomain=')), 'invalid domain falls back to default requests');
+});
+
+test('candidate build URLs refuse save-sync unless given an explicit candidate sandbox domain', async () => {
+  const server = new Map();
+  const databases = new Map(), metadata = new Map();
+  for (const domain of [null, 'default', 'py2']) {
+    const beforeUrls = (server.requestUrls || []).length;
+    const page = browser(server, databases, { metadata, pathname: '/web-builds/.vnm-candidates/abc/uuid-1/index.html', saveDomain: domain });
+    assert.equal(page.runtime(), undefined, `domain ${domain} must not initialize on candidate path`);
+    await page.event('load').catch(() => {});
+    assert.equal((server.requestUrls || []).length, beforeUrls, 'refused candidate bridge issues zero save API calls');
+    assert.ok(!page.idbNames.some(n => n === 'vnm-saves:A:X'), 'never opens live default IDBFS namespace on candidate URL');
+  }
+  const ok = browser(server, databases, { metadata, pathname: '/web-builds/.vnm-candidates/abc/uuid-1/index.html', saveDomain: 'cand-0123456789ab' });
+  assert.ok(ok.runtime(), 'valid sandbox candidate domain initializes bridge runtime');
+  await ok.start();
+  assert.ok(ok.idbNames.includes('vnm-saves:A:X:cand-0123456789ab'));
+  assert.ok(!ok.idbNames.includes('vnm-saves:A:X'));
 });
 
 test('guarded lazy startup loads the newest slot and keeps remote slots visible and loadable after a save', async () => {

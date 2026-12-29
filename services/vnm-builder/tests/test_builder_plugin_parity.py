@@ -241,25 +241,41 @@ class BuilderPluginParityTests(unittest.TestCase):
         self.assertFalse((game / "game" / "_vnm_lazy_saves.rpy").exists())
         self.assertFalse((game / "game" / "_vnm_config_profile.rpy").exists())
 
-        # 2. Published shell output byte-for-byte (excluding .vnm-build.json timestamp/marker metadata).
-        pub_root = self.tmp / "pub"
-        # Copy published trees from their build dirs before comparing.
+        # 2. Published shell output: engine runtime JS and game.zip byte-identical.
+        # index.html and .vnm-offline-manifest.json differ intentionally by design
+        # (staged branded template vs upstream SDK-copied index); verify index.html
+        # has the expected shell config and lazy marker, and offline manifest matches it.
         leg_pub = self._read_tree(self.tmp / "builds-leg" / game.name)
         plg_pub = self._read_tree(self.tmp / "builds-plg" / game.name)
-        self.assertEqual(set(leg_pub), set(plg_pub))
-        for rel in set(leg_pub) - {".vnm-build.json"}:
+        self.assertEqual(set(leg_pub), set(plg_pub) - {"web-presplash.webp"},
+                         "modern_shell adds owned web-presplash.webp; all legacy files present")
+        self.assertTrue(len(plg_pub["web-presplash.webp"]) > 0)
+        for rel in set(leg_pub) - {".vnm-build.json", "index.html", ".vnm-offline-manifest.json"}:
             self.assertEqual(leg_pub[rel], plg_pub[rel], f"Published output mismatch on {rel}")
-        self.assertIn("__VNM_SAVE_ADAPTER__", plg_pub["index.html"].decode("utf-8"))
+        plg_index = plg_pub["index.html"].decode("utf-8")
+        self.assertIn("__VNM_SAVE_ADAPTER__", plg_index)
+        self.assertIn('id="vnm-shell-config"', plg_index)
+        self.assertIn("<!-- VNM_SHELL_HEAD_HOOKS -->", plg_index)
         self.assertIn("vnmStartupLoading", plg_pub["renpy-pre.js"].decode("utf-8"))
         self.assertFalse((self.tmp / "builds-plg" / f"{game.name}.zip").exists(), "sibling zip cleaned up")
 
-        # 3. Plugin summary reports all 7 expected plugins applied on pinned 8.5.2.
+        leg_manifest = json.loads(leg_pub[".vnm-offline-manifest.json"].decode("utf-8"))
+        plg_manifest = json.loads(plg_pub[".vnm-offline-manifest.json"].decode("utf-8"))
+        leg_non_index = [f for f in leg_manifest["files"] if f["path"] not in ("index.html", "web-presplash.webp")]
+        plg_non_index = [f for f in plg_manifest["files"] if f["path"] not in ("index.html", "web-presplash.webp")]
+        self.assertEqual(leg_non_index, plg_non_index, "offline inventory hashes of runtime files match")
+        import hashlib
+        plg_index_entry = next(f for f in plg_manifest["files"] if f["path"] == "index.html")
+        self.assertEqual(plg_index_entry["hash"], hashlib.sha256(plg_pub["index.html"]).hexdigest())
+
+        # 3. Plugin summary reports all 8 expected plugins applied on pinned 8.5.2.
         summary = {item["id"]: item["status"] for item in plugin_cb["done_or_failed"]["pluginSummary"]}
         self.assertEqual(summary, {
             "config_profile": "applied",
             "lazy_saves": "applied",
             "legacy_urlopen": "applied",
             "modern_offline_manifest": "applied",
+            "modern_shell": "applied",
             "modern_startup_scheduler": "applied",
             "progressive_policy": "applied",
             "save_metadata": "applied",

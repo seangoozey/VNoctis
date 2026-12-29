@@ -177,6 +177,26 @@ class PluginContext:
         data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
         self.write_shell_bytes(relpath, data)
 
+    def inject_shell_hook(self, position: str, snippet: str) -> None:
+        """Insert an HTML/JS snippet into the base shell's named marker slot.
+
+        Plugins using this slot API never declare `index.html` in `ownsShellFiles`;
+        markers are retained so hooks compose in deterministic execution order.
+        """
+        from plugins.base_shell import inject_html_marker
+
+        if self.output_dir is None:
+            raise PluginViolation("Shell hook injection requires output_dir")
+        target = self.output_dir / "index.html"
+        try:
+            document = target.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise PluginViolation(f"Base shell index.html missing or unreadable: {exc}") from exc
+        updated = inject_html_marker(document, position, snippet)
+        _atomic_write(target, updated.encode("utf-8"))
+        self.provenance[f"hook:{position}"] = _sha256_bytes(snippet.encode("utf-8"))
+        self.provenance["shell:index.html"] = _sha256_bytes(updated.encode("utf-8"))
+
     # ── Verified thin wrappers around legacy tested helpers ──
     def apply_overlay_wrapper(self, fn: Callable, *args, **kwargs):
         """Run a legacy `fn(overlay_path, *args)` helper and enforce file boundaries."""

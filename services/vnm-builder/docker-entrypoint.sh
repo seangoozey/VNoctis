@@ -66,18 +66,27 @@ else
     echo "[vnm-builder] Ren'Py web platform already present at /renpy-sdk/web"
 fi
 
-# ── Copy custom web presplash image ───────────────────────
-# Replaces the default Ren'Py loading screen with a custom branded one.
-if [ -f /app/web-presplash.webp ] && [ -d /renpy-sdk/web ]; then
-    cp /app/web-presplash.webp /renpy-sdk/web/web-presplash.webp
-    echo "[vnm-builder] Custom web-presplash.webp applied"
-fi
+# ── Web shell: staged templates vs legacy SDK mutation ──────
+SHELL_HOOKS_MODE=$(printf '%s' "${WEB_TEMPLATE_SHELL_HOOKS:-false}" | tr '[:upper:]' '[:lower:]')
+if [ "$SHELL_HOOKS_MODE" = "true" ] || [ "$SHELL_HOOKS_MODE" = "1" ] || [ "$SHELL_HOOKS_MODE" = "yes" ]; then
+    # Staged template shell hooks never modify /renpy-sdk/web or versioned SDKs.
+    # Restore upstream web/index.html on volumes mutated by older entrypoints.
+    echo "[vnm-builder] Web template shell hooks enabled — leaving SDK web directories pristine"
+    if [ -f /app/src/sdk_pristine.py ] && [ -d /renpy-sdk/web ]; then
+        python /app/src/sdk_pristine.py restore /renpy-sdk "${RENPY_VERSION}" \
+            || echo "[vnm-builder] Warning: pristine web/index.html restore deferred (non-fatal)"
+    fi
+else
+    # Legacy behavior (also what v1.3.0 rollback runs on container startup).
+    if [ -f /app/web-presplash.webp ] && [ -d /renpy-sdk/web ]; then
+        cp /app/web-presplash.webp /renpy-sdk/web/web-presplash.webp
+        echo "[vnm-builder] Custom web-presplash.webp applied"
+    fi
 
-# ── Copy custom index page ────────────────────────────────
-# Replaces the default Ren'Py index.html with a custom branded one.
-if [ -f /app/index_mod.html ] && [ -d /renpy-sdk/web ]; then
-    cp /app/index_mod.html /renpy-sdk/web/index.html
-    echo "[vnm-builder] Custom index.html applied (from index_mod.html)"
+    if [ -f /app/index_mod.html ] && [ -d /renpy-sdk/web ]; then
+        cp /app/index_mod.html /renpy-sdk/web/index.html
+        echo "[vnm-builder] Custom index.html applied (from index_mod.html)"
+    fi
 fi
 
 # ── Ensure SDK launcher is executable ──────────────────────

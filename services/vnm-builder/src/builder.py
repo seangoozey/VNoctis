@@ -513,7 +513,8 @@ class RenPyBuilder:
                         host_sdk_path=sdk_path,
                         overlay_dir=build_source,
                         source_game_path=game_path,
-                        game_facts={"engineVersion": detect_renpy_version(game_path)},
+                        game_facts={"engineVersion": detect_renpy_version(game_path),
+                                    "gameId": game_id, "offlineSupported": offline_supported},
                         source_profile=source_profile,
                         enabled_overrides=plugin_overrides,
                     )
@@ -522,7 +523,9 @@ class RenPyBuilder:
                     await owned_file_work(partial(
                         execute_phase, plan, "overlay",
                         overlay_dir=build_source, host_sdk_path=sdk_path,
-                        source_game_path=game_path, source_profile=source_profile,
+                        source_game_path=game_path,
+                        game_facts={"gameId": game_id, "offlineSupported": offline_supported},
+                        source_profile=source_profile,
                     ))
                     for line in plan.drain_logs():
                         await _log(line)
@@ -619,6 +622,7 @@ class RenPyBuilder:
                         execute_phase, plan, "shell",
                         overlay_dir=build_source, output_dir=output_dir,
                         host_sdk_path=sdk_path, source_game_path=game_path,
+                        game_facts={"gameId": game_id, "offlineSupported": offline_supported},
                         source_profile=source_profile,
                     ))
                     for line in plan.drain_logs():

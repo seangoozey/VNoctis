@@ -136,12 +136,18 @@ class PlanningAndOrderingTests(unittest.TestCase):
             self.assertEqual(summary["lazy_saves"]["status"], "skipped")
 
     def test_required_incompatible_aborts_before_build_and_symmetric_conflicts(self):
-        req = base_manifest("required_modern", required=True, supportedLanes=["py3-modern"])
+        # Required on its target lane but host version mismatch -> abort before web_build.
+        req = base_manifest("required_modern", required=True, supportedLanes=["py3-modern"],
+                            supportedHostVersions=["8.5.2.26010301"])
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(PluginCompatibilityError) as ctx:
-                select_and_plan([req], lane="py2-pyapp", host_version="7.6.3.1",
+                select_and_plan([req], lane="py3-modern", host_version="8.6.2.1",
                                 host_sdk_path=tmp, overlay_dir=tmp)
             self.assertEqual(ctx.exception.failure_stage, "plugin-compatibility")
+            # Same plugin on a different lane is simply skipped (other lane owns its own shell).
+            plan_other = select_and_plan([req], lane="py2-pyapp", host_version="7.6.3.1",
+                                         host_sdk_path=tmp, overlay_dir=tmp)
+            self.assertEqual(plan_other.entries["required_modern"]["reason"], "lane-incompatible")
 
         # Only plugin A declares conflictsWith B — symmetric closure must still catch it.
         m_a = base_manifest("plug_a", conflictsWith=["plug_b"])
@@ -289,8 +295,13 @@ class Non8HostSkipTests(unittest.TestCase):
             out = root / "out"
             out.mkdir()
             (out / "index.html").write_text("<html><head></head></html>", encoding="utf-8")
+            (out / "renpy.js").write_text("// runtime unchanged\n", encoding="utf-8")
             execute_phase(plan, "shell", overlay_dir=overlay, output_dir=out, host_sdk_path=sdk)
-            self.assertEqual((out / "index.html").read_text(encoding="utf-8"), "<html><head></head></html>")
+            # Base shell (modern_shell) writes template index.html, but skipped lazy/startup plugins touch nothing.
+            rendered = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn('id="vnm-shell-config"', rendered)
+            self.assertNotIn("__VNM_SAVE_ADAPTER__", rendered)
+            self.assertEqual((out / "renpy.js").read_text(encoding="utf-8"), "// runtime unchanged\n")
             summary = {s["id"]: s for s in plugin_summary(plan)}
             self.assertEqual(summary["lazy_saves"]["status"], "skipped")
             self.assertEqual(summary["modern_startup_scheduler"]["status"], "skipped")

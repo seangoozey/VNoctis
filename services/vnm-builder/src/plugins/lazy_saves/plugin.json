@@ -12,7 +12,7 @@
   "priority": 40,
   "initPriority": null,
   "ownsOverlayFiles": ["game/_vnm_lazy_saves.rpy"],
-  "ownsShellFiles": ["index.html"],
+  "ownsShellFiles": [],
   "runtimeMarkers": ["game/_vnm_lazy_saves.rpyc"],
   "offlineImpact": "affects-inventory"
 }

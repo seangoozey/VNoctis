@@ -217,9 +217,11 @@ def select_and_plan(
                     changed = True
                     break
 
-    # Required plugin incompatibilities abort before web_build.
+    # Required plugin incompatibilities abort before web_build — except on lanes
+    # the plugin does not target at all (each lane supplies its own base shell).
     for pid, reason in skipped.items():
-        if plan.entries[pid]["manifest"]["required"]:
+        m = plan.entries[pid]["manifest"]
+        if m["required"] and lane in m["supportedLanes"]:
             raise PluginCompatibilityError(pid, reason)
 
     # Conflict resolution (symmetric closure) on remaining selected plugins.

@@ -14,6 +14,9 @@
   const maxSnapshotBytes = 128 * 1024 * 1024;
   const baseNamespace = `vnm-saves:${encodeURIComponent(userId)}:${encodeURIComponent(gameId)}`;
   const rawSaveDomain = params.get('vnmSaveDomain') || 'default';
+  const isCandidateBuildPath = String(location.pathname || '').includes('/.vnm-candidates/');
+  // Candidate URLs must never fall back to the live 'default' save domain (e.g. direct URL open).
+  if (isCandidateBuildPath && !/^cand-[0-9a-f]{12}$/.test(rawSaveDomain)) return;
   const saveDomain = /^(?:default|py2|cand-[0-9a-f]{12})$/.test(rawSaveDomain) ? rawSaveDomain : 'default';
   const namespace = saveDomain === 'default' ? baseNamespace : `${baseNamespace}:${encodeURIComponent(saveDomain)}`;
   const metaKey = `${namespace}:meta`;
