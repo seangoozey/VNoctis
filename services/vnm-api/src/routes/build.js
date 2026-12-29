@@ -2,6 +2,7 @@ import { gameSdkStatus, prepareGameSdk } from '../services/sdkJobs.js';
 import { validatePatchSnapshot } from '../services/patches.js';
 import { getWebBuilderFlags } from '../services/featureFlags.js';
 import { candidateSandboxDomain } from '../services/buildArtifacts.js';
+import { monkeypatchBlocksAutoPromote } from '../services/preflight.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -48,7 +49,7 @@ export default async function buildRoutes(fastify) {
     const flags = getWebBuilderFlags();
     const promoteOnPass = typeof request.body?.promoteOnPass === 'boolean'
       ? request.body.promoteOnPass
-      : (flags.playwrightGate ? (slotRequest !== 'candidate' && !requestedLane) : slotRequest === 'auto');
+      : ((flags.playwrightGate ? (slotRequest !== 'candidate' && !requestedLane) : slotRequest === 'auto') && !monkeypatchBlocksAutoPromote(game.webPreflightJson));
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
     if (!['auto', 'active', 'candidate'].includes(slotRequest)) return reply.code(400).send({ message: "slot must be auto, active, or candidate." });
     if (game.sourceMissing) return reply.code(409).send({ code: 'SOURCE_MISSING', message: 'Game source folder is missing on disk. Restore or rescan the source folder before building.' });

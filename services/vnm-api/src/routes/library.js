@@ -21,6 +21,7 @@ import {
   writeBuildMarker, webBuildsRoot, candidateSandboxDomain,
 } from '../services/buildArtifacts.js';
 import { requestCandidateVerification } from '../services/candidateVerification.js';
+import { summarizeMonkeypatchScreenFromJson } from '../services/preflight.js';
 
 /**
  * Parse JSON string fields (tags, screenshots) on a game object.
@@ -45,6 +46,7 @@ function parseGameJsonFields(game) {
     webArtifactState: game.webArtifactState || (game.buildStatus === 'built' ? 'present' : 'none'),
     webArtifactFreedBytes: game.webArtifactFreedBytes != null ? Number(game.webArtifactFreedBytes) : null,
     webBuildDirName: activeWebDirName(game),
+    monkeypatchScreen: summarizeMonkeypatchScreenFromJson(game.webPreflightJson),
   };
 }
 

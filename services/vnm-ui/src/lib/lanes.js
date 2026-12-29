@@ -43,7 +43,13 @@ export function laneBadgeInfo(lane) {
  * override defaults to false. When the Playwright gate is disabled on the server,
  * auto-promotion is not offered.
  */
-export function defaultPromoteOnPass(slot = 'auto', laneOverride = '', playwrightGateEnabled = true) {
-  if (!playwrightGateEnabled) return false;
+export function defaultPromoteOnPass(slot = 'auto', laneOverride = '', playwrightGateEnabled = true, monkeypatchBlocked = false) {
+  if (!playwrightGateEnabled || monkeypatchBlocked) return false;
   return slot !== 'candidate' && !laneOverride;
+}
+
+export function monkeypatchBlocksAuto(ms) {
+  if (!ms || typeof ms !== 'object') return false;
+  const lvl = ms.level || '';
+  return Boolean(ms.highRisk || ms.nativeOnly || lvl === 'high-risk' || lvl === 'native-only');
 }

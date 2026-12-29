@@ -122,6 +122,19 @@ export default function WebPreflight({ gameId }) {
               Ships a Linux runtime{report.nativeStream.launchScript ? ` (${report.nativeStream.launchScript})` : ''} — a candidate for future native container streaming (vnm-native).
             </p>
           )}
+          {report.monkeypatchScreen && report.monkeypatchScreen.level !== 'none' && (
+            <div className={`rounded px-2.5 py-2 text-xs space-y-1 ${report.monkeypatchScreen.level === 'review' ? 'bg-indigo-500/10 text-indigo-200' : 'bg-amber-500/10 text-amber-200'}`} data-testid="preflight-monkeypatch-summary">
+              <p className="m-0 font-medium">
+                Monkeypatch / OS screening: {report.monkeypatchScreen.level === 'native-only' ? 'Native-only indicators detected' : report.monkeypatchScreen.level === 'high-risk' ? 'Engine monkeypatch detected (blocks auto-promotion)' : 'Review-level hooks found'}
+              </p>
+              {(report.monkeypatchScreen.findings || []).slice(0, 5).map((f, i) => (
+                <p key={i} className="m-0 font-mono text-[11px] opacity-90">{f.symbol} ({f.file}:{f.line})</p>
+              ))}
+              {report.monkeypatchScreen.statementNames?.length > 0 && (
+                <p className="m-0 text-[11px]">Statements: {report.monkeypatchScreen.statementNames.join(', ')}</p>
+              )}
+            </div>
+          )}
           <p className="text-[10px] italic text-gray-500">
             Static heuristics and lint cannot prove a game works in a browser.
           </p>

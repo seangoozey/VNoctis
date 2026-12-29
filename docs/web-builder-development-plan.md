@@ -938,6 +938,47 @@ load, `setattr(renpy.core, ...)` vs benign `config.screen_width = 1920`,
 `Character` subclass, `renpy.register_statement`), false-positive regression
 fixtures with normal Ren'Py script code, API serialization tests.
 
+**Phase 6 implementation & verification notes (complete):**
+- `script_blocks.py` now exports `extract_python_block_spans` (exact physical
+  start line numbers) and `extract_inline_python_expressions` (`$` statements
+  and `define`/`default` RHS); `extract_python_blocks` delegates to the shared
+  extractor so normalizer and screener never drift.
+- `monkeypatch_screen.py` parses with `ast` and falls back to `tokenize` for
+  Python 2-only syntax. Benign `config.*` / `gui.*` / `store.*` / `style.*` /
+  `renpy.config` assignments, `Character` / public `Displayable` subclasses, and
+  standard `renpy.*` API calls are unflagged. Engine module / bootstrap /
+  import-hook / `emscripten` mutations are `high-risk`; `ctypes` library loads,
+  `.pyd`/`.dll`/`.so` references, and `subprocess`/`os.system`/`spawn`/`exec`
+  calls (plus `nativePlugins` count > 0) are `native-only`. Precedence:
+  `native-only` > `high-risk` > `review` > `none`. Findings are capped at 200
+  (`truncated` flag set, `totalFindings` always exact); `statementNames`
+  collects `renpy.register_statement` names (capped at 64). Non-executing only.
+- Preflight JSON `schemaVersion` bumped `1` → `2` (additive key
+  `monkeypatchScreen`; all v1 keys unchanged). `.py` sources are gathered from
+  loose files, overlays/patches, and `.rpa` archives. Stored in existing
+  `Game.webPreflightJson` column — no DB migration needed.
+- **Auto-promotion guard (stricter and simpler than per-request override):**
+  `high-risk` and `native-only` results never auto-promote, even if a request
+  passes `promoteOnPass: true`. `build.js` defaults `promoteOnPass` false in
+  Build Options and disables the checkbox with a warning banner; the server
+  independently enforces `monkeypatchBlocksAuto(game.webPreflightJson)` inside
+  `autoPromoteIfEligible` (returns `{promoted: false, reason: 'monkeypatch-screen-blocked'}`).
+  `review` / `none` games promote normally when the Playwright gate passes.
+  The admin override path is explicit manual **Promote** on the candidate card
+  after reviewing Playwright evidence and findings (and promoting to Web is a
+  separate deliberate act from Gallery launch mode). Candidate Test Play is
+  never blocked by screening level.
+- UI: Build Status renders a screening banner with native/high-risk badges and
+  top findings (`ruleId`, `symbol`, `file:line`) plus a promote-dialog warning;
+  Build Options disables `promoteOnPass` with an inline explanation; Preflight
+  summary shows screening level and top findings.
+- Verification: API 149 tests (148 pass, 1 host symlink skip); builder 37 tests
+  across monkeypatch/preflight/normalizer (1 skip); UI 185 tests pass and
+  production Vite build passes. Read-only real-data false-positive check on
+  five local catalog games (AC, LI, Cult, plus two additional era-mixed titles,
+  scanning loose + `.rpa` `.rpy`/`.py` via full preflight) reported
+  `level: "none"`, `totalFindings: 0` on all five — zero false positives.
+
 ### Phase 7 — Staged rollout, catalog validation, and 8.6.2 host parity (Size M–L)
 
 Rollout sequence on owner's test server (owner runs deploy pulls manually — we

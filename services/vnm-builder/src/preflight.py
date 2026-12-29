@@ -288,6 +288,9 @@ def scan_game_preflight(
                 externalized_image_bytes += size
 
     hook_files: list[str] = []
+    monkeypatch_rpy: dict[str, str] = {}
+    monkeypatch_py: dict[str, str] = {}
+    rpa_py_wanted: dict[Path, dict[str, str]] = defaultdict(dict)
     movie_api_files: list[str] = []
     ctypes_files: list[str] = []
     subprocess_files: list[str] = []
@@ -310,6 +313,8 @@ def scan_game_preflight(
         if len(raw) > MAX_SCRIPT_BYTES:
             continue
         ext = _extension(path)
+        if ext == ".rpy":
+            monkeypatch_rpy[path] = raw.decode("utf-8", errors="replace")
         data = raw if ext == ".rpy" else rpyc_string_bytes(raw)
         if _looks_like_hook(data):
             hook_files.append(path)
@@ -323,6 +328,33 @@ def scan_game_preflight(
             socket_files.append(path)
         if _THREAD_RE.search(data):
             thread_files.append(path)
+
+    # Collect .py files under game/ (loose, patched, or inside .rpa archives) for AST screening.
+    for path, (size, kind, ref) in sorted(files.items()):
+        if _extension(path) != ".py" or size > MAX_SCRIPT_BYTES:
+            continue
+        try:
+            if kind == "loose":
+                monkeypatch_py[path] = Path(ref).read_bytes().decode("utf-8", errors="replace")
+            elif kind == "bytes":
+                monkeypatch_py[path] = ref.decode("utf-8", errors="replace")  # type: ignore[union-attr]
+            elif kind == "rpa":
+                rpa_path, archive_name = ref  # type: ignore[misc]
+                rpa_py_wanted[rpa_path][path] = archive_name
+        except OSError:
+            continue
+    for rpa_path, wanted in rpa_py_wanted.items():
+        try:
+            for project_path, raw in _read_rpa_script_entries(rpa_path, wanted).items():
+                if project_path in wanted:
+                    monkeypatch_py[project_path] = raw.decode("utf-8", errors="replace")
+        except Exception:
+            continue
+
+    from monkeypatch_screen import screen_monkeypatches
+    monkeypatch_screen_result = screen_monkeypatches(
+        monkeypatch_rpy, monkeypatch_py, native_plugin_count=len(native_plugins),
+    )
 
     # Policy target and target SDK web capabilities.
     try:
@@ -542,7 +574,8 @@ def scan_game_preflight(
 
     duration_ms = round((time.monotonic() - started) * 1000)
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
+        "monkeypatchScreen": monkeypatch_screen_result,
         "targetRelease": target_release,
         "policy": policy,
         "engineVersion": game_version,

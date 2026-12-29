@@ -6,6 +6,7 @@
 import { readdir, readFile, rename, rmdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getWebBuilderFlags } from './featureFlags.js';
+import { monkeypatchBlocksAutoPromote } from './preflight.js';
 import {
   activeBuildRoot,
   promoteCandidateBuild,
@@ -55,6 +56,10 @@ export async function autoPromoteIfEligible(fastify, candidateId, expectedJobId 
   if (row.promoteOnPass !== true) return { promoted: false, reason: 'opt-out' };
   if (row.playwrightStatus !== 'passed') return { promoted: false, reason: 'playwright-not-passed' };
   if (expectedJobId && row.jobId !== expectedJobId) return { promoted: false, reason: 'job-superseded' };
+  const gameForScreen = await fastify.prisma.game.findUnique({ where: { id: row.gameId } }).catch(() => null);
+  if (gameForScreen && monkeypatchBlocksAutoPromote(gameForScreen.webPreflightJson)) {
+    return { promoted: false, reason: 'monkeypatch-screen-blocked' };
+  }
   try {
     return await promoteCandidateOnce(fastify, candidateId, {
       expectedJobId: expectedJobId || row.jobId,

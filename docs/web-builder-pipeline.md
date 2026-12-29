@@ -149,8 +149,23 @@ and `define`/`default` RHS expressions — non-executing analysis):
      exist for `urllib`/`urlopen`; expand cleanly).
 3. **Output `monkeypatchScreen`** on `GameFacts`:
    - `level`: `"none"`, `"review"`, `"high-risk"`, `"native-only"`.
-   - `findings`: list of `{ruleId, file, line, symbol, category}` (no full source
-     code excerpts required in DB — line and symbol are enough to audit).
+   - `highRisk` / `nativeOnly`: booleans mirroring whether any finding (or native
+     plugin count) hit those classes; `nativeOnly` wins when both are present.
+   - `totalFindings` / `truncated`: exact finding count and whether the bounded
+     `findings` list (max 200) was cut off.
+   - `statementNames`: creator-defined statement names from
+     `renpy.register_statement` (up to 64), for 8.6+ `strict_expression` review.
+   - `summary` / `disclaimer`: per-level count breakdown (`{nativeOnly, highRisk,
+     review, customStatements}`) and explicit disclaimer text noting that clean
+     static screening does not prove web compatibility.
+   - `findings`: list of `{ruleId, file, line, symbol, category, level}` (no full
+     source code excerpts required in DB — line and symbol are enough to audit).
+   - **Storage contract (implemented):** preflight JSON `schemaVersion` is `2`
+     (all `1` keys unchanged; additive `monkeypatchScreen` object). Full report
+     lives in `Game.webPreflightJson`; `parseGameJsonFields` also exposes a
+     compact `monkeypatchScreen` summary `{level, highRisk, nativeOnly,
+     totalFindings, summary, statementNames (≤12), topFindings (≤8)}` on game API
+     payloads for cards/modals.
    - Routing effect:
      - `native-only` (native plugins, OS process execution): not eligible for Web
        lane auto-promotion; flagged for Native (or `Untested` until Native verified).

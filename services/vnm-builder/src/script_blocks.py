@@ -161,30 +161,56 @@ def classify_lines(text: str) -> list[LineInfo]:
     return result
 
 
-def extract_python_blocks(text: str) -> list[str]:
-    """Extract dedented Python source blocks for non-executing AST analysis."""
+def extract_python_block_spans(text: str) -> list[tuple[int, str]]:
+    """Extract (physical 1-based start line, dedented code) for Python blocks."""
     lines = classify_lines(text)
-    blocks: list[list[str]] = []
+    blocks: list[tuple[int, list[str]]] = []
     current: list[str] | None = None
+    start_line = 1
     for info in lines:
         if info.kind == "python":
             if current is None:
-                current = []
                 # Skip the `init ... python:` header itself (not valid Python).
                 stripped = info.body.lstrip(" \t")
                 header = PYTHON_HEADER_RE.match(stripped)
                 if header and not info.in_multiline:
-                    # Header line; python body begins on following indented lines.
+                    current = []
                     continue
+                current = []
+            start_line = info.line_no - len(current)
             current.append(info.body)
         else:
             if current:
-                blocks.append(current)
+                blocks.append((start_line, current))
                 current = None
     if current:
-        blocks.append(current)
-    out: list[str] = []
-    for block in blocks:
-        joined = "\n".join(block)
-        out.append(textwrap.dedent(joined))
+        blocks.append((start_line, current))
+    return [(start_line, textwrap.dedent("\n".join(block))) for start_line, block in blocks]
+
+
+def extract_python_blocks(text: str) -> list[str]:
+    """Extract dedented Python source blocks for non-executing AST analysis."""
+    return [code for _line, code in extract_python_block_spans(text)]
+
+
+_INLINE_PY_RE = re.compile(r"^(?:define|default)\s+[^\s=]+\s*=\s*(.+)$")
+
+
+def extract_inline_python_expressions(text: str) -> list[tuple[int, str]]:
+    """Extract (line_no, Python code) for `$ ...` and `define`/`default` RHS lines."""
+    out: list[tuple[int, str]] = []
+    for info in classify_lines(text):
+        if info.kind != "script" or info.in_multiline:
+            continue
+        stripped = info.body.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("$"):
+            code = stripped[1:].strip()
+            if code:
+                out.append((info.line_no, code))
+            continue
+        match = _INLINE_PY_RE.match(stripped)
+        if match:
+            out.append((info.line_no, match.group(1).strip()))
     return out

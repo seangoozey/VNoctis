@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import CompressionOptions from './CompressionOptions';
 import GameSdkStatus from './GameSdkStatus';
-import { laneDefaultForEngineVersion, laneHostRelease, laneBadgeInfo, defaultPromoteOnPass } from '../lib/lanes';
+import { laneDefaultForEngineVersion, laneHostRelease, laneBadgeInfo, defaultPromoteOnPass, monkeypatchBlocksAuto } from '../lib/lanes';
 import WebPreflight from './WebPreflight';
 import ScreenshotLightbox from './ScreenshotLightbox';
 import MetadataEditModal from './MetadataEditModal';
@@ -291,9 +291,10 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     setBuildSubmitting(true);
     const slot = buildOptions.slot || 'auto';
     const pwGateEnabled = lanePreviewSdk?.lanePreview?.flags?.playwrightGate === true;
-    const effectivePromote = promoteOnPassTouched
+    const mpBlocked = monkeypatchBlocksAuto(game?.monkeypatchScreen);
+    const effectivePromote = !mpBlocked && (promoteOnPassTouched
       ? promoteOnPassDraft
-      : defaultPromoteOnPass(slot, laneOverride, pwGateEnabled);
+      : defaultPromoteOnPass(slot, laneOverride, pwGateEnabled, mpBlocked));
     try {
         const result = await api.post(`/build/${gameId}`, {
           compressAssets: buildOptions.compressAssets,
@@ -324,7 +325,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
         buildSubmittingRef.current = false;
         setBuildSubmitting(false);
     }
-  }, [gameId, buildTriggered, buildOptions, buildLabel, laneOverride, lanePreviewSdk, promoteOnPassDraft, promoteOnPassTouched, refetchGame]);
+  }, [gameId, buildTriggered, buildOptions, buildLabel, laneOverride, lanePreviewSdk, promoteOnPassDraft, promoteOnPassTouched, game?.monkeypatchScreen, refetchGame]);
 
   const handleModeArtifactChoice = useCallback(async (choice) => {
     if (artifactActionBusy) return;
@@ -1086,7 +1087,8 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
               const defaultLane = laneDefaultForEngineVersion(lanePreviewSdk?.gameVersion, laneRoutingOn);
               const effectiveLane = laneOverride || defaultLane;
               const effectiveHostRelease = laneHostRelease(effectiveLane);
-              const effectivePromote = promoteOnPassTouched ? promoteOnPassDraft : defaultPromoteOnPass(buildOptions.slot || 'auto', laneOverride, pwGateOn);
+              const mpBlocked = monkeypatchBlocksAuto(game?.monkeypatchScreen);
+              const effectivePromote = !mpBlocked && (promoteOnPassTouched ? promoteOnPassDraft : defaultPromoteOnPass(buildOptions.slot || 'auto', laneOverride, pwGateOn, mpBlocked));
               const hostCached = laneHostCache.some(item => item.release === effectiveHostRelease);
               const laneBadge = laneBadgeInfo(effectiveLane);
               return (
@@ -1128,16 +1130,24 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                         <option value="py2-pyapp">Py2 Native Runtime (py2-pyapp — pinned host SDK 7.6.3)</option>
                       </select>
                       {pwGateOn && (
-                        <label className="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={effectivePromote}
-                            onChange={(e) => { setPromoteOnPassTouched(true); setPromoteOnPassDraft(e.target.checked); }}
-                            data-testid="build-promote-on-pass"
-                            className="w-3.5 h-3.5 rounded border-gray-400 text-blue-600"
-                          />
-                          Auto-promote if build and browser verification pass
-                        </label>
+                        <>
+                          <label className={`flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 ${mpBlocked ? 'opacity-60' : 'cursor-pointer'}`}>
+                            <input
+                              type="checkbox"
+                              checked={effectivePromote}
+                              disabled={mpBlocked}
+                              onChange={(e) => { setPromoteOnPassTouched(true); setPromoteOnPassDraft(e.target.checked); }}
+                              data-testid="build-promote-on-pass"
+                              className="w-3.5 h-3.5 rounded border-gray-400 text-blue-600"
+                            />
+                            Auto-promote if build and browser verification pass
+                          </label>
+                          {mpBlocked && (
+                            <p className="m-0 text-[11px] text-amber-700 dark:text-amber-300" data-testid="build-monkeypatch-warning">
+                              Auto-promotion disabled by static monkeypatch/native-only screening. Build candidates to test, inspect verification evidence, then Promote manually if compatible.
+                            </p>
+                          )}
+                        </>
                       )}
                     </div>
                   </details>
