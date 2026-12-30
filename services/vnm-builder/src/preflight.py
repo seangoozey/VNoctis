@@ -22,7 +22,6 @@ import zlib
 from unrpa import UnRPA
 
 from build_storage import create_source_overlay
-from compatibility import supports_web_build_command
 from patches import apply_patches, relative_path
 from progressive import DEFAULT_PROGRESSIVE_RULES, filters_match, parse_progressive_rules
 from sdk_manager import release_version
@@ -118,6 +117,30 @@ def _read_rpa_script_entries(rpa_path: Path, wanted: dict[str, str]) -> dict[str
             if len(raw) <= MAX_SCRIPT_BYTES:
                 results[project_path] = raw
     return results
+
+
+_WEB_VIDEO_EXTERNALIZATION = re.compile(r"remote_files\[.*?\]\s*=\s*['\"]video\s+-['\"]")
+
+
+def web_packaging_externalizes_videos(sdk_path: Path | None, target_release: str | None) -> bool:
+    """Return True when this SDK's web packager externalizes videos instead of stripping them.
+
+    Distinct from supports_web_build_command(): Ren'Py 7.6.x registers no native
+    `web_build` CLI command (VNoctis bridges it via its build_web() adapter), yet
+    7.6.x's build_web()/ProgressiveFilter copies videos to destination and lists
+    them as `'video -'` entries in game/renpyweb_remote_files.txt for browser
+    <video> streaming. Legacy video-stripping packaging is < 7.6 (e.g. 7.4.x).
+    """
+    if sdk_path is not None:
+        script = Path(sdk_path) / "launcher" / "game" / "web.rpy"
+        try:
+            text = script.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = None
+        if text is not None:
+            return bool(_WEB_VIDEO_EXTERNALIZATION.search(text))
+    match = re.match(r"^(\d+)\.(\d+)", target_release or "")
+    return bool(match and (int(match.group(1)), int(match.group(2))) >= (7, 6))
 
 
 def scan_game_preflight(
@@ -379,11 +402,7 @@ def scan_game_preflight(
     elif target_release:
         target_sdk_path = builder.sdk_manager.cached(target_release)
 
-    if target_sdk_path is not None:
-        legacy_web_packaging = not supports_web_build_command(target_sdk_path)
-    else:
-        match = re.match(r"^(\d+)\.(\d+)", target_release or "")
-        legacy_web_packaging = bool(match and int(match.group(1)) == 7 and int(match.group(2)) < 6)
+    legacy_web_packaging = not web_packaging_externalizes_videos(target_sdk_path, target_release)
 
     target_web_runtime = (
         (target_sdk_path / "lib" / "web" / "live2dcubismcore.js").is_file()
@@ -440,13 +459,25 @@ def scan_game_preflight(
                 + "Ren'Py 7.4 web cannot play these bundled videos."
             ),
         })
-    elif not legacy_web_packaging and movie_api_files and videos:
-        findings.append({
-            "level": "low",
-            "code": "movie-playback-unverified",
-            "title": f"Scripts reference movie playback in {len(movie_api_files)} file(s)",
-            "detail": "Browser video codec support varies; verify video scenes in a browser after building.",
-        })
+    elif not legacy_web_packaging and videos:
+        if build_lane == "py2-pyapp":
+            findings.append({
+                "level": "low",
+                "code": "movie-playback-unverified",
+                "title": f"{len(videos)} video file(s) ({_safe_gb(video_bytes)}) externalized for browser streaming",
+                "detail": (
+                    f"Lane host SDK {target_release} excludes videos from game.zip and copies them alongside it; "
+                    "on py2-pyapp the browser streams them with its native <video> element (online play only). "
+                    "Playwright probes video playback after build; unusual codecs or encodes can still fail browser decode."
+                ),
+            })
+        elif movie_api_files:
+            findings.append({
+                "level": "low",
+                "code": "movie-playback-unverified",
+                "title": f"Scripts reference movie playback in {len(movie_api_files)} file(s)",
+                "detail": "Videos are externalized rather than bundled in game.zip; browser video codec support varies, so verify video scenes in a browser after building.",
+            })
 
     if externalized_images >= 3000 and len(hook_files) >= 5:
         raise_risk("high")

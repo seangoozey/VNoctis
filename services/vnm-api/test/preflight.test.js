@@ -229,3 +229,33 @@ test('plugin lane preflight compares staleness to lane host SDK and honors ?lane
   assert.equal(lastBody.lane, 'py3-modern');
   assert.equal(scannedModern.json().staleTarget, false);
 });
+
+test('overlapping preflight POST scans for one game are serialized on the API', async t => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let call = 0;
+  const { send } = await fixture(t, async (url, init = {}) => {
+    const href = String(url);
+    if (href.includes('/sdk/status')) {
+      return new Response(JSON.stringify({ gameVersion: '7.5.1', targetRelease: '7.5.1', release: '7.5.1' }), { status: 200 });
+    }
+    if (href.endsWith('/preflight') && init.method === 'POST') {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      call += 1;
+      const myCall = call;
+      await new Promise(resolve => setTimeout(resolve, myCall === 1 ? 80 : 10));
+      inFlight -= 1;
+      return new Response(JSON.stringify({ riskLevel: 'low', targetRelease: '7.6.3', buildLane: 'py2-pyapp', marker: myCall, findings: [] }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${href}`);
+  });
+
+  const base = `/api/v1/games/${gameId}/preflight`;
+  const [first, second] = await Promise.all([send('POST', base, {}), send('POST', base, {})]);
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200);
+  assert.equal(maxInFlight, 1, 'builder scans for same game never overlap');
+  const after = (await send('GET', base)).json();
+  assert.equal(after.report.marker, 2, 'second (latest) scan result is the stored report');
+});

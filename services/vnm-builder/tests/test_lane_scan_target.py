@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from lanes import lane_scan_target_override  # noqa: E402
 from lint_check import run_target_sdk_lint  # noqa: E402
-from preflight import scan_game_preflight  # noqa: E402
+from preflight import scan_game_preflight, web_packaging_externalizes_videos  # noqa: E402
+from compatibility import supports_web_build_command  # noqa: E402
 from sdk_manager import SDKNotCachedError  # noqa: E402
 
 PLUGIN_ENV = {
@@ -112,6 +113,68 @@ class LaneScanTargetTests(unittest.TestCase):
                 with self.assertRaises(SDKNotCachedError):
                     asyncio.run(run_target_sdk_lint(builder, "lintjob1", str(root), sdk_target="7.4.11"))
             self.assertEqual(builder.seen_targets, ["7.6.3"])
+
+    def test_763_web_rpy_without_cli_registration_externalizes_videos(self):
+        """Real 7.6.3 web.rpy shape: label web_build + 'video -' rule, no register_command.
+
+        supports_web_build_command is False (builder uses its build_web adapter),
+        but videos are externalized, never stripped — preflight must report that.
+        """
+        self.assertFalse(web_packaging_externalizes_videos(None, "7.4.11"))
+        self.assertTrue(web_packaging_externalizes_videos(None, "7.6.3"))
+        self.assertTrue(web_packaging_externalizes_videos(None, "8.5.2"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sdk763 = base / "cached-763"
+            (sdk763 / "launcher" / "game").mkdir(parents=True)
+            (sdk763 / "launcher" / "game" / "web.rpy").write_text(
+                'label web_build:\n    $ build_web()\n'
+                "class ProgressiveFilter(object):\n"
+                "    def filter(self, file, variant, format):\n"
+                "        elif (ext.lower() in ('.ogv', '.webm', '.mp4', '.mkv', '.avi')):\n"
+                "            self.remote_files[file.name[len('game/'):]] = 'video -'\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(supports_web_build_command(sdk763))
+            self.assertTrue(web_packaging_externalizes_videos(sdk763, "7.6.3"))
+
+            root = base / "game-src"
+            (root / "renpy").mkdir(parents=True)
+            (root / "renpy" / "__init__.py").write_text('version = "7.5.1"\n', encoding="utf-8")
+            (root / "game").mkdir()
+            (root / "game" / "d11.rpy").write_text("label start:\n    $ renpy.movie_cutscene('clip.webm')\n", encoding="utf-8")
+            (root / "game" / "clip.webm").write_bytes(b"fake-webm")
+
+            class Cached763Builder(_BuilderStub):
+                def game_sdk_status(self, _p, target_override=None):
+                    t = target_override or "7.5.1"
+                    return {"targetRelease": t, "release": t, "policy": "test", "gameVersion": "7.5.1"}
+
+            b = Cached763Builder(root)
+            b.sdk_manager = type("SM", (), {
+                "cached": lambda self, rel: sdk763 if rel == "7.6.3" else None,
+                "live2d_support_status": lambda self: {"web": False},
+            })()
+
+            # Legacy mode explicit 7.6.3 target: must also not claim video stripping.
+            with mock.patch.dict(os.environ, {"WEB_PLUGIN_REGISTRY": "false", "WEB_TEMPLATE_SHELL_HOOKS": "false"}):
+                legacy763 = scan_game_preflight(b, str(root), target_override="7.6.3")
+            self.assertFalse(legacy763["legacyWebPackaging"])
+            self.assertEqual(legacy763["checks"]["video"]["strippedCount"], 0)
+            self.assertNotIn("legacy-video-stripped", {f["code"] for f in legacy763["findings"]})
+
+            # Lane mode py2-pyapp host 7.6.3: positive externalization finding, risk not raised for video.
+            with mock.patch.dict(os.environ, PLUGIN_ENV):
+                lane = scan_game_preflight(b, str(root), target_override="7.5.1")
+            self.assertEqual(lane["targetRelease"], "7.6.3")
+            self.assertFalse(lane["legacyWebPackaging"])
+            self.assertEqual(lane["checks"]["video"]["strippedCount"], 0)
+            codes = {f["code"] for f in lane["findings"]}
+            self.assertNotIn("legacy-video-stripped", codes)
+            self.assertIn("movie-playback-unverified", codes)
+            ext_finding = next(f for f in lane["findings"] if f["code"] == "movie-playback-unverified")
+            self.assertIn("externalized for browser streaming", ext_finding["title"])
 
 
 if __name__ == "__main__":
