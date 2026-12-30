@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId }) {
+export default function WebPreflight({ gameId, pluginMode = false }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -136,7 +136,9 @@ export default function WebPreflight({ gameId }) {
             </div>
           )}
           <p className="text-[10px] italic text-gray-500">
-            Static heuristics and lint cannot prove a game works in a browser.
+            {pluginMode
+              ? 'Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability.'
+              : 'Static heuristics and lint cannot prove a game works in a browser.'}
           </p>
         </div>
       )}
@@ -155,7 +157,8 @@ export default function WebPreflight({ gameId }) {
         </div>
       )}
 
-      <div className="mt-3 border-t border-white/10 pt-3">
+      {!pluginMode && (
+      <div className="mt-3 border-t border-white/10 pt-3" data-testid="target-sdk-lint-section">
         <div className="flex items-center justify-between gap-3">
           <h4 className="text-xs font-medium text-gray-200">Target-SDK lint</h4>
           <span className={`text-[11px] font-medium ${lintStatus.colorClass}`}>{lintStatus.label}</span>
@@ -222,6 +225,7 @@ export default function WebPreflight({ gameId }) {
           </button>
         )}
       </div>
+      )}
     </section>
   );
 }

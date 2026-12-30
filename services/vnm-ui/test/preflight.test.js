@@ -36,7 +36,7 @@ test('summary and byte formatting handle real-world preflight numbers', () => {
 
 test('Build Options dialog shows preflight below SDK status without breaking layout tests', () => {
   const modal = source('src/components/GameDetailModal.jsx');
-  assert.match(modal, /<CompressionOptions gameId=\{gameId\} onChange=\{handleCompressionChange\} \/>[\s\S]{0,220}<GameSdkStatus gameId=\{gameId\} \/>[\s\S]{0,4000}<WebPreflight gameId=\{gameId\} \/>/);
+  assert.match(modal, /<CompressionOptions gameId=\{gameId\} onChange=\{handleCompressionChange\} \/>[\s\S]{0,220}<GameSdkStatus gameId=\{gameId\} \/>[\s\S]{0,4000}<WebPreflight gameId=\{gameId\}[^>]*\/>/);
   assert.match(modal, /max-h-\[90vh\] overflow-y-auto/);
   const panel = source('src/components/WebPreflight.jsx');
   assert.match(panel, /api\.get\(`\/games\/\$\{gameId\}\/preflight`/);
@@ -44,4 +44,13 @@ test('Build Options dialog shows preflight below SDK status without breaking lay
   assert.match(panel, /api\.post\(`\/games\/\$\{gameId\}\/preflight\/lint`/);
   assert.match(panel, /isAdmin && \(/);
   assert.match(panel, /Static heuristics and lint cannot prove/);
+});
+
+test('Target-SDK lint section is hidden when plugin registry mode is active', () => {
+  const modal = source('src/components/GameDetailModal.jsx');
+  assert.match(modal, /<WebPreflight gameId=\{gameId\} pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\} \/>/);
+  const panel = source('src/components/WebPreflight.jsx');
+  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false \}\)/);
+  assert.match(panel, /\{!pluginMode && \(\s*<div className="mt-3 border-t border-white\/10 pt-3" data-testid="target-sdk-lint-section">/);
+  assert.match(panel, /Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability\./);
 });

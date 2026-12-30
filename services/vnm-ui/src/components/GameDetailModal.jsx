@@ -1081,7 +1081,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 Active web build: {hasPresentWebArtifact(game) ? `present (${game.builtSdkTarget || 'SDK unknown'})` : `not present (${game?.webArtifactState || 'none'})`}. Candidate builds are promoted reversibly from Build Status.
               </p>
             </div>
-            <WebPreflight gameId={gameId} />
+            <WebPreflight gameId={gameId} pluginMode={Boolean(lanePreviewSdk?.lanePreview?.flags?.pluginRegistry)} />
             {(() => {
               const laneFlags = lanePreviewSdk?.lanePreview?.flags || null;
               const laneRoutingOn = Boolean(laneFlags?.laneRouting && laneFlags?.pluginRegistry);
