@@ -94,7 +94,9 @@ async def run_target_sdk_lint(
     game_id: str | None = None,
 ) -> dict:
     started = time.monotonic()
-    status = builder.game_sdk_status(game_path, sdk_target)
+    from lanes import lane_scan_target_override
+    scan_override, _build_lane = lane_scan_target_override(game_path, sdk_target)
+    status = builder.game_sdk_status(game_path, scan_override)
     target_release = status.get("targetRelease") or status.get("release") or sdk_target
     engine_version = status.get("gameVersion")
     default_release = release_version(builder.sdk_version)

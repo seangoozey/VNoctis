@@ -92,9 +92,14 @@ async function fixture(t) {
 
 test('promoted candidate slot repurposing never mixes promoted verification with displaced build files', async t => {
   const { app, prisma, builds, gameId } = await fixture(t);
-  const q = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: { slot: 'auto' } });
+  const qDefault = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: { slot: 'auto' } });
+  assert.equal(qDefault.statusCode, 202, qDefault.body);
+  assert.equal(qDefault.json().promoteOnPass, false, 'default auto-promote is off while an active build is present');
+  // Cancel default queued job status via callback so explicit opt-in build can queue cleanly.
+  await app.inject({ method: 'POST', url: `/api/v1/internal/build/${qDefault.json().jobId}/status`, payload: { status: 'failed', error: 'superseded test setup' } });
+  const q = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: { slot: 'auto', promoteOnPass: true } });
   assert.equal(q.statusCode, 202, q.body);
-  assert.equal(q.json().promoteOnPass, true);
+  assert.equal(q.json().promoteOnPass, true, 'explicit opt-in promoteOnPass honored');
   const { jobId, candidateId } = q.json();
   const candDir = join(builds, '.vnm-candidates', gameId, candidateId);
   await mkdir(candDir, { recursive: true });

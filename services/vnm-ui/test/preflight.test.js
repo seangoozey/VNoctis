@@ -36,7 +36,7 @@ test('summary and byte formatting handle real-world preflight numbers', () => {
 
 test('Build Options dialog shows preflight below SDK status without breaking layout tests', () => {
   const modal = source('src/components/GameDetailModal.jsx');
-  assert.match(modal, /<CompressionOptions gameId=\{gameId\} onChange=\{handleCompressionChange\} \/>\s*<GameSdkStatus gameId=\{gameId\} \/>[\s\S]{0,4000}<WebPreflight gameId=\{gameId\} \/>/);
+  assert.match(modal, /<CompressionOptions gameId=\{gameId\} onChange=\{handleCompressionChange\} \/>[\s\S]{0,220}<GameSdkStatus gameId=\{gameId\} \/>[\s\S]{0,4000}<WebPreflight gameId=\{gameId\} \/>/);
   assert.match(modal, /max-h-\[90vh\] overflow-y-auto/);
   const panel = source('src/components/WebPreflight.jsx');
   assert.match(panel, /api\.get\(`\/games\/\$\{gameId\}\/preflight`/);

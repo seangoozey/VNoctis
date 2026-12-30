@@ -59,9 +59,12 @@ export default async function buildRoutes(fastify) {
         message: 'py2-pyapp lane requires WEB_PLUGIN_REGISTRY=true and WEB_TEMPLATE_SHELL_HOOKS=true on the server.',
       });
     }
+    const activeBuildAlreadyPresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
     const promoteOnPass = typeof request.body?.promoteOnPass === 'boolean'
       ? request.body.promoteOnPass
-      : ((flags.playwrightGate ? (slotRequest !== 'candidate' && !requestedLane) : slotRequest === 'auto') && !monkeypatchBlocksAutoPromote(game.webPreflightJson));
+      : ((flags.playwrightGate
+        ? (slotRequest !== 'candidate' && !requestedLane && !activeBuildAlreadyPresent)
+        : slotRequest === 'auto') && !monkeypatchBlocksAutoPromote(game.webPreflightJson));
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
     if (!['auto', 'active', 'candidate'].includes(slotRequest)) return reply.code(400).send({ message: "slot must be auto, active, or candidate." });
     if (game.sourceMissing) return reply.code(409).send({ code: 'SOURCE_MISSING', message: 'Game source folder is missing on disk. Restore or rescan the source folder before building.' });

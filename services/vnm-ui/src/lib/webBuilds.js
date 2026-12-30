@@ -49,13 +49,14 @@ export function collectWebBuilds(game) {
   if (hasPresentWebArtifact(game)) {
     const dir = game.webBuildDirName || game.directoryName || null;
     const isZip = game.buildSource === 'prebuilt-zip';
+    const hostSdk = game.activeWebHostSdkVersion || game.builtSdkTarget || null;
     list.push({
       key: 'active',
       isActive: true,
       candidateId: null,
       sdkTarget: game.builtSdkTarget || null,
-      hostSdkVersion: game.builtSdkTarget || null,
-      sdkLabel: isZip ? 'Prebuilt ZIP (SDK not recorded)' : (game.builtSdkTarget ? `SDK ${game.builtSdkTarget}` : 'SDK not recorded'),
+      hostSdkVersion: hostSdk,
+      sdkLabel: isZip ? 'Prebuilt ZIP (SDK not recorded)' : (hostSdk ? `SDK ${hostSdk}` : 'SDK not recorded'),
       builtAt: game.builtAt || null,
       sizeBytes: null, // measured on demand via /build-artifact-size
       jobId: game.activeBuildJobId || null,
@@ -68,7 +69,12 @@ export function collectWebBuilds(game) {
       lane: game.activeWebLane || null,
       offlineSupported: game.activeWebOfflineSupported == null ? null : Boolean(game.activeWebOfflineSupported),
       buildStatus: 'succeeded',
-      playwrightStatus: 'not-run',
+      playwrightStatus: game.activeWebPlaywrightStatus || 'not-run',
+      playwrightSummary: game.activeWebPlaywrightSummary || null,
+      pluginSummary: Array.isArray(game.activeWebPluginSummary) ? game.activeWebPluginSummary : null,
+      normalizerSummary: game.activeWebNormalizerSummary || null,
+      videoExternalizedCount: game.activeWebVideoExternalizedCount != null ? Number(game.activeWebVideoExternalizedCount) : null,
+      evidenceCandidateId: game.activeWebEvidenceCandidateId || null,
     });
   }
   const others = Array.isArray(game?.candidates) ? game.candidates : [];

@@ -123,7 +123,7 @@ test('Playwright gate routes normal builds to candidate staging and auto-promote
   assert.equal(q1.statusCode, 202, q1.body);
   assert.equal(q1.json().slot, 'candidate');
   const cid1 = q1.json().candidateId;
-  assert.equal(q1.json().promoteOnPass, true);
+  assert.equal(q1.json().promoteOnPass, false, 'existing active build defaults auto-promotion to false');
   const gameBefore1 = await f1.prisma.game.findUnique({ where: { id: f1.gameId } });
   assert.equal(gameBefore1.buildStatus, 'built', 'active game buildStatus never flipped to queued by candidate staging');
   const fail1 = await f1.app.inject({ method: 'POST', url: cbUrl(q1.json().jobId), payload: { status: 'failed', error: 'SyntaxError in game/foo.rpy line 9', stage: 'web_build', exitCode: 1 } });
@@ -163,7 +163,7 @@ test('Playwright gate routes normal builds to candidate staging and auto-promote
   // (3) Build pass + Playwright pass + promoteOnPass=true -> auto-promoted atomically; manual launchMode respected.
   process.env.WEB_PLAYWRIGHT_GATE = 'true';
   const f3 = await fixture(t, { launchMode: 'native' });
-  const q3 = await f3.app.inject({ method: 'POST', url: `/api/v1/build/${f3.gameId}`, headers: admin, payload: { slot: 'active' } });
+  const q3 = await f3.app.inject({ method: 'POST', url: `/api/v1/build/${f3.gameId}`, headers: admin, payload: { slot: 'active', promoteOnPass: true } });
   assert.equal(q3.json().slot, 'candidate', 'Even slot=active stages into candidate while Playwright gate enabled');
   const cid3 = q3.json().candidateId;
   await stageCandidateFiles(f3.builds, f3.gameId, cid3, 'CANDIDATE_VERIFIED');
@@ -276,7 +276,7 @@ test('Auto lane routing prepares pinned 7.6.3 host SDK via SDK job target overri
   const { app, gameId, prisma } = await fixture(t);
   const q = await app.inject({ method: 'POST', url: `/api/v1/build/${gameId}`, headers: admin, payload: { slot: 'auto' } });
   assert.equal(q.statusCode, 202, q.body);
-  assert.equal(q.json().promoteOnPass, true, 'normal slot=auto without explicit lane override keeps promoteOnPass true');
+  assert.equal(q.json().promoteOnPass, false, 'active build present defaults promoteOnPass to false even on auto lane routing');
   const row = await prisma.webBuildCandidate.findUnique({ where: { id: q.json().candidateId } });
   assert.equal(row.sdkTarget, '7.6.3');
   assert.equal(row.hostSdkVersion, '7.6.3');

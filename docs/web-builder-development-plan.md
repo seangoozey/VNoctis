@@ -1091,6 +1091,41 @@ deploy/soak runs are owner-executed):**
   rollback verification script passes (`v1.3.0` Prisma client reads/writes migrated
   DB cleanly and ignores sidecar tables).
 
+**Field-test fixes from owner's first server run (branch PR feedback):**
+- **Promotion slot metadata contamination fixed:** promotion swaps folders and
+  keeps candidate row ID bound to candidate directory (slot-handle model), so
+  after promotion that row describes the displaced previous build. Previously
+  `hostSdkVersion`, `playwrightStatus`, and `playwrightSummary` from the promoted
+  build stayed attached to the displaced build's files (making a 7.4.11 card
+  display 7.6.3 / Verified ✓ and launch 7.4.11 on Test Play). Fixed to reset all
+  verification fields and set `hostSdkVersion`/`lane` from pre-swap marker. Startup
+  reconciliation repairs pre-fix mixed rows idempotently and reads
+  `offlineSupported` from active marker.
+- **Evidence bundle access:** builder now normalizes shared permissions on
+  `.vnm-evidence/<candidateId>` (root builder vs non-root API); API distinguishes
+  ENOENT (404 with expected relative path) from read errors (500 with real error
+  code); evidence modal displays server error message instead of generic
+  "verification may not have run". Active card can open promoted build's evidence
+  via marker `candidateId`.
+- **Active card + plugin visibility + wide candidate cards:** active card shows
+  full `hostSdkVersion`, its own Verified/Playwright badge and verification details
+  (read from active `.vnm-build.json` marker exposed on detail API — no schema
+  change); both active and candidate cards list applied plugins (plus expandable
+  skipped reasons from `pluginSummary`). Candidate cards now use full-width stacked
+  content with action buttons in a bottom row instead of a squeezed left column.
+- **Auto-promote default policy updated (owner decision):** `promoteOnPass` now
+  defaults **false whenever an active web build is already present** (in addition
+  to candidate slot, explicit lane override, monkeypatch block, or gate off); it
+  defaults true only for a first build with no active artifact. Server and UI use
+  the same rule; explicit checkbox opt-in still promotes.
+- **Legacy SDK dropdown and preflight/lint lane host alignment:** Build Options
+  hides `<GameSdkStatus>` when `pluginRegistry` is on (lane host is pinned; lane
+  preview shows host SDK + cache status and points to Dashboard SDK section).
+  Preflight and engine lint now resolve their target SDK via `lane_scan_target_override`
+  (lane host release in plugin lane mode, legacy target override otherwise), so
+  preflight `targetRelease` and video `strippedCount` checks and lint SDK match the
+  lane build's actual compile host.
+
 ## 4. Rollback playbook (for each cutover step)
 
 | Failure scenario | Rollback action | Why it is safe |

@@ -84,7 +84,8 @@ test('Build Options and candidate cards expose lane preview, promoteOnPass, and 
   assert.match(section, /data-testid="candidate-lane-badge"/);
   assert.match(section, /data-testid="candidate-playwright-badge"/);
   assert.match(section, /data-testid="candidate-verify"/);
-  assert.match(section, /data-testid="candidate-evidence-button"/);
+  assert.ok(section.includes('data-testid={`${testIdPrefix}-evidence-button`}'));
+  assert.ok(section.includes('testIdPrefix="candidate"'));
   assert.match(section, /candidate-failure-summary/);
   assert.match(section, /saves do not carry over on promotion/);
 

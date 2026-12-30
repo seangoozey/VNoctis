@@ -682,7 +682,10 @@ class RenPyBuilder:
                 callback_extra.setdefault("hostSdkVersion", sdk_version)
             write_build_marker(
                 output_dir, game_id, job_id, sdk_version, "builder",
-                extra=({"lane": effective_lane, "hostSdkVersion": sdk_version, "manifestVersion": 1}
+                extra=({"lane": effective_lane, "hostSdkVersion": sdk_version, "manifestVersion": 1,
+                        "pluginSummary": plugin_summary_data,
+                        "normalizerSummary": normalizer_summary,
+                        "videoExternalizedCount": video_externalized_count}
                        if plugin_mode else None),
             )
             self.publishing_jobs.add(job_id)

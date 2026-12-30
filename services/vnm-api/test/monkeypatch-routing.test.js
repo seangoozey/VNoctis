@@ -131,6 +131,6 @@ test('review-level custom statements do not block auto-promotion and summary hel
   assert.equal(summarizeMonkeypatchScreenFromJson(null), null);
 
   const { app, prisma, builds, gameId } = await fixture(t, 'review');
-  await buildAndPassPlaywright(app, builds, gameId, { slot: 'auto' });
+  await buildAndPassPlaywright(app, builds, gameId, { slot: 'auto', promoteOnPass: true });
   assert.notEqual((await prisma.game.findUnique({ where: { id: gameId } })).activeBuildJobId, 'prev-active');
 });

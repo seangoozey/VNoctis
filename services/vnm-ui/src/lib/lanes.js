@@ -39,14 +39,19 @@ export function laneBadgeInfo(lane) {
 }
 
 /**
- * Default auto-promotion choice: normal Build clicks (slot auto/active without
- * explicit lane override) default to true; explicit candidate slot or lane
- * override defaults to false. When the Playwright gate is disabled on the server,
- * auto-promotion is not offered.
+ * Default auto-promotion choice: normal Build clicks default to true ONLY when
+ * no active web build exists yet (Playwright gate on, slot auto/active, no explicit
+ * lane override, no monkeypatch block). When an active build is already present,
+ * default is manual promotion so a working build is never replaced without explicit
+ * opt-in. Admin checkbox override remains available.
  */
-export function defaultPromoteOnPass(slot = 'auto', laneOverride = '', playwrightGateEnabled = true, monkeypatchBlocked = false) {
-  if (!playwrightGateEnabled || monkeypatchBlocked) return false;
+export function defaultPromoteOnPass(slot = 'auto', laneOverride = '', playwrightGateEnabled = true, monkeypatchBlocked = false, activePresent = false) {
+  if (!playwrightGateEnabled || monkeypatchBlocked || activePresent) return false;
   return slot !== 'candidate' && !laneOverride;
+}
+
+export function shouldShowLegacySdkSection(flags) {
+  return !flags?.pluginRegistry;
 }
 
 export function monkeypatchBlocksAuto(ms) {

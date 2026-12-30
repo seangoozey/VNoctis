@@ -356,9 +356,12 @@ def scan_game_preflight(
         monkeypatch_rpy, monkeypatch_py, native_plugin_count=len(native_plugins),
     )
 
-    # Policy target and target SDK web capabilities.
+    # Policy target and target SDK web capabilities. In plugin lane mode scan
+    # against the lane's pinned host SDK rather than the legacy per-game target.
+    from lanes import lane_scan_target_override
+    scan_target_override, build_lane = lane_scan_target_override(str(root), target_override)
     try:
-        status = builder.game_sdk_status(str(root), target_override)
+        status = builder.game_sdk_status(str(root), scan_target_override)
         target_release = status.get("targetRelease") or status.get("release")
         policy = status.get("policy")
         game_version = status.get("gameVersion")
@@ -576,6 +579,7 @@ def scan_game_preflight(
     return {
         "schemaVersion": 2,
         "monkeypatchScreen": monkeypatch_screen_result,
+        "buildLane": build_lane,
         "targetRelease": target_release,
         "policy": policy,
         "engineVersion": game_version,

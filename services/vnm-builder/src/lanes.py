@@ -89,6 +89,25 @@ def assert_coherent_web_flags(environ: dict | None = None) -> bool:
     return plugin_mode
 
 
+def lane_scan_target_override(game_path: str, requested_override: str | None) -> tuple[str | None, str | None]:
+    """Resolve target SDK override and effective lane for preflight / lint scans.
+
+    In plugin lane mode, preflight and engine lint must inspect the same pinned
+    lane host SDK that an automatic build on that lane will actually compile with
+    (not the game's legacy sdkTargetRelease dropdown). In legacy mode, requested
+    override is returned untouched.
+    """
+    plugin_mode = env_flag("WEB_PLUGIN_REGISTRY", False)
+    shell_hooks = env_flag("WEB_TEMPLATE_SHELL_HOOKS", False)
+    if not plugin_mode and not shell_hooks:
+        return requested_override, None
+    assert_coherent_web_flags()
+    from sdk_manager import detect_renpy_version
+    engine_version = detect_renpy_version(game_path)
+    lane = resolve_lane(None, engine_version, env_flag("WEB_LANE_ROUTING", False), True)
+    return lane_host_release(lane), lane
+
+
 def lane_for_engine_version(engine_version: str | None, default: str = "py3-modern") -> str:
     """Bundled engine < 8.0 (Python 2 generation) routes to py2-pyapp; >= 8.0 to py3-modern."""
     if not engine_version:

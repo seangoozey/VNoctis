@@ -80,6 +80,52 @@ function ReasonConfirmDialog({ title, message, reason, onReasonChange, confirmLa
   );
 }
 
+function PluginSummaryBlock({ plugins }) {
+  if (!Array.isArray(plugins) || plugins.length === 0) return null;
+  const applied = plugins.filter(p => p?.status === 'applied');
+  const other = plugins.filter(p => p && p.status !== 'applied');
+  return (
+    <div className="w-full text-[11px] text-gray-600 dark:text-gray-300 space-y-1" data-testid="plugin-summary-block">
+      <p className="m-0">
+        <span className="font-medium text-gray-700 dark:text-gray-200">Plugins applied ({applied.length}):</span>{' '}
+        <span className="font-mono break-words">{applied.map(p => p.id).join(', ') || 'none'}</span>
+      </p>
+      {other.length > 0 && (
+        <details className="text-gray-500 dark:text-gray-400">
+          <summary className="cursor-pointer select-none inline">Skipped / not run ({other.length})</summary>
+          <ul className="m-0 mt-1 pl-4 space-y-0.5 list-disc font-mono">
+            {other.map(p => <li key={p.id}>{p.id}{p.reason ? ` (${p.reason})` : ` [${p.status}]`}</li>)}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function VerificationDetailsBlock({ b, onEvidence, testIdPrefix }) {
+  const pw = b?.playwrightSummary || null;
+  if (!pw) return null;
+  return (
+    <details className="mt-1 w-full rounded-md border border-gray-200 dark:border-gray-700 bg-white/60 dark:bg-gray-900/50 px-2.5 py-1.5 text-[11px]" data-testid={`${testIdPrefix}-verification-details`}>
+      <summary className="cursor-pointer text-gray-600 dark:text-gray-300 select-none">
+        Verification details{pw.metrics?.bootMs != null ? ` · boot ${(pw.metrics.bootMs / 1000).toFixed(1)}s` : ''}{pw.durationMs != null ? ` · took ${Math.round(pw.durationMs / 1000)}s` : ''}
+      </summary>
+      <div className="mt-1.5 space-y-1 text-gray-600 dark:text-gray-300">
+        <p className="m-0">Checks: {Object.entries(pw.checks || {}).map(([k, val]) => `${k}=${val}`).join(', ') || '—'}</p>
+        {pw.metrics?.videoDimensions && <p className="m-0">Video probe: {pw.metrics.videoDimensions[0]}×{pw.metrics.videoDimensions[1]} · advanced {(pw.metrics.videoCurrentTimeDelta || 0).toFixed(2)}s{pw.metrics.probeVideo ? ` (${pw.metrics.probeVideo})` : ''}</p>}
+        {pw.metrics?.movieSkipReason && <p className="m-0">Movie probe skipped: {pw.metrics.movieSkipReason}</p>}
+        {pw.fatalError && <p className="m-0 text-red-600 dark:text-red-300 break-words">{pw.fatalError}</p>}
+        {(pw.consoleErrors || []).slice(0, 4).map((ce, idx) => <p key={idx} className="m-0 font-mono text-[10px] text-amber-700 dark:text-amber-300 break-words">{String(ce).slice(0, 240)}</p>)}
+        <div>
+          <button type="button" onClick={onEvidence} data-testid={`${testIdPrefix}-evidence-button`} className="mt-1 px-2 py-1 rounded bg-indigo-600/15 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-600/25 font-medium">
+            View evidence report &amp; screenshots
+          </button>
+        </div>
+      </div>
+    </details>
+  );
+}
+
 function CandidateEvidenceModal({ gameId, candidate, onClose }) {
   const [report, setReport] = useState(null);
   const [reportError, setReportError] = useState(null);
@@ -95,7 +141,8 @@ function CandidateEvidenceModal({ gameId, candidate, onClose }) {
     if (token) headers.Authorization = `Bearer ${token}`;
     (async () => {
       try {
-        const base = `/api/v1/library/${gameId}/candidates/${candidate.candidateId}/evidence`;
+        const evidenceOwnerId = candidate.evidenceCandidateId || candidate.candidateId;
+        const base = `/api/v1/library/${gameId}/candidates/${evidenceOwnerId}/evidence`;
         const repRes = await fetch(base, { headers });
         if (repRes.ok) {
           const rep = await rep.json();
@@ -126,7 +173,7 @@ function CandidateEvidenceModal({ gameId, candidate, onClose }) {
       }
     })();
     return () => { cancelled = true; urls.forEach(u => URL.revokeObjectURL(u)); };
-  }, [gameId, candidate.candidateId]);
+  }, [gameId, candidate.candidateId, candidate.evidenceCandidateId]);
 
   return (
     <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
@@ -440,9 +487,14 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-gray-900 dark:text-white">
                 {artifactPresent
-                  ? (game?.buildSource === 'prebuilt-zip' ? 'Prebuilt web ZIP (SDK not recorded)' : `Built with SDK ${game.builtSdkTarget || 'unknown'}`)
+                  ? (game?.buildSource === 'prebuilt-zip' ? 'Prebuilt web ZIP (SDK not recorded)' : `Built with SDK ${game.activeWebHostSdkVersion || game.builtSdkTarget || 'unknown'}`)
                   : 'No active web build on disk'}
               </span>
+              {artifactPresent && game?.activeWebPlaywrightStatus && game.activeWebPlaywrightStatus !== 'not-run' && (
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${playwrightStateBadge(game.activeWebPlaywrightStatus).className}`} data-testid="active-playwright-badge" data-status={game.activeWebPlaywrightStatus}>
+                  {playwrightStateBadge(game.activeWebPlaywrightStatus).label}
+                </span>
+              )}
               <span
                 className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${artifactPresent ? 'bg-blue-600 text-white' : 'bg-gray-500 text-white'}`}
                 data-testid="active-web-artifact-state"
@@ -530,6 +582,28 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             {' · duration '}{formatDuration(activeJob.startedAt, activeJob.completedAt)}
           </p>
         )}
+        {artifactPresent && (game?.activeWebPlaywrightSummary || game?.activeWebPluginSummary) && (
+          <div className="mt-2 w-full space-y-1.5">
+            <PluginSummaryBlock plugins={game.activeWebPluginSummary} />
+            {(game.activeWebNormalizerSummary?.totalRewrites != null || game.activeWebVideoExternalizedCount != null) && (
+              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400" data-testid="active-normalizer-video-summary">
+                {game.activeWebNormalizerSummary?.totalRewrites != null ? `Normalizer: ${game.activeWebNormalizerSummary.totalRewrites} rewrites` : ''}
+                {game.activeWebNormalizerSummary?.totalRewrites != null && game.activeWebVideoExternalizedCount != null ? ' · ' : ''}
+                {game.activeWebVideoExternalizedCount != null ? `${game.activeWebVideoExternalizedCount} externalized videos` : ''}
+              </p>
+            )}
+            <VerificationDetailsBlock
+              b={{ playwrightSummary: game.activeWebPlaywrightSummary }}
+              onEvidence={() => setEvidenceTarget({
+                evidenceCandidateId: game.activeWebEvidenceCandidateId,
+                playwrightSummary: game.activeWebPlaywrightSummary,
+                label: game.webBuildLabel || null,
+                sdkLabel: `SDK ${game.activeWebHostSdkVersion || game.builtSdkTarget || 'active'}`,
+              })}
+              testIdPrefix="active"
+            />
+          </div>
+        )}
         {artifactPresent && activeJob?.status === 'failed' && activeJob.error && (
           <div className="mt-2 rounded-md bg-red-500/10 border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto" data-testid="build-status-error">
             {String(activeJob.error).slice(0, 800)}
@@ -569,15 +643,14 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               const buildBadge = buildStateBadge(b.buildStatus);
               const pwBadge = playwrightStateBadge(b.playwrightStatus);
               const state = candidateActionState(b);
-              const pw = b.playwrightSummary || null;
               return (
                 <li
                   key={b.candidateId}
                   data-candidate-id={b.candidateId}
                   className="candidate-row rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/40 p-3.5 w-full"
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1.5 flex-1">
+                  <div className="space-y-3 w-full">
+                    <div className="w-full space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-semibold text-gray-900 dark:text-white">Built with {b.sdkLabel}</span>
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneInfo.className}`} data-testid="candidate-lane-badge">{laneInfo.label}</span>
@@ -609,25 +682,8 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                           {b.failureSummary.stage ? `[${b.failureSummary.stage}] ` : ''}{b.failureSummary.primaryError || ''}
                         </div>
                       )}
-                      {pw && (
-                        <details className="mt-1 rounded-md border border-gray-200 dark:border-gray-700 bg-white/60 dark:bg-gray-900/50 px-2.5 py-1.5 text-[11px]" data-testid="candidate-verification-details">
-                          <summary className="cursor-pointer text-gray-600 dark:text-gray-300 select-none">
-                            Verification details{pw.metrics?.bootMs != null ? ` · boot ${(pw.metrics.bootMs / 1000).toFixed(1)}s` : ''}{pw.durationMs != null ? ` · took ${Math.round(pw.durationMs / 1000)}s` : ''}
-                          </summary>
-                          <div className="mt-1.5 space-y-1 text-gray-600 dark:text-gray-300">
-                            <p className="m-0">Checks: {Object.entries(pw.checks || {}).map(([k, val]) => `${k}=${val}`).join(', ') || '—'}</p>
-                            {pw.metrics?.videoDimensions && <p className="m-0">Video probe: {pw.metrics.videoDimensions[0]}×{pw.metrics.videoDimensions[1]} · advanced {(pw.metrics.videoCurrentTimeDelta || 0).toFixed(2)}s{pw.metrics.probeVideo ? ` (${pw.metrics.probeVideo})` : ''}</p>}
-                            {pw.metrics?.movieSkipReason && <p className="m-0">Movie probe skipped: {pw.metrics.movieSkipReason}</p>}
-                            {pw.fatalError && <p className="m-0 text-red-600 dark:text-red-300 break-words">{pw.fatalError}</p>}
-                            {(pw.consoleErrors || []).slice(0, 4).map((ce, idx) => <p key={idx} className="m-0 font-mono text-[10px] text-amber-700 dark:text-amber-300 break-words">{String(ce).slice(0, 240)}</p>)}
-                            <div>
-                              <button type="button" onClick={() => setEvidenceTarget(b)} data-testid="candidate-evidence-button" className="mt-1 px-2 py-1 rounded bg-indigo-600/15 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-600/25 font-medium">
-                                View evidence report &amp; screenshots
-                              </button>
-                            </div>
-                          </div>
-                        </details>
-                      )}
+                      <PluginSummaryBlock plugins={b.pluginSummary} />
+                      <VerificationDetailsBlock b={b} onEvidence={() => setEvidenceTarget(b)} testIdPrefix="candidate" />
                       <p className="m-0 text-[11px] font-mono text-gray-400 dark:text-gray-500 break-all">{b.webBuildPath}</p>
                       <BuildMetaEditor
                         gameId={game.id}
@@ -638,7 +694,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                       />
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-200/70 dark:border-gray-700/60">
                       <label className="flex items-center gap-1 text-[11px] text-gray-500 dark:text-gray-400 mr-1">
                         Verdict
                         <select

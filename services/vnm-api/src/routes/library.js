@@ -318,8 +318,27 @@ export default async function libraryRoutes(fastify) {
       }
     }
 
+    // Read active build marker for verification / plugin facts on promoted builds
+    // (avoids a DB migration and stays in sync with what is physically on disk).
+    let activeMarker = null;
+    try {
+      const dirName = activeWebDirName(game);
+      if (dirName) {
+        const rawMarker = await readFile(safeWebBuildPath(`${dirName}/.vnm-build.json`), 'utf8');
+        const parsed = JSON.parse(rawMarker);
+        if (parsed && typeof parsed === 'object' && parsed.version === 1) activeMarker = parsed;
+      }
+    } catch { activeMarker = null; }
+
     return {
       ...parseGameJsonFields(game),
+      activeWebHostSdkVersion: activeMarker?.hostSdkVersion || null,
+      activeWebPlaywrightStatus: activeMarker?.playwrightStatus || null,
+      activeWebPlaywrightSummary: activeMarker?.playwrightSummary || null,
+      activeWebPluginSummary: activeMarker?.pluginSummary || null,
+      activeWebNormalizerSummary: activeMarker?.normalizerSummary || null,
+      activeWebVideoExternalizedCount: activeMarker?.videoExternalizedCount != null ? Number(activeMarker.videoExternalizedCount) : null,
+      activeWebEvidenceCandidateId: activeMarker?.candidateId || null,
       favorite: isFavorite,
       enabledPatchCount,
       buildDetails,

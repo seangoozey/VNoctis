@@ -308,6 +308,11 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       candidateId: promotedSnapshot.id,
       lane: promotedSnapshot.lane,
       offlineSupported: promotedSnapshot.offlineSupported,
+      pluginSummary: safeJson(candidate.pluginSummary),
+      normalizerSummary: safeJson(candidate.normalizerSummary),
+      playwrightStatus: candidate.playwrightStatus || 'not-run',
+      playwrightSummary: safeJson(candidate.playwrightSummary),
+      videoExternalizedCount: candidate.videoExternalizedCount != null ? Number(candidate.videoExternalizedCount) : null,
     }).catch(() => {});
   }
 

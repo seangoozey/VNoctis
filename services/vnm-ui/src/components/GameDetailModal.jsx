@@ -294,7 +294,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
     const mpBlocked = monkeypatchBlocksAuto(game?.monkeypatchScreen);
     const effectivePromote = !mpBlocked && (promoteOnPassTouched
       ? promoteOnPassDraft
-      : defaultPromoteOnPass(slot, laneOverride, pwGateEnabled, mpBlocked));
+      : defaultPromoteOnPass(slot, laneOverride, pwGateEnabled, mpBlocked, hasPresentWebArtifact(game)));
     try {
         const result = await api.post(`/build/${gameId}`, {
           compressAssets: buildOptions.compressAssets,
@@ -1028,7 +1028,9 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
               Choose how to build <strong>{title}</strong> for the web.
             </p>
             <CompressionOptions gameId={gameId} onChange={handleCompressionChange} />
-            <GameSdkStatus gameId={gameId} />
+            {lanePreviewSdk && !lanePreviewSdk.lanePreview?.flags?.pluginRegistry && (
+              <GameSdkStatus gameId={gameId} />
+            )}
             <div className="mb-4 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3 space-y-2 text-left" data-testid="build-slot-options">
               <label className="block text-xs font-semibold text-gray-700 dark:text-gray-200" htmlFor="build-slot-select">Build destination</label>
               <select
@@ -1090,7 +1092,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 || lanePreviewSdk?.lanePreview?.flags?.py3ModernHostSdk || null;
               const effectiveHostRelease = laneHostRelease(effectiveLane, py3HostConfigured);
               const mpBlocked = monkeypatchBlocksAuto(game?.monkeypatchScreen);
-              const effectivePromote = !mpBlocked && (promoteOnPassTouched ? promoteOnPassDraft : defaultPromoteOnPass(buildOptions.slot || 'auto', laneOverride, pwGateOn, mpBlocked));
+              const effectivePromote = !mpBlocked && (promoteOnPassTouched ? promoteOnPassDraft : defaultPromoteOnPass(buildOptions.slot || 'auto', laneOverride, pwGateOn, mpBlocked, hasPresentWebArtifact(game)));
               const hostCached = laneHostCache.some(item => item.release === effectiveHostRelease);
               const laneBadge = laneBadgeInfo(effectiveLane);
               return (
@@ -1113,6 +1115,9 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   )}
                   {effectiveLane === 'py3-modern' && laneRoutingOn && (
                     <p className="m-0 text-indigo-700 dark:text-indigo-300">Modern lane notes: compiles against pinned lane host SDK {effectiveHostRelease} with compatibility profile (not the game target dropdown); saves use the default production save domain once promoted.</p>
+                  )}
+                  {laneFlags?.pluginRegistry && (
+                    <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">Lane builds pin their lane host SDK, so the per-game target SDK dropdown is hidden here. Manage cached SDKs in Admin Dashboard → SDK section.</p>
                   )}
                   <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
                     {pwGateOn
@@ -1147,6 +1152,9 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                             />
                             Auto-promote if build and browser verification pass
                           </label>
+                          {pwGateOn && hasPresentWebArtifact(game) && !mpBlocked && !promoteOnPassTouched && (
+                            <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">Active web build present — auto-promote is off by default so your current build is only replaced if you check this.</p>
+                          )}
                           {mpBlocked && (
                             <p className="m-0 text-[11px] text-amber-700 dark:text-amber-300" data-testid="build-monkeypatch-warning">
                               Auto-promotion disabled by static monkeypatch/native-only screening. Build candidates to test, inspect verification evidence, then Promote manually if compatible.
