@@ -1125,6 +1125,17 @@ deploy/soak runs are owner-executed):**
   (lane host release in plugin lane mode, legacy target override otherwise), so
   preflight `targetRelease` and video `strippedCount` checks and lint SDK match the
   lane build's actual compile host.
+- **Target-SDK lint section hidden in plugin mode:** Build Options still shows
+  static preflight findings and monkeypatch/OS screening, but hides the
+  Target-SDK lint runner UI when `pluginRegistry` is on (`WebPreflight` receives
+  `pluginMode`). Lane builds already run compile-time script compilation on the
+  pinned lane host and Playwright post-build verification; the backend lint
+  route remains available and lane-host-aware for API callers.
+- **Plugin portability & multi-build roadmap:** external `apiVersion: 2` plugin
+  contract and phased Plugin Manager plan are specified in
+  `docs/web-builder-plugin-contract.md` (tracked in GitHub issue #28). Multiple
+  playable build variants with explicit save-domain/save-sync design are tracked
+  in GitHub issue #27.
 
 ## 4. Rollback playbook (for each cutover step)
 
