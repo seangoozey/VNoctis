@@ -299,6 +299,8 @@ export default async function libraryRoutes(fastify) {
           const input = inputById.get(j.id) || {};
           return {
             id: j.id, jobId: j.id, status: j.status, sdkTarget: input.sdkTarget || null,
+            lane: input.lane || null,
+            hostSdkVersion: input.hostSdkVersion || null,
             label: typeof input.buildLabel === 'string' && input.buildLabel ? input.buildLabel : null,
             slot: input.candidateId ? 'candidate' : 'active',
             usePatches: input.usePatches !== false,

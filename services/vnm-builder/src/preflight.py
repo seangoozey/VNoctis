@@ -126,6 +126,7 @@ def scan_game_preflight(
     target_override: str | None = None,
     patches: list | None = None,
     game_id: str | None = None,
+    lane_override: str | None = None,
 ) -> dict:
     started = time.monotonic()
     root = Path(game_path).resolve()
@@ -359,7 +360,7 @@ def scan_game_preflight(
     # Policy target and target SDK web capabilities. In plugin lane mode scan
     # against the lane's pinned host SDK rather than the legacy per-game target.
     from lanes import lane_scan_target_override
-    scan_target_override, build_lane = lane_scan_target_override(str(root), target_override)
+    scan_target_override, build_lane = lane_scan_target_override(str(root), target_override, explicit_lane=lane_override)
     try:
         status = builder.game_sdk_status(str(root), scan_target_override)
         target_release = status.get("targetRelease") or status.get("release")

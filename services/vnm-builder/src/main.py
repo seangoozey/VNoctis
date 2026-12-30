@@ -281,6 +281,7 @@ class PreflightRequest(BaseModel):
     gameId: str | None = None
     sdkTarget: str | None = None
     patches: list[dict] = Field(default_factory=list)
+    lane: str | None = None
 
 
 class LintPreflightRequest(BaseModel):
@@ -290,6 +291,7 @@ class LintPreflightRequest(BaseModel):
     sdkTarget: str | None = None
     timeoutSeconds: int = 180
     patches: list[dict] = Field(default_factory=list)
+    lane: str | None = None
 
 
 def _validate_preflight_request(game_path: str, sdk_target: str | None) -> None:
@@ -305,6 +307,8 @@ def _validate_preflight_request(game_path: str, sdk_target: str | None) -> None:
 async def web_preflight(body: PreflightRequest):
     assert builder is not None
     _validate_preflight_request(body.gamePath, body.sdkTarget)
+    if body.lane is not None and body.lane not in ("py3-modern", "py2-pyapp"):
+        raise HTTPException(status_code=400, detail="lane must be py3-modern or py2-pyapp")
     try:
         return await owned_file_work(
             scan_game_preflight,
@@ -313,6 +317,7 @@ async def web_preflight(body: PreflightRequest):
             body.sdkTarget,
             body.patches,
             body.gameId,
+            body.lane,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -326,6 +331,8 @@ async def web_preflight_lint(body: LintPreflightRequest):
         raise HTTPException(status_code=400, detail="Invalid lint job ID")
     if body.gameId is not None and not re.fullmatch(r"[a-f0-9]{32}", body.gameId):
         raise HTTPException(status_code=400, detail="Invalid game ID")
+    if body.lane is not None and body.lane not in ("py3-modern", "py2-pyapp"):
+        raise HTTPException(status_code=400, detail="lane must be py3-modern or py2-pyapp")
     timeout_seconds = min(max(int(body.timeoutSeconds), 30), 600)
     try:
         return await run_target_sdk_lint(
@@ -336,6 +343,7 @@ async def web_preflight_lint(body: LintPreflightRequest):
             timeout_seconds,
             body.patches,
             body.gameId,
+            body.lane,
         )
     except SDKNotCachedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

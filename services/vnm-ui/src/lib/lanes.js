@@ -59,3 +59,21 @@ export function monkeypatchBlocksAuto(ms) {
   const lvl = ms.level || '';
   return Boolean(ms.highRisk || ms.nativeOnly || lvl === 'high-risk' || lvl === 'native-only');
 }
+
+/**
+ * Deterministic one-line route label for a failed build attempt so admins can
+ * compare lane / host SDK / patch choice without relying on "SDK unknown".
+ */
+export function failedBuildRouteLabel(f = {}) {
+  const parts = [];
+  if (f.lane) {
+    const host = f.hostSdkVersion || f.sdkTarget;
+    parts.push(`Lane ${f.lane}${host ? ` (host SDK ${host})` : ''}`);
+  } else {
+    parts.push(f.sdkTarget ? `SDK ${f.sdkTarget}` : 'SDK target not recorded');
+  }
+  if (f.usePatches === false) parts.push('patches off');
+  const day = typeof f.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}/.test(f.createdAt) ? f.createdAt.slice(0, 10) : null;
+  if (day) parts.push(day);
+  return parts.join(' · ');
+}

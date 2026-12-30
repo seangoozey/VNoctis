@@ -89,22 +89,26 @@ def assert_coherent_web_flags(environ: dict | None = None) -> bool:
     return plugin_mode
 
 
-def lane_scan_target_override(game_path: str, requested_override: str | None) -> tuple[str | None, str | None]:
+def lane_scan_target_override(game_path: str, requested_override: str | None,
+                              explicit_lane: str | None = None) -> tuple[str | None, str | None]:
     """Resolve target SDK override and effective lane for preflight / lint scans.
 
     In plugin lane mode, preflight and engine lint must inspect the same pinned
-    lane host SDK that an automatic build on that lane will actually compile with
-    (not the game's legacy sdkTargetRelease dropdown). In legacy mode, requested
-    override is returned untouched.
+    lane host SDK that a build on that lane will actually compile with
+    (not the game's legacy sdkTargetRelease dropdown). explicit_lane optionally
+    overrides the lane default (matching a Build Options lane override). In
+    legacy mode, requested override is returned untouched.
     """
     plugin_mode = env_flag("WEB_PLUGIN_REGISTRY", False)
     shell_hooks = env_flag("WEB_TEMPLATE_SHELL_HOOKS", False)
     if not plugin_mode and not shell_hooks:
+        if explicit_lane is not None and explicit_lane != "":
+            resolve_lane(explicit_lane, None, False, False)
         return requested_override, None
     assert_coherent_web_flags()
     from sdk_manager import detect_renpy_version
     engine_version = detect_renpy_version(game_path)
-    lane = resolve_lane(None, engine_version, env_flag("WEB_LANE_ROUTING", False), True)
+    lane = resolve_lane(explicit_lane, engine_version, env_flag("WEB_LANE_ROUTING", False), True)
     return lane_host_release(lane), lane
 
 

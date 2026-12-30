@@ -7,6 +7,7 @@ import {
   preflightSummaryLine,
   riskBadge,
 } from '../src/utils/preflight.js';
+import { failedBuildRouteLabel } from '../src/lib/lanes.js';
 
 const source = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
@@ -36,11 +37,11 @@ test('summary and byte formatting handle real-world preflight numbers', () => {
 
 test('Build Options dialog shows preflight below SDK status without breaking layout tests', () => {
   const modal = source('src/components/GameDetailModal.jsx');
-  assert.match(modal, /<CompressionOptions gameId=\{gameId\} onChange=\{handleCompressionChange\} \/>[\s\S]{0,220}<GameSdkStatus gameId=\{gameId\} \/>[\s\S]{0,4000}<WebPreflight gameId=\{gameId\}[^>]*\/>/);
+  assert.match(modal, /<CompressionOptions gameId=\{gameId\} onChange=\{handleCompressionChange\} \/>[\s\S]{0,220}<GameSdkStatus gameId=\{gameId\} \/>[\s\S]{0,6000}<WebPreflight gameId=\{gameId\}[^>]*\/>/);
   assert.match(modal, /max-h-\[90vh\] overflow-y-auto/);
   const panel = source('src/components/WebPreflight.jsx');
-  assert.match(panel, /api\.get\(`\/games\/\$\{gameId\}\/preflight`/);
-  assert.match(panel, /api\.post\(`\/games\/\$\{gameId\}\/preflight`, \{\}\)/);
+  assert.match(panel, /api\.get\(`\/games\/\$\{gameId\}\/preflight\$\{laneQuery\}`/);
+  assert.match(panel, /api\.post\(`\/games\/\$\{gameId\}\/preflight`, laneOverride \? \{ lane: laneOverride \} : \{\}\)/);
   assert.match(panel, /api\.post\(`\/games\/\$\{gameId\}\/preflight\/lint`/);
   assert.match(panel, /isAdmin && \(/);
   assert.match(panel, /Static heuristics and lint cannot prove/);
@@ -48,9 +49,32 @@ test('Build Options dialog shows preflight below SDK status without breaking lay
 
 test('Target-SDK lint section is hidden when plugin registry mode is active', () => {
   const modal = source('src/components/GameDetailModal.jsx');
-  assert.match(modal, /<WebPreflight gameId=\{gameId\} pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\} \/>/);
+  assert.match(modal, /<WebPreflight gameId=\{gameId\} pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\} laneOverride=\{laneOverride\} \/>/);
   const panel = source('src/components/WebPreflight.jsx');
-  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false \}\)/);
+  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false, laneOverride = '' \}\)/);
   assert.match(panel, /\{!pluginMode && \(\s*<div className="mt-3 border-t border-white\/10 pt-3" data-testid="target-sdk-lint-section">/);
   assert.match(panel, /Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability\./);
+});
+
+test('Preflight labels lane host scans, lane overrides, and build-route failure context', () => {
+  const panel = source('src/components/WebPreflight.jsx');
+  assert.match(panel, /host SDK <span className="font-mono text-gray-200">\{report\.targetRelease \|\| '—'\}<\/span>/);
+  assert.match(panel, /data-testid="preflight-stale-banner"/);
+  assert.match(panel, /currentScanTargetRelease/);
+  assert.match(panel, /\[gameId, isAdmin, laneOverride\]/);
+
+  const modal = source('src/components/GameDetailModal.jsx');
+  assert.match(modal, /game\.activeWebHostSdkVersion/);
+  assert.match(modal, /\{failedBuildRouteLabel\(f\)\}/);
+  assert.match(modal, /Auto \(always stages as candidate while browser verification gate is on\)/);
+  assert.match(modal, /then stays staged until you Promote it manually\./);
+
+  assert.equal(failedBuildRouteLabel({
+    lane: 'py2-pyapp', hostSdkVersion: '7.6.3', sdkTarget: '7.6.3', usePatches: true,
+    createdAt: '2026-12-29T10:00:00.000Z',
+  }), 'Lane py2-pyapp (host SDK 7.6.3) · 2026-12-29');
+  assert.equal(failedBuildRouteLabel({
+    sdkTarget: '8.5.2', usePatches: false, createdAt: '2026-12-28T00:00:00.000Z',
+  }), 'SDK 8.5.2 · patches off · 2026-12-28');
+  assert.equal(failedBuildRouteLabel({}), 'SDK target not recorded');
 });

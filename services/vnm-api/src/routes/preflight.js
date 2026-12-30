@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  VALID_PREFLIGHT_LANES,
   builderPreflightUrl,
   loadEnabledPatches,
   preflightPayload,
@@ -7,6 +8,7 @@ import {
 } from '../services/preflight.js';
 
 const validGameId = id => /^[a-f0-9]{32}$/.test(id);
+const validLane = lane => lane === undefined || lane === null || VALID_PREFLIGHT_LANES.includes(lane);
 const adminOnly = { preHandler: async (request, reply) => {
   if (request.user?.role !== 'admin') return reply.code(request.user ? 403 : 401).send({ message: 'Admin access required.' });
 } };
@@ -15,14 +17,18 @@ export default async function preflightRoutes(app) {
   app.get('/games/:gameId/preflight', async (request, reply) => {
     const { gameId } = request.params;
     if (!validGameId(gameId)) return reply.code(400).send({ message: 'Invalid game ID.' });
+    const expectedLane = request.query?.lane || null;
+    if (!validLane(request.query?.lane)) return reply.code(400).send({ message: 'lane must be py3-modern or py2-pyapp.' });
     const game = await app.prisma.game.findUnique({ where: { id: gameId } });
     if (!game) return reply.code(404).send({ message: 'Game not found.' });
-    return preflightPayload(app, game);
+    return preflightPayload(app, game, expectedLane);
   });
 
   app.post('/games/:gameId/preflight', adminOnly, async (request, reply) => {
     const { gameId } = request.params;
     if (!validGameId(gameId)) return reply.code(400).send({ message: 'Invalid game ID.' });
+    const lane = request.body?.lane || null;
+    if (!validLane(request.body?.lane)) return reply.code(400).send({ message: 'lane must be py3-modern or py2-pyapp.' });
     const game = await app.prisma.game.findUnique({ where: { id: gameId } });
     if (!game) return reply.code(404).send({ message: 'Game not found.' });
     const patches = await loadEnabledPatches(app.prisma, gameId);
@@ -37,6 +43,7 @@ export default async function preflightRoutes(app) {
           gameId,
           sdkTarget: game.sdkTargetRelease || null,
           patches,
+          ...(lane ? { lane } : {}),
         }),
         signal: AbortSignal.timeout(120000),
       });
@@ -52,12 +59,14 @@ export default async function preflightRoutes(app) {
       where: { id: gameId },
       data: { webPreflightJson: JSON.stringify(report), webPreflightAt: new Date() },
     });
-    return preflightPayload(app, updated);
+    return preflightPayload(app, updated, lane);
   });
 
   app.post('/games/:gameId/preflight/lint', adminOnly, async (request, reply) => {
     const { gameId } = request.params;
     if (!validGameId(gameId)) return reply.code(400).send({ message: 'Invalid game ID.' });
+    if (!validLane(request.body?.lane)) return reply.code(400).send({ message: 'lane must be py3-modern or py2-pyapp.' });
+    const lane = request.body?.lane || null;
     const game = await app.prisma.game.findUnique({ where: { id: gameId } });
     if (!game) return reply.code(404).send({ message: 'Game not found.' });
     const rawTimeout = Number(request.body?.timeoutSeconds ?? 180);
@@ -77,6 +86,7 @@ export default async function preflightRoutes(app) {
           sdkTarget: game.sdkTargetRelease || null,
           timeoutSeconds,
           patches,
+          ...(lane ? { lane } : {}),
         }),
         signal: AbortSignal.timeout((timeoutSeconds + 45) * 1000),
       });
@@ -101,6 +111,6 @@ export default async function preflightRoutes(app) {
       where: { id: gameId },
       data: { webLintJson: JSON.stringify(lint), webLintAt: new Date() },
     });
-    return preflightPayload(app, updated);
+    return preflightPayload(app, updated, lane);
   });
 }

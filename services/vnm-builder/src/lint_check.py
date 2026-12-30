@@ -92,10 +92,11 @@ async def run_target_sdk_lint(
     timeout_seconds: int = 180,
     patches: list | None = None,
     game_id: str | None = None,
+    lane_override: str | None = None,
 ) -> dict:
     started = time.monotonic()
     from lanes import lane_scan_target_override
-    scan_override, _build_lane = lane_scan_target_override(game_path, sdk_target)
+    scan_override, _build_lane = lane_scan_target_override(game_path, sdk_target, explicit_lane=lane_override)
     status = builder.game_sdk_status(game_path, scan_override)
     target_release = status.get("targetRelease") or status.get("release") or sdk_target
     engine_version = status.get("gameVersion")

@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId, pluginMode = false }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '' }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -19,6 +19,7 @@ export default function WebPreflight({ gameId, pluginMode = false }) {
   const [showIssues, setShowIssues] = useState(false);
   const [showLog, setShowLog] = useState(false);
   const autoScanForGame = useRef(null);
+  const laneQuery = laneOverride ? `?lane=${encodeURIComponent(laneOverride)}` : '';
 
   useEffect(() => {
     const controller = new AbortController();
@@ -29,7 +30,7 @@ export default function WebPreflight({ gameId, pluginMode = false }) {
     setShowIssues(false);
     setShowLog(false);
 
-    api.get(`/games/${gameId}/preflight`, { signal: controller.signal })
+    api.get(`/games/${gameId}/preflight${laneQuery}`, { signal: controller.signal })
       .then(result => {
         if (!active) return;
         setData(result);
@@ -43,13 +44,13 @@ export default function WebPreflight({ gameId, pluginMode = false }) {
       });
     return () => { active = false; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, isAdmin]);
+  }, [gameId, isAdmin, laneOverride]);
 
   async function runScan() {
     setScanBusy(true);
     setError('');
     try {
-      const result = await api.post(`/games/${gameId}/preflight`, {});
+      const result = await api.post(`/games/${gameId}/preflight`, laneOverride ? { lane: laneOverride } : {});
       setData(result);
     } catch (reason) {
       setError(reason.message || 'Preflight scan failed.');
@@ -64,7 +65,7 @@ export default function WebPreflight({ gameId, pluginMode = false }) {
     setShowIssues(false);
     setShowLog(false);
     try {
-      const result = await api.post(`/games/${gameId}/preflight/lint`, { timeoutSeconds: 240 });
+      const result = await api.post(`/games/${gameId}/preflight/lint`, { timeoutSeconds: 240, ...(laneOverride ? { lane: laneOverride } : {}) });
       setData(result);
     } catch (reason) {
       setLintError(reason.message || 'Target-SDK lint could not be completed.');
@@ -95,12 +96,16 @@ export default function WebPreflight({ gameId, pluginMode = false }) {
       {report && (
         <div className="mt-2 space-y-2">
           <p className="text-[11px] text-gray-400">
-            Checked for target SDK <span className="font-mono text-gray-200">{report.targetRelease || data?.currentTargetRelease || '—'}</span>
+            {pluginMode || report.buildLane
+              ? <>Checked against {report.buildLane || data?.currentScanLane || 'lane'} host SDK <span className="font-mono text-gray-200">{report.targetRelease || '—'}</span></>
+              : <>Checked for target SDK <span className="font-mono text-gray-200">{report.targetRelease || data?.currentTargetRelease || '—'}</span></>}
             {` · ${report.durationMs < 1000 ? `${report.durationMs} ms` : `${(report.durationMs / 1000).toFixed(1)} s`}`}
           </p>
           {data?.staleTarget && (
-            <p className="text-xs text-amber-300">
-              SDK target is now {data.currentTargetRelease}; rescan for current results.
+            <p className="text-xs text-amber-300" data-testid="preflight-stale-banner">
+              {pluginMode || data?.lanePluginMode
+                ? `Preflight scan lane/host is now ${data.currentScanLane || 'py3-modern'} host SDK ${data.currentScanTargetRelease || '—'}; rescan for current results.`
+                : `SDK target is now ${data.currentTargetRelease}; rescan for current results.`}
             </p>
           )}
           <ul className="space-y-2">

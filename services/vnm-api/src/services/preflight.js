@@ -1,4 +1,32 @@
 import { gameSdkStatus } from './sdkJobs.js';
+import { getWebBuilderFlags } from './featureFlags.js';
+
+export const VALID_PREFLIGHT_LANES = ['py3-modern', 'py2-pyapp'];
+
+/**
+ * Mirror lanes.py lane_scan_target_override on the API side so preflight/lint
+ * staleness compares against the host SDK the scan actually used (lane host in
+ * plugin lane mode, legacy game target otherwise).
+ */
+export function resolveLaneScanTarget(flags, gameVersion, expectedLane = null) {
+  if (!flags?.pluginRegistry || flags.flagMismatch) {
+    return { laneMode: false, lane: null, hostRelease: null };
+  }
+  let lane;
+  if (expectedLane === 'py3-modern' || expectedLane === 'py2-pyapp') {
+    lane = expectedLane;
+  } else if (flags.laneRouting && gameVersion) {
+    const major = parseInt(String(gameVersion).split('.')[0], 10);
+    lane = Number.isFinite(major) && major < 8 ? 'py2-pyapp' : 'py3-modern';
+  } else {
+    lane = 'py3-modern';
+  }
+  return {
+    laneMode: true,
+    lane,
+    hostRelease: lane === 'py2-pyapp' ? '7.6.3' : (flags.py3ModernHostSdk || '8.5.2'),
+  };
+}
 
 const builderUrl = () => process.env.BUILDER_URL || 'http://vnm-builder:3002';
 
@@ -28,27 +56,36 @@ function parseJson(value) {
   try { return JSON.parse(value); } catch { return null; }
 }
 
-export async function preflightPayload(app, game) {
+export async function preflightPayload(app, game, expectedLane = null) {
   const report = parseJson(game.webPreflightJson);
   const lint = parseJson(game.webLintJson);
   let currentTargetRelease = null;
+  let gameVersion = null;
   try {
     const status = await gameSdkStatus(app, game);
     currentTargetRelease = status.targetRelease || status.release || null;
+    gameVersion = status.gameVersion || null;
   } catch { /* Builder unreachable: report unknown rather than falsely marking stale. */ }
 
-  const staleTarget = Boolean(
-    report && currentTargetRelease && report.targetRelease && report.targetRelease !== currentTargetRelease,
+  const scan = resolveLaneScanTarget(getWebBuilderFlags(), gameVersion, expectedLane);
+  const currentScanTargetRelease = scan.laneMode ? scan.hostRelease : currentTargetRelease;
+  const isStaleAgainstScanHost = item => Boolean(
+    item && (
+      (currentScanTargetRelease && item.targetRelease !== currentScanTargetRelease)
+      || (scan.laneMode ? item.buildLane !== scan.lane : Boolean(item.buildLane))
+    ),
   );
-  const lintTargetStale = Boolean(
-    lint && currentTargetRelease && lint.targetRelease && lint.targetRelease !== currentTargetRelease,
-  );
+  const staleTarget = isStaleAgainstScanHost(report);
+  const lintTargetStale = isStaleAgainstScanHost(lint);
   return {
     report,
     lint,
     preflightAt: game.webPreflightAt || null,
     lintAt: game.webLintAt || null,
     currentTargetRelease,
+    currentScanTargetRelease,
+    currentScanLane: scan.lane,
+    lanePluginMode: scan.laneMode,
     staleTarget,
     lintTargetStale,
   };

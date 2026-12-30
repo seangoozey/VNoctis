@@ -8,6 +8,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import preflightRoutes from '../src/routes/preflight.js';
+import { resolveLaneScanTarget } from '../src/services/preflight.js';
 
 const gameId = 'b'.repeat(32);
 
@@ -156,4 +157,75 @@ test('lint preflight forwards 409, persists completed results, and cancels on ti
   // Timed-out run must not overwrite the previously stored lint result.
   const after = await send('GET', `/api/v1/games/${gameId}/preflight`, undefined, 'viewer');
   assert.equal(after.json().lint.issueCount, 3);
+});
+
+test('lane scan target resolution mirrors lane host pinning and explicit overrides', () => {
+  const laneFlags = { pluginRegistry: true, laneRouting: true, py3ModernHostSdk: '8.5.2', flagMismatch: false };
+  assert.deepEqual(resolveLaneScanTarget(laneFlags, '7.5.1', null), { laneMode: true, lane: 'py2-pyapp', hostRelease: '7.6.3' });
+  assert.deepEqual(resolveLaneScanTarget(laneFlags, '7.5.1', 'py3-modern'), { laneMode: true, lane: 'py3-modern', hostRelease: '8.5.2' });
+  assert.deepEqual(resolveLaneScanTarget({ ...laneFlags, laneRouting: false }, '7.5.1', null), { laneMode: true, lane: 'py3-modern', hostRelease: '8.5.2' });
+  assert.equal(resolveLaneScanTarget({ pluginRegistry: false }, '7.5.1', null).laneMode, false);
+  assert.equal(resolveLaneScanTarget({ ...laneFlags, flagMismatch: true }, '7.5.1', null).laneMode, false);
+});
+
+test('plugin lane preflight compares staleness to lane host SDK and honors ?lane override', async t => {
+  const prev = {
+    plugin: process.env.WEB_PLUGIN_REGISTRY,
+    shell: process.env.WEB_TEMPLATE_SHELL_HOOKS,
+    routing: process.env.WEB_LANE_ROUTING,
+  };
+  process.env.WEB_PLUGIN_REGISTRY = 'true';
+  process.env.WEB_TEMPLATE_SHELL_HOOKS = 'true';
+  process.env.WEB_LANE_ROUTING = 'true';
+  t.after(() => {
+    for (const [key, envName] of [['plugin', 'WEB_PLUGIN_REGISTRY'], ['shell', 'WEB_TEMPLATE_SHELL_HOOKS'], ['routing', 'WEB_LANE_ROUTING']]) {
+      if (prev[key] === undefined) delete process.env[envName];
+      else process.env[envName] = prev[key];
+    }
+  });
+
+  let lastBody = null;
+  let reportToReturn = {
+    riskLevel: 'high', targetRelease: '7.5.1', buildLane: null,
+    findings: [{ level: 'high', code: 'legacy-video-stripped', title: 'Videos stripped', detail: '401 videos' }],
+  };
+  const { prisma, send } = await fixture(t, async (url, init = {}) => {
+    const href = String(url);
+    if (href.includes('/sdk/status')) {
+      return new Response(JSON.stringify({ gameVersion: '7.5.1', targetRelease: '7.5.1', release: '7.5.1', cached: true }), { status: 200 });
+    }
+    if (href.endsWith('/preflight') && init.method === 'POST') {
+      lastBody = JSON.parse(init.body);
+      return new Response(JSON.stringify(reportToReturn), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${href}`);
+  });
+  await prisma.game.update({ where: { id: gameId }, data: { webPreflightJson: JSON.stringify(reportToReturn) } });
+
+  const base = `/api/v1/games/${gameId}/preflight`;
+  assert.equal((await send('GET', `${base}?lane=bogus`)).statusCode, 400);
+  assert.equal((await send('POST', base, { lane: 'bogus' })).statusCode, 400);
+
+  // Legacy 7.5.1 report is stale against pinned lane host 7.6.3 even though legacy targetRelease also 7.5.1.
+  const initial = await send('GET', base);
+  assert.equal(initial.json().staleTarget, true);
+  assert.equal(initial.json().currentScanTargetRelease, '7.6.3');
+  assert.equal(initial.json().currentScanLane, 'py2-pyapp');
+
+  // Scan default lane -> builder returns 7.6.3 report; immediately fresh (not falsely stale).
+  reportToReturn = { riskLevel: 'low', targetRelease: '7.6.3', buildLane: 'py2-pyapp', findings: [] };
+  const scanned = await send('POST', base, {});
+  assert.equal(scanned.statusCode, 200);
+  assert.equal(scanned.json().staleTarget, false);
+  assert.equal(scanned.json().lanePluginMode, true);
+
+  // Same report is stale if admin selects py3-modern lane override in Build Options.
+  const modernView = await send('GET', `${base}?lane=py3-modern`);
+  assert.equal(modernView.json().staleTarget, true);
+  assert.equal(modernView.json().currentScanTargetRelease, '8.5.2');
+
+  reportToReturn = { riskLevel: 'low', targetRelease: '8.5.2', buildLane: 'py3-modern', findings: [] };
+  const scannedModern = await send('POST', base, { lane: 'py3-modern' });
+  assert.equal(lastBody.lane, 'py3-modern');
+  assert.equal(scannedModern.json().staleTarget, false);
 });

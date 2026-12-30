@@ -122,6 +122,7 @@ export default async function buildRoutes(fastify) {
       if (targetSubdir !== game.directoryName) jobInput.targetSubdir = targetSubdir;
       if (slot !== 'active') jobInput.slot = slot;
       if (effectiveLane) jobInput.lane = effectiveLane;
+      if (laneHostTarget) jobInput.hostSdkVersion = laneHostTarget;
       if (candidateId) {
         jobInput.candidateId = candidateId;
         jobInput.promoteOnPass = promoteOnPass;
