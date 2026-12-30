@@ -56,4 +56,10 @@ test('candidate cards use full-width stacked layout with plugin summary and evid
   assert.ok(status.includes('testIdPrefix="active"'));
   assert.ok(status.includes('data-testid="active-playwright-badge"'));
   assert.ok(status.includes('game.activeWebHostSdkVersion || game.builtSdkTarget'));
+  assert.ok(status.includes('Renderer: {pw.metrics?.renderer'));
+  assert.ok(status.includes('local save roundtrip:'));
+  // Evidence modal uses shared api client and avoids self-referencing const declarations
+  // that trigger TDZ errors (esbuild minification must never emit `const X=await X.`).
+  assert.ok(status.includes('await api.get(evidencePath, { signal: controller.signal })'));
+  assert.ok(!status.includes('await rep.json()'));
 });

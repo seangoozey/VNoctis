@@ -112,6 +112,7 @@ function VerificationDetailsBlock({ b, onEvidence, testIdPrefix }) {
       </summary>
       <div className="mt-1.5 space-y-1 text-gray-600 dark:text-gray-300">
         <p className="m-0">Checks: {Object.entries(pw.checks || {}).map(([k, val]) => `${k}=${val}`).join(', ') || '—'}</p>
+        <p className="m-0">Renderer: {pw.metrics?.renderer || '—'} · local save roundtrip: {pw.metrics?.localSaveRoundtrip === true ? 'passed' : pw.metrics?.localSaveRoundtrip === false ? 'failed' : 'not run'}</p>
         {pw.metrics?.videoDimensions && <p className="m-0">Video probe: {pw.metrics.videoDimensions[0]}×{pw.metrics.videoDimensions[1]} · advanced {(pw.metrics.videoCurrentTimeDelta || 0).toFixed(2)}s{pw.metrics.probeVideo ? ` (${pw.metrics.probeVideo})` : ''}</p>}
         {pw.metrics?.movieSkipReason && <p className="m-0">Movie probe skipped: {pw.metrics.movieSkipReason}</p>}
         {pw.fatalError && <p className="m-0 text-red-600 dark:text-red-300 break-words">{pw.fatalError}</p>}
@@ -126,53 +127,50 @@ function VerificationDetailsBlock({ b, onEvidence, testIdPrefix }) {
   );
 }
 
+async function fetchEvidenceImageObjectUrl(evidencePath, name, signal) {
+  const headers = {};
+  const token = localStorage.getItem('vnm-token');
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const imgRes = await fetch(`/api/v1${evidencePath}/${encodeURIComponent(name)}`, { headers, signal });
+  if (!imgRes.ok) return null;
+  const blob = await imgRes.blob();
+  return URL.createObjectURL(blob);
+}
+
 function CandidateEvidenceModal({ gameId, candidate, onClose }) {
   const [report, setReport] = useState(null);
   const [reportError, setReportError] = useState(null);
   const [images, setImages] = useState([]);
-  const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
-    const urls = [];
-    const headers = {};
-    const token = localStorage.getItem('vnm-token');
-    if (token) headers.Authorization = `Bearer ${token}`;
+    const objectUrls = [];
+    const controller = new AbortController();
+    const evidenceOwnerId = candidate.evidenceCandidateId || candidate.candidateId;
+    const evidencePath = `/library/${gameId}/candidates/${evidenceOwnerId}/evidence`;
+    const screenshotList = (Array.isArray(candidate.playwrightSummary?.screenshots) && candidate.playwrightSummary.screenshots.length
+      ? candidate.playwrightSummary.screenshots : ['before.png', 'movie.png']).slice(0, 6);
+
     (async () => {
       try {
-        const evidenceOwnerId = candidate.evidenceCandidateId || candidate.candidateId;
-        const base = `/api/v1/library/${gameId}/candidates/${evidenceOwnerId}/evidence`;
-        const repRes = await fetch(base, { headers });
-        if (repRes.ok) {
-          const rep = await rep.json();
-          if (!cancelled) { setReport(rep); setReportError(null); }
-        } else {
-          let msg = `Could not load evidence report (HTTP ${repRes.status}).`;
-          try {
-            const body = await repRes.json();
-            if (body?.message) msg = body.message;
-          } catch { /* keep status message */ }
-          if (!cancelled) setReportError(msg);
-        }
-        const names = Array.isArray(candidate.playwrightSummary?.screenshots) && candidate.playwrightSummary.screenshots.length
-          ? candidate.playwrightSummary.screenshots : ['before.png', 'movie.png'];
-        for (const name of names.slice(0, 6)) {
-          try {
-            const imgRes = await fetch(`${base}/${encodeURIComponent(name)}`, { headers });
-            if (!imgRes.ok) continue;
-            const blob = await imgRes.blob();
-            const u = URL.createObjectURL(blob);
-            urls.push(u);
-            if (!cancelled) setImages(prev => [...prev, { name, url: u }]);
-          } catch { /* skip individual screenshot */ }
-        }
-        if (!cancelled) setLoading(false);
+        const reportData = await api.get(evidencePath, { signal: controller.signal });
+        if (!cancelled) setReport(reportData);
       } catch (err) {
-        if (!cancelled) { setError(err.message || 'Could not load evidence.'); setLoading(false); }
+        if (!cancelled && err?.name !== 'AbortError') setReportError(err?.message || 'Could not load evidence report.');
       }
+      for (const shotName of screenshotList) {
+        try {
+          const imgUrl = await fetchEvidenceImageObjectUrl(evidencePath, shotName, controller.signal);
+          if (imgUrl) {
+            objectUrls.push(imgUrl);
+            if (!cancelled) setImages(prev => [...prev, { name: shotName, url: imgUrl }]);
+          }
+        } catch { /* skip individual screenshot */ }
+      }
+      if (!cancelled) setLoading(false);
     })();
-    return () => { cancelled = true; urls.forEach(u => URL.revokeObjectURL(u)); };
+    return () => { cancelled = true; controller.abort(); objectUrls.forEach(u => URL.revokeObjectURL(u)); };
   }, [gameId, candidate.candidateId, candidate.evidenceCandidateId]);
 
   return (
@@ -183,9 +181,8 @@ function CandidateEvidenceModal({ gameId, candidate, onClose }) {
           <button type="button" onClick={onClose} className="px-2.5 py-1 text-xs rounded bg-white/10 hover:bg-white/20">Close</button>
         </div>
         {loading && <p className="text-xs text-gray-400 m-0">Loading evidence…</p>}
-        {error && <p className="text-xs text-red-400 m-0">{error}</p>}
-        {!loading && !report && !error && reportError && <p className="text-xs text-amber-300 m-0" data-testid="candidate-evidence-report-error">{reportError}</p>}
-        {!loading && !report && !error && !reportError && <p className="text-xs text-gray-400 m-0">No evidence report loaded for this candidate.</p>}
+        {!loading && !report && reportError && <p className="text-xs text-amber-300 m-0" data-testid="candidate-evidence-report-error">{reportError}</p>}
+        {!loading && !report && !reportError && <p className="text-xs text-gray-400 m-0">No evidence report loaded for this candidate.</p>}
         {report && (
           <pre className="m-0 text-[11px] font-mono bg-black/40 rounded p-3 overflow-x-auto max-h-56">{JSON.stringify({ status: report.status, checks: report.checks, metrics: report.metrics, fatalError: report.fatalError, consoleErrors: (report.consoleErrors || []).slice(0, 8), httpFailures: (report.httpFailures || []).slice(0, 8) }, null, 2)}</pre>
         )}

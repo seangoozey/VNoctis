@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 1
+VERIFIER_VERSION = 2
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -242,6 +242,9 @@ def concise_summary(report: dict, evidence_rel_dir: str | None = None) -> dict:
             "screenshotBytesDiffer": metrics.get("screenshotBytesDiffer"),
             "movieSkipReason": metrics.get("movieSkipReason"),
             "localSaveRoundtrip": metrics.get("localSaveRoundtrip"),
+            "rendererVideoSupported": metrics.get("rendererVideoSupported"),
+            "webgl2Available": metrics.get("webgl2Available"),
+            "saveRoundtripDetail": metrics.get("saveRoundtripDetail"),
         },
         "consoleErrors": (report.get("consoleErrors") or [])[:10],
         "tracebacks": (report.get("tracebacks") or [])[:5],
@@ -414,6 +417,12 @@ def run_web_build_verification(
 
                 report["checks"]["boot"] = "passed"
                 try:
+                    report["metrics"]["webgl2Available"] = bool(page.evaluate(
+                        "() => { try { return !!document.createElement('canvas').getContext('webgl2'); } catch (e) { return false; } }"
+                    ))
+                except Exception:
+                    report["metrics"]["webgl2Available"] = None
+                try:
                     before_path = ev_dir / "before.png"
                     page.screenshot(path=str(before_path), timeout=15000)
                     report["screenshots"].append(before_path.name)
@@ -537,26 +546,54 @@ def run_web_build_verification(
 
                 # Non-destructive menu/loop smoke + local isolated save roundtrip.
                 if report["checks"]["scriptEntry"] == "passed":
+                    # Runs inside the game's Python (Py2 on py2-pyapp): no f-strings / Py3-only syntax.
                     save_py = (
-                        "import os, json, renpy\n"
+                        "import os, json, time, renpy\n"
                         "import renpy.loadsave as ls\n"
-                        "try:\n"
-                        "    ls.save('_vnm_verify_local')\n"
-                        "except Exception:\n"
-                        "    ls.save('1-1')\n"
                         "sd = str(renpy.config.savedir)\n"
-                        "names = sorted(os.listdir(sd)) if os.path.isdir(sd) else []\n"
-                        "result = json.dumps({'savedir': sd, 'found': any('_vnm_verify_local' in n for n in names), 'count': len(names)})\n"
+                        "target_name = '_vnm_verify_local'\n"
+                        "save_err = None\n"
+                        "try:\n"
+                        "    ls.save(target_name)\n"
+                        "except Exception as e1:\n"
+                        "    save_err = str(e1)[:180]\n"
+                        "    target_name = '1-1'\n"
+                        "    try:\n"
+                        "        ls.save(target_name)\n"
+                        "    except Exception as e2:\n"
+                        "        save_err = (str(e1) + ' | fallback: ' + str(e2))[:320]\n"
+                        "        target_name = None\n"
+                        "names = []\n"
+                        "for _i in range(15):\n"
+                        "    names = sorted(os.listdir(sd)) if os.path.isdir(sd) else []\n"
+                        "    if target_name and any(target_name in n for n in names):\n"
+                        "        break\n"
+                        "    time.sleep(0.2)\n"
+                        "found = bool(target_name) and any(target_name in n for n in names)\n"
+                        "result = json.dumps({'savedir': sd, 'targetName': target_name, 'found': found, 'count': len(names), 'sample': names[:8], 'saveError': save_err})\n"
                     )
                     s_res = rexec(save_py, 20000)
                     fs_flushed = False
-                    try:
-                        fs_flushed = bool(page.evaluate(
-                            "() => new Promise(resolve => { const f = (window.Module && window.Module.FS) || window.FS;"
-                            " if (!f || !f.syncfs) return resolve(false); f.syncfs(false, e => resolve(!e)); })"
-                        ))
-                    except Exception:
-                        fs_flushed = False
+                    sync_err = None
+                    for _attempt in range(2):
+                        try:
+                            f_res = page.evaluate(
+                                "() => new Promise(resolve => { const f = (window.Module && window.Module.FS) || window.FS;"
+                                " if (!f || !f.syncfs) return resolve({ ok: false, error: 'FS.syncfs unavailable' });"
+                                " f.syncfs(false, e => resolve({ ok: !e, error: e ? String(e.message || e) : null })); })"
+                            )
+                            if isinstance(f_res, dict):
+                                fs_flushed = bool(f_res.get("ok"))
+                                if not fs_flushed:
+                                    sync_err = f_res.get("error")
+                            else:
+                                fs_flushed = bool(f_res)
+                        except Exception as sync_exc:
+                            fs_flushed = False
+                            sync_err = str(sync_exc)[:200]
+                        if fs_flushed:
+                            break
+                        time.sleep(1.0)
                     s_data = {}
                     if s_res.get("ok") and isinstance(s_res.get("value"), str):
                         try:
@@ -565,6 +602,15 @@ def run_web_build_verification(
                             s_data = {}
                     roundtrip_ok = bool(s_res.get("ok") and s_data.get("found") and fs_flushed)
                     report["metrics"]["localSaveRoundtrip"] = roundtrip_ok
+                    report["metrics"]["saveRoundtripDetail"] = {
+                        "saveOk": bool(s_res.get("ok")),
+                        "found": bool(s_data.get("found")),
+                        "fsFlushed": fs_flushed,
+                        "saveError": (s_data.get("saveError") or (None if s_res.get("ok") else str(s_res.get("error") or "")[:200])),
+                        "syncError": sync_err,
+                        "savedir": s_data.get("savedir"),
+                        "sample": s_data.get("sample") or [],
+                    }
                     report["checks"]["menuSmoke"] = "passed" if roundtrip_ok else "failed"
                 else:
                     report["checks"]["menuSmoke"] = "not-run"

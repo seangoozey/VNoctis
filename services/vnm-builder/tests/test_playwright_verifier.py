@@ -92,6 +92,22 @@ class ConsoleFilterAndSummaryTests(unittest.TestCase):
         self.assertEqual(s["evidenceDir"], ".vnm-evidence/cid")
         json.dumps(s)
 
+    def test_concise_summary_includes_renderer_and_save_roundtrip_detail(self):
+        detail = {"saveOk": True, "found": False, "fsFlushed": True, "saveError": "custom save error", "sample": ["a.save"]}
+        report = {
+            "status": "failed",
+            "checks": {"boot": "passed"},
+            "metrics": {
+                "renderer": "gl", "rendererVideoSupported": False, "webgl2Available": True,
+                "localSaveRoundtrip": False, "saveRoundtripDetail": detail,
+            },
+        }
+        s = concise_summary(report)
+        self.assertEqual(s["metrics"]["renderer"], "gl")
+        self.assertEqual(s["metrics"]["webgl2Available"], True)
+        self.assertEqual(s["metrics"]["saveRoundtripDetail"], detail)
+        json.dumps(s)
+
 
 class StaticRangeServerTests(unittest.TestCase):
     def test_range_and_missing_file_and_traversal(self):
