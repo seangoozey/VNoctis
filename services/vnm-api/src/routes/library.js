@@ -749,8 +749,15 @@ export default async function libraryRoutes(fastify) {
     try {
       const raw = await readFile(join(evidenceRootFor(row.id), 'report.json'), 'utf8');
       return JSON.parse(raw);
-    } catch {
-      return reply.code(404).send({ code: 'EVIDENCE_NOT_FOUND', message: 'No verification report bundle on disk for this candidate.' });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return reply.code(404).send({ code: 'EVIDENCE_NOT_FOUND', message: `Verification report not found on disk at expected path (.vnm-evidence/${row.id}/report.json).` });
+      }
+      request.log?.warn?.({ err: err?.message || String(err), code: err?.code, candidateId: row.id }, 'Evidence report read failed');
+      return reply.code(500).send({
+        code: 'EVIDENCE_READ_FAILED',
+        message: `Verification report exists on server path but could not be read (${err?.code || 'read error'} — check container permissions).`,
+      });
     }
   });
 
@@ -767,8 +774,12 @@ export default async function libraryRoutes(fastify) {
       return reply.type(fileName.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg')
         .header('Cache-Control', 'private, max-age=60')
         .send(buf);
-    } catch {
-      return reply.code(404).send({ code: 'EVIDENCE_NOT_FOUND', message: 'Evidence screenshot not found.' });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return reply.code(404).send({ code: 'EVIDENCE_NOT_FOUND', message: 'Evidence screenshot not found.' });
+      }
+      request.log?.warn?.({ err: err?.message || String(err), code: err?.code }, 'Evidence screenshot read failed');
+      return reply.code(500).send({ code: 'EVIDENCE_READ_FAILED', message: `Evidence screenshot could not be read (${err?.code || 'read error'}).` });
     }
   });
 

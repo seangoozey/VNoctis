@@ -1309,6 +1309,17 @@ From `docs/save-sync.md` and `save-sync.js`:
     (`destroying`/`destroyed` explicit only), `notes` (admin free-text field on
     candidate — earlier user request for notes about why builds don't work; keep
     if already in v1.3 `notes` column — reuse it!).
+- **Slot-handle promotion contract (implemented):** promotion swaps candidate
+  directory contents with the active directory. The candidate row ID stays bound
+  to `dirName` (the candidate directory path), so after a promotion that displaced
+  an existing active build, that row now describes the **displaced previous build**
+  and all build-specific fields (`jobId`, `sdkTarget`, `hostSdkVersion`, `lane`,
+  `builtAt`, `sizeBytes`, on-disk marker) are updated to match it, while Playwright
+  fields are reset (`playwrightStatus: 'not-run'`, `playwrightSummary: null`) and
+  `promoteOnPass` set to `false`. Cards must never show one build's verification
+  summary over another build's files. Startup reconciliation repairs pre-fix mixed
+  rows by comparing on-disk `.vnm-build.json` against row `hostSdkVersion`, and
+  prefers `offlineSupported` from the active build marker over repurposed rows.
 - Candidate cards in Manager stack as wide, individually managed rows/cards
   (matches earlier branch direction: multiple candidates visible, each showing
   lane badge, host SDK version, basic build & Playwright result, notes field, and

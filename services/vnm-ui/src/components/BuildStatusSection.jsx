@@ -82,6 +82,7 @@ function ReasonConfirmDialog({ title, message, reason, onReasonChange, confirmLa
 
 function CandidateEvidenceModal({ gameId, candidate, onClose }) {
   const [report, setReport] = useState(null);
+  const [reportError, setReportError] = useState(null);
   const [images, setImages] = useState([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -98,7 +99,14 @@ function CandidateEvidenceModal({ gameId, candidate, onClose }) {
         const repRes = await fetch(base, { headers });
         if (repRes.ok) {
           const rep = await rep.json();
-          if (!cancelled) setReport(rep);
+          if (!cancelled) { setReport(rep); setReportError(null); }
+        } else {
+          let msg = `Could not load evidence report (HTTP ${repRes.status}).`;
+          try {
+            const body = await repRes.json();
+            if (body?.message) msg = body.message;
+          } catch { /* keep status message */ }
+          if (!cancelled) setReportError(msg);
         }
         const names = Array.isArray(candidate.playwrightSummary?.screenshots) && candidate.playwrightSummary.screenshots.length
           ? candidate.playwrightSummary.screenshots : ['before.png', 'movie.png'];
@@ -129,7 +137,8 @@ function CandidateEvidenceModal({ gameId, candidate, onClose }) {
         </div>
         {loading && <p className="text-xs text-gray-400 m-0">Loading evidence…</p>}
         {error && <p className="text-xs text-red-400 m-0">{error}</p>}
-        {!loading && !report && !error && <p className="text-xs text-gray-400 m-0">No evidence bundle report on disk for this candidate (verification may not have run on this server).</p>}
+        {!loading && !report && !error && reportError && <p className="text-xs text-amber-300 m-0" data-testid="candidate-evidence-report-error">{reportError}</p>}
+        {!loading && !report && !error && !reportError && <p className="text-xs text-gray-400 m-0">No evidence report loaded for this candidate.</p>}
         {report && (
           <pre className="m-0 text-[11px] font-mono bg-black/40 rounded p-3 overflow-x-auto max-h-56">{JSON.stringify({ status: report.status, checks: report.checks, metrics: report.metrics, fatalError: report.fatalError, consoleErrors: (report.consoleErrors || []).slice(0, 8), httpFailures: (report.httpFailures || []).slice(0, 8) }, null, 2)}</pre>
         )}

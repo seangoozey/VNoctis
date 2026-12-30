@@ -303,6 +303,16 @@ def run_web_build_verification(
         report["finishedAt"] = _utc_now_iso()
         report["durationMs"] = int((time.monotonic() - t_start) * 1000)
         _save_json(ev_dir / "report.json", report)
+        # Builder runs as root while vnm-api runs non-root: normalize shared
+        # permissions on the evidence tree and parent dir so report + screenshots
+        # are readable by the API instead of surfacing as false "missing" 404s.
+        try:
+            from build_storage import ensure_shared_dir, make_shared_with_api
+            make_shared_with_api(ev_dir)
+            ensure_shared_dir(ev_dir)
+            ensure_shared_dir(ev_dir.parent)
+        except Exception:
+            pass
         return report
 
     if not (out_dir / "index.html").is_file():

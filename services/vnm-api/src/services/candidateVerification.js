@@ -40,10 +40,6 @@ export async function promoteCandidateOnce(fastify, candidateId, { expectedJobId
     if (!game) return { promoted: false, reason: 'game-missing' };
     if (game.activeBuildJobId === fresh.jobId) return { promoted: false, reason: 'already-promoted' };
     const updated = await promoteCandidateBuild(fastify, game, fresh, actorUserId, { reason: reason || `Promoted candidate ${fresh.id}` });
-    await fastify.prisma.webBuildCandidate.updateMany({
-      where: { id: fresh.id },
-      data: { promotedAt: new Date() },
-    }).catch(() => {});
     return { promoted: true, game: updated };
   });
 }
@@ -139,7 +135,8 @@ async function existsDir(p) {
  */
 export async function reconcileCandidatePromotions(prisma, log = console, rootPath = null) {
   const root = rootPath || process.env.WEB_BUILDS_PATH || '/web-builds';
-  const summary = { restoredSwaps: 0, syncedGames: 0, errors: 0 };
+  const summary = { restoredSwaps: 0, syncedGames: 0, repairedRows: 0, errors: 0 };
+  const resolveUnderRoot = (rel) => (rootPath ? join(rootPath, rel) : safeWebBuildPath(rel));
 
   // 1. Restore interrupted staging swaps without ever deleting build folders.
   const stagingRoot = safeWebBuildPath('.vnm-staging');
@@ -153,7 +150,7 @@ export async function reconcileCandidatePromotions(prisma, log = console, rootPa
       const row = await prisma.webBuildCandidate.findUnique({ where: { id: cid } }).catch(() => null);
       if (!row) continue;
       const stagingDir = join(stagingPath, entry.name);
-      const candDir = safeWebBuildPath(row.dirName);
+      const candDir = resolveUnderRoot(row.dirName);
       const game = await prisma.game.findUnique({ where: { id: row.gameId } }).catch(() => null);
       const activeDir = game ? activeBuildRoot(game) : null;
       try {
@@ -206,7 +203,9 @@ export async function reconcileCandidatePromotions(prisma, log = console, rootPa
           webBuildPath: `/web-builds/${entry.name}`,
           webBuildDirName: entry.name,
           activeWebLane: marker.lane || promotedRow?.lane || game.activeWebLane || null,
-          activeWebOfflineSupported: promotedRow?.offlineSupported == null ? game.activeWebOfflineSupported : Boolean(promotedRow.offlineSupported),
+          activeWebOfflineSupported: marker.offlineSupported != null
+            ? Boolean(marker.offlineSupported)
+            : (promotedRow?.offlineSupported == null ? game.activeWebOfflineSupported : Boolean(promotedRow.offlineSupported)),
         },
       });
       summary.syncedGames++;
@@ -215,5 +214,41 @@ export async function reconcileCandidatePromotions(prisma, log = console, rootPa
       log?.warn?.({ err: err?.message, candidateId: marker.candidateId }, 'Active marker reconciliation failed');
     }
   }
+
+  // 3. Repair pre-fix "Frankenstein" candidate rows left by promotion overwriting
+  // slot metadata from the displaced build while keeping the promoted build's
+  // Playwright summary/hostSdkVersion. Disk marker is the identity of the files
+  // physically in that slot. Healthy builder markers carry sdkTarget === hostSdkVersion,
+  // so healthy rows never match this signature.
+  try {
+    const rows = typeof prisma.webBuildCandidate?.findMany === 'function'
+      ? await prisma.webBuildCandidate.findMany({
+        where: { removedAt: null, playwrightStatus: { in: ['passed', 'failed', 'timeout', 'error'] } },
+        take: 500,
+      }).catch(() => [])
+      : [];
+    for (const row of rows) {
+      try {
+        const raw = await readFile(join(resolveUnderRoot(row.dirName), '.vnm-build.json'), 'utf8');
+        const m = JSON.parse(raw);
+        if (!m || m.version !== 1 || typeof m.sdkTarget !== 'string' || !m.sdkTarget) continue;
+        if (!row.hostSdkVersion || m.sdkTarget === row.hostSdkVersion) continue;
+        if (m.sdkTarget !== row.sdkTarget) continue;
+        await prisma.webBuildCandidate.update({
+          where: { id: row.id },
+          data: {
+            playwrightStatus: 'not-run',
+            playwrightSummary: null,
+            verifiedAt: null,
+            hostSdkVersion: m.hostSdkVersion || m.sdkTarget,
+            lane: m.lane || row.lane || null,
+            promoteOnPass: false,
+          },
+        });
+        summary.repairedRows++;
+      } catch { /* no marker on disk for this slot — leave row alone */ }
+    }
+  } catch { /* best-effort repair pass */ }
+
   return summary;
 }

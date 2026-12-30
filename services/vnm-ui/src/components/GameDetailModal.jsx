@@ -1130,8 +1130,8 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                         onChange={(e) => setLaneOverride(e.target.value)}
                         className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
                       >
-                        <option value="">Auto (lane default from engine version)</option>
-                        <option value="py3-modern">Modern Py3 (py3-modern — host SDK 8.5.2)</option>
+                        <option value="">{laneRoutingOn ? 'Auto (lane default from engine version)' : 'Auto (py3-modern — lane routing off)'}</option>
+                        <option value="py3-modern">Modern Py3 (py3-modern — host SDK {py3HostConfigured || '8.5.2'})</option>
                         <option value="py2-pyapp">Py2 Native Runtime (py2-pyapp — pinned host SDK 7.6.3)</option>
                       </select>
                       {pwGateOn && (

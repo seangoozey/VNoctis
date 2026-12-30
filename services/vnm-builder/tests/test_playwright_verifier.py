@@ -125,3 +125,25 @@ class StaticRangeServerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EvidenceSharedPermissionsTests(unittest.TestCase):
+    def test_finish_writes_report_and_normalizes_shared_permissions(self):
+        from unittest import mock
+        from playwright_verifier import run_web_build_verification
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "output"
+            out_dir.mkdir()
+            ev_dir = Path(tmp) / "evidence-root" / "cand-1"
+            # Missing index.html triggers _finish before Playwright is imported.
+            with mock.patch("build_storage.make_shared_with_api") as m_make, \
+                    mock.patch("build_storage.ensure_shared_dir") as m_ensure:
+                report = run_web_build_verification(out_dir, ev_dir, lane="py2-pyapp")
+            self.assertEqual(report["status"], "failed")
+            saved = json.loads((ev_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "failed")
+            m_make.assert_called_once_with(ev_dir)
+            ensure_dirs = [c.args[0] for c in m_ensure.call_args_list]
+            self.assertIn(ev_dir, ensure_dirs)
+            self.assertIn(ev_dir.parent, ensure_dirs)

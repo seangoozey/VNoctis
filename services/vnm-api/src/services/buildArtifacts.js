@@ -207,6 +207,9 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
 
   const oldActiveExisted = await stat(activeRoot).then((s) => s.isDirectory()).catch(() => false);
   const oldActiveSize = oldActiveExisted ? await directorySizeBytes(activeRoot) : null;
+  // Read previous active marker BEFORE the swap: it describes the build that will
+  // be moved into the candidate slot (files on disk are ground truth for lane/SDK).
+  const prevActiveMarker = oldActiveExisted && !skipFileSwap ? ((await readBuildMarker(activeRoot)) || {}) : {};
 
   // 3-step swap on the same /web-builds filesystem through staging dir.
   if (!skipFileSwap) {
@@ -250,17 +253,33 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
 
   const now = new Date();
   if (oldActiveExisted && !skipFileSwap) {
+    // Slot-handle model: candidate row stays attached to the candidate directory,
+    // which after the swap holds the displaced previous active build. Every field
+    // must describe THAT build — never keep the promoted build's Playwright/host
+    // metadata on files that belong to a different build.
+    const displacedLane = game.activeWebLane || prevActiveMarker.lane || null;
+    const displacedHostSdk = prevActiveMarker.hostSdkVersion || game.builtSdkTarget || null;
     await fastify.prisma.webBuildCandidate.update({
       where: { id: candidate.id },
       data: {
         jobId: game.activeBuildJobId || null,
         sdkTarget: game.builtSdkTarget || null,
+        hostSdkVersion: displacedHostSdk,
         builtAt: game.builtAt || null,
         sizeBytes: oldActiveSize != null ? BigInt(oldActiveSize) : null,
         label: game.webBuildLabel || null,
         notes: game.webBuildNotes || null,
-        lane: game.activeWebLane || null,
+        lane: displacedLane,
         offlineSupported: game.activeWebOfflineSupported == null ? null : Boolean(game.activeWebOfflineSupported),
+        playwrightStatus: 'not-run',
+        playwrightSummary: null,
+        verifiedAt: null,
+        normalizerSummary: null,
+        pluginSummary: null,
+        sourceProfile: prevActiveMarker.sourceProfile || null,
+        videoExternalizedCount: prevActiveMarker.videoExternalizedCount != null ? Number(prevActiveMarker.videoExternalizedCount) : null,
+        promoteOnPass: false,
+        promotedAt: null,
         removedAt: null,
         removedReason: null,
       },
@@ -270,6 +289,8 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       jobId: game.activeBuildJobId || null,
       builtAt: game.builtAt ? new Date(game.builtAt).toISOString() : null,
       sdkTarget: game.builtSdkTarget || null,
+      hostSdkVersion: displacedHostSdk,
+      lane: displacedLane,
       source: game.buildSource || 'builder',
     }).catch(() => {});
   } else if (!oldActiveExisted && !skipFileSwap) {
@@ -283,8 +304,10 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       jobId: promotedSnapshot.jobId,
       builtAt: promotedSnapshot.builtAt ? new Date(promotedSnapshot.builtAt).toISOString() : null,
       sdkTarget: promotedSnapshot.sdkTarget,
+      hostSdkVersion: candidate.hostSdkVersion || promotedSnapshot.sdkTarget || null,
       candidateId: promotedSnapshot.id,
       lane: promotedSnapshot.lane,
+      offlineSupported: promotedSnapshot.offlineSupported,
     }).catch(() => {});
   }
 
