@@ -215,8 +215,9 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
         import ast
         from playwright_verifier import build_movie_probe_script, VERIFIER_VERSION
 
-        self.assertEqual(VERIFIER_VERSION, 5)
+        self.assertEqual(VERIFIER_VERSION, 6)
         src = build_movie_probe_script("videos/other/my clip.webm", "_vnm_verify_mv")
+        self.assertIn("webaudioVideoSupported", src)
         tree = ast.parse(src)
         self.assertIsNotNone(tree)
         # Py2-compatible syntax (py2-pyapp lane runs this script under Python 2.7).
@@ -243,6 +244,6 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
             },
         }
         s = concise_summary(rep)
-        self.assertEqual(s["verifierVersion"], 5)
+        self.assertEqual(s["verifierVersion"], 6)
         self.assertEqual(s["metrics"]["movieError"], "example error")
         self.assertEqual(s["metrics"]["movieProbeDiag"], {"remoteType": None, "loadableAudio": True})

@@ -288,6 +288,7 @@ class BuilderPluginParityTests(unittest.TestCase):
             "progressive_policy": "applied",
             "save_metadata": "applied",
             "py2_httplib_compat": "skipped",
+            "py2_gl2_video": "skipped",
             "pyapp_shell": "skipped",
         })
         self.assertEqual(plugin_cb["done_or_failed"]["lane"], "py3-modern")

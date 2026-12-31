@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 5
+VERIFIER_VERSION = 6
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -74,6 +74,11 @@ def build_movie_probe_script(probe_rel: str, channel_name: str = "_vnm_verify_mv
         "    import traceback\n"
         "    _diag = {}\n"
         "    _diag['webaudioCfg'] = bool(getattr(renpy.config, 'webaudio', None))\n"
+        "    try:\n"
+        "        import renpy.audio.webaudio as _wa\n"
+        "        _diag['webaudioVideoSupported'] = bool(_wa.video_supported())\n"
+        "    except Exception:\n"
+        "        _diag['webaudioVideoSupported'] = None\n"
         "    _diag['isWebaudio'] = bool(getattr(renpy.audio.renpysound, 'is_webaudio', False))\n"
         "    _diag['pcmOk'] = bool(getattr(renpy.audio.audio, 'pcm_ok', None))\n"
         "    _diag['webVideoBase'] = str(getattr(renpy.config, 'web_video_base', None))\n"
@@ -770,7 +775,11 @@ def run_web_build_verification(
                                 dimensions = [dims[0], dims[1]]
                         report["metrics"]["videoCurrentTimeDelta"] = matched_video_delta
                         report["metrics"]["videoDimensions"] = dimensions
-                        ok_video = bool(dimensions and dimensions[0] > 0 and matched_video_delta > 0.5)
+                        # DOM <video> decode advancing is necessary but not sufficient: on the
+                        # WebGL1 `gles` renderer webaudio's read_video()/video_ready() bail out
+                        # early, so frames never reach a GL texture despite currentTime moving.
+                        webaudio_vs = (channel_info.get("diag") or {}).get("webaudioVideoSupported")
+                        ok_video = bool(dimensions and dimensions[0] > 0 and matched_video_delta > 0.5 and webaudio_vs is not False)
                         report["checks"]["movieProbe"] = "passed" if ok_video else "failed"
                         # Channel playing state right before cleanup (diagnostic only).
                         playing_res = rexec(
