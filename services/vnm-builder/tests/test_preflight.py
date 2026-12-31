@@ -176,6 +176,24 @@ class StaticPreflightScanTests(unittest.TestCase):
         self.assertEqual(report2["riskLevel"], "high")
         self.assertIn("patch-files-invalid", {f["code"] for f in report2["findings"]})
 
+    def test_cross_version_rpy_source_reparse_warning_is_non_blocking(self):
+        (self.game_root / "game" / "script.rpy").write_text('label start:\n    "*Think*" "hi"\n    return\n')
+        (self.game_root / "game" / "script.rpyc").write_bytes(b"fake-rpyc")
+        (self.game_root / "game" / "only_compiled.rpyc").write_bytes(b"fake-rpyc2")
+
+        same_host = make_builder(self.game_root, self.default_sdk, self.web_builds, target="7.4.4")
+        r_same = scan_game_preflight(same_host, str(self.game_root))
+        self.assertNotIn("cross-version-rpy-source-reparse", {f["code"] for f in r_same["findings"]})
+
+        cross_host = make_builder(self.game_root, self.default_sdk, self.web_builds, target="8.6.2")
+        r_cross = scan_game_preflight(cross_host, str(self.game_root))
+        codes = {f["code"] for f in r_cross["findings"]}
+        self.assertIn("cross-version-rpy-source-reparse", codes)
+        self.assertFalse(r_cross["buildBlocked"])
+        self.assertEqual(r_cross["buildBlockReasons"], [])
+        self.assertEqual(r_cross["checks"]["rpycAst"]["rpySourceCount"], 1)
+        self.assertIn(r_cross["riskLevel"], ("moderate", "high"))
+
 
 class PreflightRouteTests(unittest.TestCase):
     def setUp(self):

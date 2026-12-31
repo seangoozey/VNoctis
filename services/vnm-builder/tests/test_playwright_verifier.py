@@ -39,11 +39,24 @@ class ProbeVideoSelectionTests(unittest.TestCase):
             (root / "game" / "images" / "Animaciones" / "a.webm").write_bytes(b"y")
             self.assertEqual(pick_probe_video(root), "images/Animaciones/a.webm")
 
-    def test_pick_probe_video_none_without_webm(self):
+    def test_pick_probe_video_none_without_browser_video_containers(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "game").mkdir()
-            (Path(tmp) / "game" / "only.mp4").write_bytes(b"x")
+            (Path(tmp) / "game" / "only.mkv").write_bytes(b"x")
             self.assertIsNone(pick_probe_video(tmp))
+
+    def test_pick_probe_video_mp4_fallback_and_webm_preference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "game" / "images" / "ch01").mkdir(parents=True)
+            (root / "game" / "other").mkdir()
+            (root / "game" / "images" / "ch01" / "scene.mp4").write_bytes(b"x")
+            (root / "game" / "other" / "tiny.mp4").write_bytes(b"x")
+            # Both mp4: images/ preferred.
+            self.assertEqual(pick_probe_video(tmp), "images/ch01/scene.mp4")
+            # webm still wins over mp4 even outside images/ (cross-format determinism).
+            (root / "game" / "clip.webm").write_bytes(b"x")
+            self.assertEqual(pick_probe_video(tmp), "clip.webm")
 
 
 class ExternalizedVideoCountTests(unittest.TestCase):
@@ -202,7 +215,7 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
         import ast
         from playwright_verifier import build_movie_probe_script, VERIFIER_VERSION
 
-        self.assertEqual(VERIFIER_VERSION, 4)
+        self.assertEqual(VERIFIER_VERSION, 5)
         src = build_movie_probe_script("videos/other/my clip.webm", "_vnm_verify_mv")
         tree = ast.parse(src)
         self.assertIsNotNone(tree)
@@ -230,6 +243,6 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
             },
         }
         s = concise_summary(rep)
-        self.assertEqual(s["verifierVersion"], 4)
+        self.assertEqual(s["verifierVersion"], 5)
         self.assertEqual(s["metrics"]["movieError"], "example error")
         self.assertEqual(s["metrics"]["movieProbeDiag"], {"remoteType": None, "loadableAudio": True})

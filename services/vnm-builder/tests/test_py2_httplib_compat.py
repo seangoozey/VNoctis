@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from plugins import discover_plugins, execute_phase, plugin_summary, select_and_plan  # noqa: E402
 from plugins.py2_httplib_compat.apply import OVERRIDE_RPY, OVERLAY_REL_PATH  # noqa: E402
-from playwright_verifier import _last_nonempty_line, concise_summary  # noqa: E402
+from playwright_verifier import _exception_summary_line, _last_nonempty_line, concise_summary  # noqa: E402
 
 
 def _python_body_from_rpy(rpy_text: str) -> str:
@@ -26,6 +26,21 @@ def _python_body_from_rpy(rpy_text: str) -> str:
                 raise AssertionError(f"Unexpected unindented line in python block: {line!r}")
             body_lines.append(line[4:])
     return "\n".join(body_lines) + "\n"
+
+
+def _compile_py2_bytes_as_py3_str(code_text: str):
+    """Compile Python 2 source on Python 3, mapping b'...' (Py2 byte str) to Py3 str."""
+    import ast
+
+    class _ByteToStr(ast.NodeTransformer):
+        def visit_Constant(self, node):
+            if isinstance(node.value, bytes):
+                return ast.Constant(value=node.value.decode("ascii"))
+            return node
+
+    tree = _ByteToStr().visit(ast.parse(code_text, filename=OVERLAY_REL_PATH, mode="exec"))
+    ast.fix_missing_locations(tree)
+    return compile(tree, OVERLAY_REL_PATH, "exec")
 
 
 class Py2HttplibPluginTests(unittest.TestCase):
@@ -69,7 +84,7 @@ class Py2HttplibPluginTests(unittest.TestCase):
 
     def test_embedded_python_runs_under_hide_locals_and_stubs_urllib2_needs(self):
         code_text = _python_body_from_rpy(OVERRIDE_RPY)
-        compiled = compile(code_text, OVERLAY_REL_PATH, "exec")
+        compiled = _compile_py2_bytes_as_py3_str(code_text)
         sys.modules.pop("httplib", None)
         try:
             # Simulate Ren'Py `python hide` two-dict exec: globals != locals.
@@ -107,6 +122,108 @@ class Py2HttplibPluginTests(unittest.TestCase):
             sys.modules.pop("httplib", None)
 
 
+class Py2UnicodeLiteralSimulationTests(unittest.TestCase):
+    """Simulate Py2 unicode_literals C-API strictness on a Python 3 host.
+
+    Plain 'str' literals become Py2UnicodeSim instances (rejected by Py2 ModuleType/type
+    name checks); explicit b'...' literals become byte-str equivalents (Python 3 str).
+    The store's `str` builtin is also bound to Py2UnicodeSim to mirror Ren'Py's
+    renpy.compat.str shadowing (renpy.compat sets str = future.utils.text_type).
+    A fresh fake sys.modules dict isolates each run without touching real sys.modules.
+    """
+
+    @staticmethod
+    def run_shim(code_text: str) -> dict:
+        import ast
+        import builtins
+        import types as real_types
+
+        class Py2UnicodeSim(str):
+            pass
+
+        class _T(ast.NodeTransformer):
+            def visit_Constant(self, node):
+                if isinstance(node.value, str):
+                    return ast.Call(func=ast.Name(id="__py2u__", ctx=ast.Load()), args=[node], keywords=[])
+                if isinstance(node.value, bytes):
+                    return ast.Constant(value=node.value.decode("ascii"))
+                return node
+
+        tree = _T().visit(ast.parse(code_text, filename=OVERLAY_REL_PATH, mode="exec"))
+        ast.fix_missing_locations(tree)
+
+        strict_types = real_types.ModuleType("types")
+        def strict_module_type(name):
+            if isinstance(name, Py2UnicodeSim):
+                raise TypeError("module.__init__() argument 1 must be string, not unicode")
+            return real_types.ModuleType(name)
+        strict_types.ModuleType = strict_module_type
+
+        fake_sys = real_types.ModuleType("sys")
+        fake_sys.modules = {}
+        fake_sys.meta_path = list(getattr(sys, "meta_path", []))
+
+        cb = dict(vars(builtins))
+        real_type = builtins.type
+        def strict_type(*args):
+            if len(args) == 3 and isinstance(args[0], Py2UnicodeSim):
+                raise TypeError("type() argument 1 must be string, not unicode")
+            return real_type(*args)
+        cb["type"] = strict_type
+        # Mirror renpy.compat/minstore injecting str = unicode into the script store.
+        cb["str"] = Py2UnicodeSim
+        cb["unicode"] = Py2UnicodeSim
+
+        orig_import = builtins.__import__
+        def custom_import(name, globals=None, locals=None, fromlist=(), level=0):
+            root = name.split(".")[0]
+            if root == "sys":
+                mod = fake_sys
+            elif root == "types":
+                mod = strict_types
+            else:
+                return orig_import(name, globals, locals, fromlist, level)
+            if fromlist:
+                return mod
+            return mod
+
+        cb["__import__"] = custom_import
+        scope = {"__builtins__": cb, "__py2u__": Py2UnicodeSim}
+        exec(compile(tree, OVERLAY_REL_PATH, "exec"), scope, scope)
+        return fake_sys.modules
+
+    def test_simulator_catches_unicode_module_name_and_accepts_byte_literal(self):
+        with self.assertRaises(TypeError):
+            self.run_shim("import types as t\nm = t.ModuleType('x')\n")
+        with self.assertRaises(TypeError):
+            self.run_shim("import types as t\nm = t.ModuleType(str('x'))\n")
+        mods = self.run_shim("import types as t\nimport sys\nm = t.ModuleType(b'x')\nsys.modules[b'x'] = m\n")
+        self.assertIn("x", mods)
+
+    def test_shim_survives_py2_unicode_literals_execution(self):
+        import sys as real_sys
+        saved = real_sys.modules.pop("httplib", None)
+        try:
+            mods = self.run_shim(_python_body_from_rpy(OVERRIDE_RPY))
+        finally:
+            if saved is not None:
+                real_sys.modules["httplib"] = saved
+            else:
+                real_sys.modules.pop("httplib", None)
+        m = mods.get("httplib")
+        self.assertIsNotNone(m, "httplib shim must register under byte-str key")
+        self.assertEqual(m.HTTP_PORT, 80)
+        self.assertEqual(m.HTTPS_PORT, 443)
+        self.assertEqual(m.HTTPConnection.__name__, "HTTPConnection")
+        self.assertEqual(m.HTTPSConnection.__name__, "HTTPSConnection")
+        self.assertEqual(m.InvalidURL.__name__, "InvalidURL")
+        self.assertTrue(issubclass(m.InvalidURL, m.HTTPException))
+        inc = m.IncompleteRead(b"abc", 3)
+        self.assertEqual(inc.partial, b"abc")
+        with self.assertRaises(OSError):
+            m.HTTPConnection("example.com").connect()
+
+
 class ExceptionProbeHelperTests(unittest.TestCase):
     def test_last_nonempty_line_and_summary_metric(self):
         tb = "While running game code:\n  File \"game/apo.rpy\", line 4\nImportError: No module named httplib\n\n"
@@ -118,6 +235,26 @@ class ExceptionProbeHelperTests(unittest.TestCase):
             "metrics": {"runtimeExceptionSummary": "ImportError: No module named httplib"},
         })
         self.assertEqual(s["metrics"]["runtimeExceptionSummary"], "ImportError: No module named httplib")
+
+    def test_exception_summary_line_skips_renpy_emscripten_footer(self):
+        tb = (
+            "Full traceback:\n"
+            "  File \"/game/_vnm_httplib_compat.rpyc\", line 4, in script\n"
+            "  File \"game/_vnm_httplib_compat.rpy\", line 18, in _execute_python_hide\n"
+            "TypeError: module.__init__() argument 1 must be string, not unicode\n"
+            "\n"
+            "Emscripten-1.0-wasm32-32bit wasm32\n"
+            "Ren'Py 7.6.3.23091805+unofficial\n"
+            "Example Game v1.0\n"
+            "Thu Dec 31 01:02:34 2026\n"
+        )
+        self.assertEqual(_last_nonempty_line(tb), "Thu Dec 31 01:02:34 2026")
+        self.assertEqual(
+            _exception_summary_line(tb),
+            "TypeError: module.__init__() argument 1 must be string, not unicode",
+        )
+        # Fallback when no Error/Exception line is present.
+        self.assertEqual(_exception_summary_line("plain message\n2026"), "2026")
 
 
 if __name__ == "__main__":

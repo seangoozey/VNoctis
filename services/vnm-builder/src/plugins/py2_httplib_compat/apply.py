@@ -27,9 +27,13 @@ init -999 python hide:
     except ImportError:
         _vnm_has_httplib = False
 
-    if not _vnm_has_httplib and 'httplib' not in _vnm_sys.modules:
-        _vnm_m = _vnm_types.ModuleType('httplib')
-        _vnm_m.__file__ = 'vnm-py2-httplib-compat'
+    # Ren'Py compiles .rpy Python blocks with unicode_literals on Python 2 AND shadows
+    # str in the script store with renpy.compat.str (= unicode on Py2). Py2 ModuleType()
+    # and type() require byte str names, so use explicit b'...' literals (PEP 3112)
+    # which stay byte str regardless of unicode_literals or store name shadowing.
+    if not _vnm_has_httplib and b'httplib' not in _vnm_sys.modules:
+        _vnm_m = _vnm_types.ModuleType(b'httplib')
+        _vnm_m.__file__ = b'vnm-py2-httplib-compat'
         _vnm_m.__doc__ = 'Minimal httplib import shim for browser pyapp runtime.'
         _vnm_m.HTTP_PORT = 80
         _vnm_m.HTTPS_PORT = 443
@@ -46,8 +50,8 @@ init -999 python hide:
                 self.partial = partial
                 self.expected = expected
 
-        for _vnm_exc_name in ('InvalidURL', 'ImproperConnectionState', 'CannotSendRequest',
-                              'CannotSendHeader', 'ResponseNotReady', 'UnimplementedFileMode'):
+        for _vnm_exc_name in (b'InvalidURL', b'ImproperConnectionState', b'CannotSendRequest',
+                              b'CannotSendHeader', b'ResponseNotReady', b'UnimplementedFileMode'):
             setattr(_vnm_m, _vnm_exc_name, type(_vnm_exc_name, (_VnmHTTPException,), {}))
 
         class _VnmHTTPConnection(object):
@@ -102,15 +106,15 @@ init -999 python hide:
             def __init__(self, *args, **kwargs):
                 raise IOError('HTTPResponse is unavailable in the browser pyapp runtime')
 
-        _VnmHTTPConnection.__name__ = 'HTTPConnection'
-        _VnmHTTPSConnection.__name__ = 'HTTPSConnection'
+        _VnmHTTPConnection.__name__ = b'HTTPConnection'
+        _VnmHTTPSConnection.__name__ = b'HTTPSConnection'
         _vnm_m.HTTPException = _VnmHTTPException
         _vnm_m.BadStatusLine = _VnmBadStatusLine
         _vnm_m.IncompleteRead = _VnmIncompleteRead
         _vnm_m.HTTPConnection = _VnmHTTPConnection
         _vnm_m.HTTPSConnection = _VnmHTTPSConnection
         _vnm_m.HTTPResponse = _VnmHTTPResponse
-        _vnm_sys.modules['httplib'] = _vnm_m
+        _vnm_sys.modules[b'httplib'] = _vnm_m
 '''
 
 

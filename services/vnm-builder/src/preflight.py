@@ -482,6 +482,28 @@ def scan_game_preflight(
             "detail": rpyc_reason,
         })
 
+    # Cross-version source re-parse: when a loose/archive .rpy source file is present and the
+    # game engine release differs from the host build release, Ren'Py's .rpyc integrity check
+    # (salted with version-specific RPYC_MAGIC) fails and the host recompiles .rpy from source
+    # under its own parser/lexer rules rather than loading the existing .rpyc AST.
+    game_release = release_version(game_version) if game_version else None
+    rpy_source_count = sum(1 for key in files if _extension(key) == ".rpy")
+    paired_rpyc_count = int(rpyc_summary.get("rpycCount") or 0) - int(rpyc_summary.get("compiledOnlyCount") or 0)
+    rpyc_summary["rpySourceCount"] = rpy_source_count
+    if game_release and target_release and game_release != target_release and rpy_source_count > 0:
+        raise_risk("moderate")
+        findings.append({
+            "level": "moderate",
+            "code": "cross-version-rpy-source-reparse",
+            "title": f"Scripts will be recompiled from .rpy source by SDK {target_release} (game engine {game_version})",
+            "detail": (
+                f"{rpy_source_count} .rpy source file(s) ({paired_rpyc_count} paired with .rpyc) will be compiled "
+                f"with build host SDK {target_release}'s parser rules instead of reusing existing .rpyc files. "
+                "Many cross-version recompiles succeed, but stricter host expression/syntax rules can reject "
+                "legacy .rpy constructs that the game's original engine accepted. Non-blocking."
+            ),
+        })
+
     if native_plugins:
         risk_level = "incompatible"
         findings.append({

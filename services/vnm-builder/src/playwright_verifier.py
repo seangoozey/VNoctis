@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 4
+VERIFIER_VERSION = 5
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -141,25 +141,23 @@ _DIRECT_VIDEO_PROBE_JS = r"""async ({ rel, ms }) => {
 
 
 def pick_probe_video(output_dir: str | Path) -> str | None:
-    """Return a browser-decodable .webm path relative to game/ (images/ preferred)."""
+    """Return a browser-playable video path relative to game/ (webm > mp4 > ogv; images/ preferred within format)."""
     game_dir = Path(output_dir) / "game"
     if not game_dir.is_dir():
         return None
-    candidates: list[str] = []
+    ext_rank = {".webm": 0, ".mp4": 1, ".ogv": 2}
+    ranked: list[tuple] = []
     for root, dirs, files in os.walk(game_dir):
         dirs.sort()
         for name in sorted(files):
-            if name.lower().endswith(".webm"):
+            ext = os.path.splitext(name)[1].lower()
+            if ext in ext_rank:
                 rel = (Path(root) / name).relative_to(game_dir).as_posix()
-                candidates.append(rel)
-    if not candidates:
+                in_images = 0 if rel.lower().startswith("images/") else 1
+                ranked.append(((ext_rank[ext], in_images, len(rel), rel), rel))
+    if not ranked:
         return None
-
-    def _rank(rel: str):
-        in_images = rel.lower().startswith("images/")
-        return (0 if in_images else 1, len(rel), rel)
-
-    return sorted(candidates, key=_rank)[0]
+    return sorted(ranked, key=lambda item: item[0])[0][1]
 
 
 def count_externalized_videos(output_dir: str | Path) -> int:
@@ -325,12 +323,29 @@ _EXCEPTION_PROBE_PY = (
 )
 
 
+_EXCEPTION_LINE_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception)\b")
+
+
 def _last_nonempty_line(text: str) -> str:
     for line in reversed((text or "").splitlines()):
         stripped = line.strip()
         if stripped:
             return stripped[:200]
     return "exception screen active"
+
+
+def _exception_summary_line(text: str) -> str:
+    """Extract the real Python exception line from a Ren'Py traceback screen dump.
+
+    Ren'Py's emscripten exception screen appends platform/engine/game/timestamp
+    footer lines after the Python traceback, so the last non-empty line is often a
+    timestamp rather than the exception itself.
+    """
+    for line in reversed((text or "").splitlines()):
+        stripped = line.strip()
+        if _EXCEPTION_LINE_RE.match(stripped):
+            return stripped[:200]
+    return _last_nonempty_line(text)
 
 
 def _utc_now_iso() -> str:
@@ -594,8 +609,8 @@ def run_web_build_verification(
                         exc_probe = probe_runtime_exception()
                         if exc_probe.get("onExceptionScreen"):
                             tb_text = exc_probe.get("tracebackText") or ""
-                            report["metrics"]["runtimeException"] = tb_text[:2000] or _last_nonempty_line(tb_text)
-                            report["metrics"]["runtimeExceptionSummary"] = _last_nonempty_line(tb_text)
+                            report["metrics"]["runtimeException"] = (tb_text[-3000:] if tb_text else "") or _exception_summary_line(tb_text)
+                            report["metrics"]["runtimeExceptionSummary"] = _exception_summary_line(tb_text)
                             report["checks"]["boot"] = "failed"
                             report["metrics"]["bootMs"] = int((time.monotonic() - t_boot) * 1000)
                             try:
@@ -603,7 +618,7 @@ def run_web_build_verification(
                                 report["screenshots"].append("exception.png")
                             except Exception:
                                 pass
-                            return _finish("failed", f"Game reached Ren'Py exception screen during boot: {_last_nonempty_line(tb_text)}")
+                            return _finish("failed", f"Game reached Ren'Py exception screen during boot: {_exception_summary_line(tb_text)}")
                         ready = True
                         break
                     try:
@@ -705,7 +720,7 @@ def run_web_build_verification(
                     report["metrics"]["movieSkipReason"] = "expect-video-false"
                 elif not probe_rel:
                     report["checks"]["movieProbe"] = "skipped"
-                    report["metrics"]["movieSkipReason"] = "no-webm-assets"
+                    report["metrics"]["movieSkipReason"] = "no-video-assets"
                 elif report["checks"]["scriptEntry"] != "passed":
                     report["checks"]["movieProbe"] = "not-run"
                 else:
@@ -917,8 +932,8 @@ def run_web_build_verification(
                 late_exc = probe_runtime_exception()
                 if late_exc.get("onExceptionScreen"):
                     tb_text = late_exc.get("tracebackText") or ""
-                    report["metrics"]["runtimeException"] = tb_text[:2000]
-                    report["metrics"]["runtimeExceptionSummary"] = _last_nonempty_line(tb_text)
+                    report["metrics"]["runtimeException"] = tb_text[-3000:]
+                    report["metrics"]["runtimeExceptionSummary"] = _exception_summary_line(tb_text)
                     failed_checks.append("runtimeException")
                 for key in ("boot", "scriptEntry", "menuSmoke"):
                     if report["checks"][key] == "failed":
