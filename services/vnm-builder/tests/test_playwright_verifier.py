@@ -17,9 +17,12 @@ if str(SRC) not in sys.path:
 from playwright_verifier import (
     _is_ignored_console_error,
     _make_static_handler,
+    _save_json,
+    clean_surrogates_value,
     concise_summary,
     count_externalized_videos,
     pick_probe_video,
+    write_crash_report,
 )
 
 
@@ -107,6 +110,34 @@ class ConsoleFilterAndSummaryTests(unittest.TestCase):
         self.assertEqual(s["metrics"]["webgl2Available"], True)
         self.assertEqual(s["metrics"]["saveRoundtripDetail"], detail)
         json.dumps(s)
+
+
+class SurrogateSafetyTests(unittest.TestCase):
+    def test_surrogate_filenames_do_not_break_report_or_db_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "ev" / "report.json"
+            payload = {
+                "status": "failed",
+                "checks": {"boot": "passed"},
+                "metrics": {"saveRoundtripDetail": {"sample": ["slot_\udcd1.save", "ok.save"]}},
+            }
+            _save_json(target, payload)
+            raw = target.read_bytes()
+            raw.decode("utf-8", errors="strict")  # never contains raw surrogate bytes
+            parsed = json.loads(raw.decode("utf-8"))
+            self.assertIn("saveRoundtripDetail", parsed["metrics"])
+
+            cleaned = clean_surrogates_value(payload)
+            summary = concise_summary({**cleaned, "fatalError": None})
+            json.dumps(summary, ensure_ascii=False).encode("utf-8", errors="strict")
+
+    def test_write_crash_report_creates_readable_evidence_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = write_crash_report(Path(tmp), "boom \udcd1 failure", lane="py2-pyapp")
+            self.assertEqual(rep["status"], "error")
+            on_disk = json.loads((Path(tmp) / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["fatalError"], rep["fatalError"])
+            self.assertEqual(on_disk["lane"], "py2-pyapp")
 
 
 class StaticRangeServerTests(unittest.TestCase):

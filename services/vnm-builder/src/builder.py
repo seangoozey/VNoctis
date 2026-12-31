@@ -726,6 +726,11 @@ class RenPyBuilder:
                     callback_extra["playwrightSummary"] = {
                         "status": "error", "fatalError": str(verify_exc)[:400], "checks": {},
                     }
+                    try:
+                        from playwright_verifier import write_crash_report
+                        write_crash_report(ev_dir, str(verify_exc), lane=effective_lane)
+                    except Exception:
+                        pass
                     await _log(f"[vnm-builder] Playwright verifier error (candidate build retained): {verify_exc}")
 
             await self._notify_api_status(

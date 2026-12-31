@@ -254,11 +254,78 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean_string(text: str) -> str:
+    """Strip lone/surrogateescape code points so UTF-8 encode and DB JSON never fail.
+
+    Linux os.listdir decodes non-UTF-8 filename bytes into \\udcXX surrogates; if left
+    in metrics (e.g. sample filenames or probe paths) json.dumps(..., ensure_ascii=False)
+    followed by .encode('utf-8') raises UnicodeEncodeError inside _finish.
+    """
+    if not _SURROGATE_RE.search(text):
+        return text
+    try:
+        return text.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
+
+
+def clean_surrogates_value(value):
+    if isinstance(value, str):
+        return _clean_string(value)
+    if isinstance(value, (list, tuple)):
+        return [clean_surrogates_value(v) for v in value]
+    if isinstance(value, dict):
+        return {(clean_surrogates_value(k) if isinstance(k, str) else k): clean_surrogates_value(v)
+                for k, v in value.items()}
+    return value
+
+
+def _normalize_evidence_permissions(ev_dir: Path) -> None:
+    try:
+        from build_storage import ensure_shared_dir, make_shared_with_api
+        make_shared_with_api(ev_dir)
+        ensure_shared_dir(ev_dir)
+        ensure_shared_dir(ev_dir.parent)
+    except Exception:
+        pass
+
+
 def _save_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    # ensure_ascii=True is an additional guarantee against unencodable characters.
+    tmp.write_text(json.dumps(clean_surrogates_value(payload), indent=2, ensure_ascii=True, default=str),
+                   encoding="utf-8")
     tmp.replace(path)
+
+
+def write_crash_report(evidence_dir: str | Path, message: str, lane: str = "unknown") -> dict:
+    """Persist a minimal evidence report.json when the verifier crashes unexpectedly."""
+    now = _utc_now_iso()
+    ev_dir = Path(evidence_dir)
+    report = {
+        "status": "error",
+        "lane": lane,
+        "checks": {"boot": "not-run", "scriptEntry": "not-run", "videoSupported": "not-run",
+                   "movieProbe": "not-run", "menuSmoke": "not-run"},
+        "metrics": {},
+        "consoleErrors": [],
+        "tracebacks": [str(message)[:1500]],
+        "httpFailures": [],
+        "screenshots": [],
+        "startedAt": now,
+        "finishedAt": now,
+        "durationMs": None,
+        "verifierVersion": VERIFIER_VERSION,
+        "fatalError": str(message)[:600],
+    }
+    report = clean_surrogates_value(report)
+    _save_json(ev_dir / "report.json", report)
+    _normalize_evidence_permissions(ev_dir)
+    return report
 
 
 def concise_summary(report: dict, evidence_rel_dir: str | None = None) -> dict:
@@ -343,17 +410,14 @@ def run_web_build_verification(
         report["fatalError"] = fatal_error
         report["finishedAt"] = _utc_now_iso()
         report["durationMs"] = int((time.monotonic() - t_start) * 1000)
+        cleaned = clean_surrogates_value(report)
+        report.clear()
+        report.update(cleaned)
         _save_json(ev_dir / "report.json", report)
         # Builder runs as root while vnm-api runs non-root: normalize shared
         # permissions on the evidence tree and parent dir so report + screenshots
         # are readable by the API instead of surfacing as false "missing" 404s.
-        try:
-            from build_storage import ensure_shared_dir, make_shared_with_api
-            make_shared_with_api(ev_dir)
-            ensure_shared_dir(ev_dir)
-            ensure_shared_dir(ev_dir.parent)
-        except Exception:
-            pass
+        _normalize_evidence_permissions(ev_dir)
         return report
 
     if not (out_dir / "index.html").is_file():
