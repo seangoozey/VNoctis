@@ -6,7 +6,7 @@ export function parseBoolFlag(value, fallback = false) {
 
 export function py3ModernHostRelease(env = process.env) {
   const raw = String(env.PY3_MODERN_HOST_SDK || '').trim();
-  return /^\d+\.\d+\.\d+$/.test(raw) ? raw : '8.5.2';
+  return /^\d+\.\d+\.\d+$/.test(raw) ? raw : '8.6.2';
 }
 
 export function getWebBuilderFlags(env = process.env) {

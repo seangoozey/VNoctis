@@ -1,6 +1,6 @@
 # Host SDK 8.6.2 parity ledger (`py3-modern` lane)
 
-Status: **analysis complete — do not flip default host yet** (owner go/no-go required after live build soak; default remains `8.5.2`).
+Status: **cutover enabled — `py3-modern` default host is now `8.6.2`** (owner go-ahead 2026-12-30; rollback via `PY3_MODERN_HOST_SDK=8.5.2`).
 
 This ledger is derived from Ren'Py engine source tags `8.5.2.26010301` and
 `8.6.2.26112614` (public `renpy/renpy` GitHub tags) plus the official web runtime
@@ -13,7 +13,9 @@ In plugin mode (`WEB_PLUGIN_REGISTRY=true` and `WEB_TEMPLATE_SHELL_HOOKS=true` �
 these two flags are a matched pair and must always match), the `py3-modern` lane
 pins its build host SDK to:
 
-- default: `8.5.2` (configured default SDK in `/renpy-sdk`, full version `8.5.2.26010301`);
+- default: `8.6.2` (`DEFAULT_PY3_MODERN_HOST_RELEASE` in `lanes.py`, full version `8.6.2.26112614`,
+  staged into managed `.vnm-sdk-versions/8.6.2` via SDK Job; pristine `/renpy-sdk` default SDK
+  is not replaced);
 - override: `PY3_MODERN_HOST_SDK=<major.minor.patch>` (wired to both `vnm-api` and
   `vnm-builder` in `compose.yml`).
 
@@ -30,7 +32,7 @@ How it works end to end:
    for **both** lanes: `py2-pyapp` → `7.6.3` (fixed pyapp runtime), `py3-modern` →
    `lane_host_release('py3-modern')`. Legacy non-plugin mode keeps the existing
    per-game/policy SDK target selection.
-4. **Rollback is one env flip back to `PY3_MODERN_HOST_SDK=8.5.2`** (or removing
+4. **Rollback of host is one env flip to `PY3_MODERN_HOST_SDK=8.5.2`** (or removing
    the line from `.env`) and recreating `vnm-api` + `vnm-builder`. No database
    change, no active web build rebuilt automatically, and any candidate built on
    `8.6.2` keeps its recorded `hostSdkVersion` and lane metadata.
@@ -120,3 +122,47 @@ Required before owner go on flipping the lane default:
    catalogs) and whether to re-derive `modern_startup_scheduler` (optional).
 4. Only then flip `PY3_MODERN_HOST_SDK=8.6.2` in `.env` for a soak window. Rollback
    at any time is `PY3_MODERN_HOST_SDK=8.5.2` and recreating `vnm-api` + `vnm-builder`.
+
+## 6. Host policy and `.rpyc` guards at 8.6.2 cutover (owner-approved policy)
+
+Policy summary (plugin lane mode):
+
+- **Py2 games → `py2-pyapp` lane, pinned host `7.6.3`** (mileage varies by game; preflight
+  flags OS/stdlib risks and Playwright gate verifies boot/menu/video/save).
+- **Py3 games with engine release `<=` pinned `py3-modern` host** (default `8.6.2`) → build
+  on that pinned host SDK and **use their existing `.rpyc`** (no `--compile` flag and no
+  forced deletion of `.rpyc`; mixed `.rpy`+`.rpyc` pairs use Ren'Py's own `RPYC_MAGIC`
+  MD5 source fallback when digests differ).
+- **Py3 games with engine release `>` pinned `py3-modern` host** (e.g. future `8.7.x` on
+  `8.6.2` host) → **refused up front, never built on an older host**:
+  - Preflight (`scan_game_preflight`) returns `buildBlocked: true` with finding
+    `py3-host-below-game-engine` and `riskLevel: "incompatible"`.
+  - API `POST /build/:gameId` returns `409` with `code: "PY3_HOST_BELOW_GAME_ENGINE"`
+    **before** queuing an SDK preparation Job or Build Job.
+  - Builder `build_game` also refuses before SDK selection (`failure_stage="host-sdk-guard"`).
+  - Lifting the cap is explicit: set `PY3_MODERN_HOST_SDK` to a newer compatible release
+    (`major.minor.patch`) and let its SDK Job cache it. Build Options shows the refusal
+    banner and disables Start Build while a game exceeds the selected host.
+- **Non-executing `.rpyc` AST/pickle fingerprint** (`src/rpyc_ast.py`, `checks.rpycAst`):
+  - Inspects loose `game/` `.rpyc`, `.rpa` archive entries, and enabled patch scripts via
+    `pickletools.genops` stack modeling (never imports game classes or executes code).
+    Bounded zlib decompression, strided sample of up to 500 scripts and a 3M-opcode budget;
+    `maxProtocol` read O(1) from each slot's `PROTO` header.
+  - Reports `compiledOnlyCount` (`.rpyc` without sibling `.rpy`/`._ren.py`),
+    `pyExprArgLengths`, `pyValues` (`py` values seen, e.g. `2`, `3`, and `130`/`131` from
+    Ren'Py 8.6's `PY_STRICT = 0x80` bitflag), `maxProtocol`, and `hostCompatible` against
+    the scanned host's `PyExpr_new` / Python pickle rules.
+  - When `.rpyc` AST/protocol is incompatible with the build host (e.g. `py=131` on `8.5.2`,
+    or pickle protocol 5 on Python 2 host `7.6.3`): preflight sets `buildBlocked: true` and
+    finding `rpyc-ast-host-incompatible`; API refuses `409` with code
+    `RPYC_HOST_INCOMPATIBLE` only when that cached report is fresh for the selected lane and
+    host (stale reports never block); and builder runs `scan_game_tree_rpyc` on the fully
+    unpacked/patched overlay `game/` right before `web_build` and raises before `web_build`
+    starts if incompatible (`failure_stage="host-sdk-guard"`).
+- Build Options Web preflight panel shows the `.rpyc` summary line (`py` values, protocol,
+  compiled-only count); Start Build disables with an inline banner when a fresh preflight
+  report or engine check blocks the selected host.
+- On `8.6.2` host, `modern_startup_scheduler` and `lazy_saves` still cleanly skip
+  (`host-fingerprint-mismatch`), so builds use standard startup and full-hydration saves
+  until re-pinned; `modern_shell`, `progressive_policy`, `save_metadata`, and
+  `modern_offline_manifest` apply as verified in §2 and §4.

@@ -222,9 +222,9 @@ test('plugin lane preflight compares staleness to lane host SDK and honors ?lane
   // Same report is stale if admin selects py3-modern lane override in Build Options.
   const modernView = await send('GET', `${base}?lane=py3-modern`);
   assert.equal(modernView.json().staleTarget, true);
-  assert.equal(modernView.json().currentScanTargetRelease, '8.5.2');
+  assert.equal(modernView.json().currentScanTargetRelease, '8.6.2');
 
-  reportToReturn = { riskLevel: 'low', targetRelease: '8.5.2', buildLane: 'py3-modern', findings: [] };
+  reportToReturn = { riskLevel: 'low', targetRelease: '8.6.2', buildLane: 'py3-modern', findings: [] };
   const scannedModern = await send('POST', base, { lane: 'py3-modern' });
   assert.equal(lastBody.lane, 'py3-modern');
   assert.equal(scannedModern.json().staleTarget, false);

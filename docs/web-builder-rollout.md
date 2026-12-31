@@ -16,7 +16,7 @@ promotions. Feature flags default to `false` (legacy v1.3 behavior).
 - **Pinned lane hosts in plugin mode:**
   - `py2-pyapp` always compiles with pinned host SDK `7.6.3` (pyapp runtime, Python 2.7,
     online play only, `offlineSupported: false`, default save domain `py2`).
-  - `py3-modern` compiles with pinned lane host `8.5.2` by default (`PY3_MODERN_HOST_SDK`
+  - `py3-modern` compiles with pinned lane host `8.6.2` by default (`PY3_MODERN_HOST_SDK`
     can override; **not** the game's target dropdown). Production saves use the
     legacy `default` save domain once promoted; candidate test builds always use
     isolated `cand-<12hex>` sandbox domains so test saves never touch production saves.
@@ -49,7 +49,7 @@ WEB_TEMPLATE_SHELL_HOOKS=false
 WEB_LANE_ROUTING=false
 WEB_PLAYWRIGHT_GATE=false
 WEB_AUTO_PROMOTE_REQUIRES_PASS=true
-PY3_MODERN_HOST_SDK=8.5.2
+PY3_MODERN_HOST_SDK=8.6.2
 ```
 
 Recreate `vnm-api` and `vnm-builder`. Builder startup restores/uses legacy SDK
@@ -59,7 +59,7 @@ when `WEB_TEMPLATE_SHELL_HOOKS=false`. No existing promoted builds are rebuilt.
 ### Step A — Plugin registry + staged shell + Playwright evidence soak
 
 Turn on registry and template shell hooks **together**. Keep lane routing off for
-the first soak so all new builds run `py3-modern` (host `8.5.2`), and initially set
+the first soak so all new builds run `py3-modern` (host `8.6.2`), and initially set
 `WEB_AUTO_PROMOTE_REQUIRES_PASS=false` if you want Playwright to record verdicts on
 candidate cards while still auto-promoting build-passed candidates during the soak:
 
@@ -69,7 +69,7 @@ WEB_TEMPLATE_SHELL_HOOKS=true
 WEB_LANE_ROUTING=false
 WEB_PLAYWRIGHT_GATE=true
 WEB_AUTO_PROMOTE_REQUIRES_PASS=false   # soak only: observe Playwright verdicts vs manual play
-PY3_MODERN_HOST_SDK=8.5.2
+PY3_MODERN_HOST_SDK=8.6.2
 ```
 
 After inspecting several games' Playwright badges/metrics on candidate cards and
@@ -95,7 +95,7 @@ WEB_AUTO_PROMOTE_REQUIRES_PASS=true
 Effect: games whose bundled engine version is `< 8.0` default to `py2-pyapp`
 (host `7.6.3`, Python 2.7 native semantics, online play + server save-sync in
 isolated `py2` domain once promoted); games `>= 8.0` or unknown engine version
-default to `py3-modern` (host `8.5.2`). Explicit admin lane override in Build
+default to `py3-modern` (host `8.6.2`). Explicit admin lane override in Build
 Options always wins, and its lane/host SDK are recorded on the candidate at queue time.
 
 Already-promoted production builds are **not** rebuilt on flag changes. Rebuild
@@ -111,7 +111,7 @@ specific games from Manager → Build Options when you choose.
 
 ## 2. SDK cache and disk hygiene during rollout
 
-- Required host SDKs (`8.5.2`, `7.6.3`, or `PY3_MODERN_HOST_SDK` value) live under the
+- Required host SDKs (`8.6.2` for `py3-modern` by default, `7.6.3` for `py2-pyapp`, or `PY3_MODERN_HOST_SDK` value) live under the
   managed `.vnm-sdk-versions/<release>` cache on the SDK volume, separate from
   `/renpy-sdk` (`8.5.2` image/default SDK). Admin Dashboard → SDK section lists cached
   releases and sizes; removing a cached SDK is admin-only and protected for active
@@ -185,7 +185,7 @@ rewrites by rule ID, plugin applied/skipped IDs and reasons.
 docker compose exec \
   -e WEB_PLUGIN_REGISTRY=true -e WEB_TEMPLATE_SHELL_HOOKS=true \
   -e WEB_LANE_ROUTING=true -e WEB_PLAYWRIGHT_GATE=true \
-  -e PY3_MODERN_HOST_SDK=8.5.2 \
+  -e PY3_MODERN_HOST_SDK=8.6.2 \
   vnm-builder python /app/src/catalog_matrix.py \
   --manifest /tmp/catalog-samples/samples.json \
   --out /tmp/catalog-samples/report-build-852 --build
@@ -208,12 +208,13 @@ How `--build` isolation works:
 - By default deletes each isolated build output directory after collecting its
   metrics (pass `--keep-builds` and `--work-dir /path/to/persist` to retain them for
   manual debugging). Required host SDKs must be present/cached (in container, `/renpy-sdk`
-  `8.5.2` is present; for `py2-pyapp` pre-cache `7.6.3` via the Dashboard SDK section
+  default SDK is present; pre-cache lane host `8.6.2` and/or `py2-pyapp` `7.6.3` via the Dashboard SDK section
   first — matrix script does not itself run the API's SDK job queue).
 
-For 8.6.2 parity soak specifically (see `docs/web-builder-862-parity.md`), run the
-same build matrix with `PY3_MODERN_HOST_SDK=8.6.2` after the SDK is cached, compare
-against the `8.5.2` baseline, and only then decide on a default host flip.
+`py3-modern` default host is `8.6.2` (see `docs/web-builder-862-parity.md` §6). Preflight and
+`POST /build` refuse Py3 games whose engine release exceeds the pinned host and `.rpyc`
+games whose `PyExpr`/protocol schema the host cannot unpickle. To roll back host only,
+set `PY3_MODERN_HOST_SDK=8.5.2` and recreate `vnm-api` and `vnm-builder`.
 
 ## 4. Rollback below the database migration (full release rollback)
 

@@ -24,7 +24,7 @@ export function resolveLaneScanTarget(flags, gameVersion, expectedLane = null) {
   return {
     laneMode: true,
     lane,
-    hostRelease: lane === 'py2-pyapp' ? '7.6.3' : (flags.py3ModernHostSdk || '8.5.2'),
+    hostRelease: lane === 'py2-pyapp' ? '7.6.3' : (flags.py3ModernHostSdk || '8.6.2'),
   };
 }
 
@@ -93,6 +93,26 @@ export async function preflightPayload(app, game, expectedLane = null) {
 
 export function builderPreflightUrl(pathname) {
   return `${builderUrl()}${pathname}`;
+}
+
+function releaseTriple(value) {
+  const match = /^\s*(\d+)\.(\d+)\.(\d+)/.exec(String(value || ''));
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+/**
+ * True when a py3-modern game engine release is newer than the pinned build host
+ * (e.g. engine 8.7.1 vs host 8.6.2). Unknown versions return false; the .rpyc
+ * fingerprint guard still protects unknown-version games.
+ */
+export function py3HostBlocksGame(gameVersion, hostRelease) {
+  const game = releaseTriple(gameVersion);
+  const host = releaseTriple(hostRelease);
+  if (!game || !host) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (game[i] !== host[i]) return game[i] > host[i];
+  }
+  return false;
 }
 
 export function summarizeMonkeypatchScreenFromJson(webPreflightJson) {

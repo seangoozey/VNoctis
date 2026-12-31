@@ -58,7 +58,7 @@ test('lane routing preview and promoteOnPass defaults follow locked policy', () 
   assert.equal(laneDefaultForEngineVersion('8.4.0.999', true), 'py3-modern');
   assert.equal(laneDefaultForEngineVersion('7.4.6', false), 'py3-modern');
   assert.equal(laneHostRelease('py2-pyapp'), '7.6.3');
-  assert.equal(laneHostRelease('py3-modern'), '8.5.2');
+  assert.equal(laneHostRelease('py3-modern'), '8.6.2');
   assert.equal(laneHostRelease('py3-modern', '8.6.2'), '8.6.2');
   assert.equal(laneHostRelease('py2-pyapp', '8.6.2'), '7.6.3');
   assert.equal(laneBadgeInfo('py2-pyapp').label, 'Py2 Native Runtime');

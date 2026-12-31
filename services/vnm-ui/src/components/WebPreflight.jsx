@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '' }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', onReportChange = null }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -74,6 +74,10 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
     }
   }
 
+  useEffect(() => {
+    if (onReportChange) onReportChange(data);
+  }, [data, onReportChange]);
+
   const report = data?.report;
   const lint = data?.lint;
   const badge = riskBadge(report?.riskLevel);
@@ -117,6 +121,13 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
             ))}
           </ul>
           <p className="text-[11px] text-gray-400">{preflightSummaryLine(report)}</p>
+          {report.checks?.rpycAst?.rpycCount > 0 && (
+            <p className="text-[11px] text-gray-500" data-testid="preflight-rpyc-ast-line">
+              .rpyc files: {report.checks.rpycAst.rpycCount.toLocaleString()} ({Number(report.checks.rpycAst.compiledOnlyCount || 0).toLocaleString()} without .rpy source)
+              {' · '}PyExpr py values: {Object.keys(report.checks.rpycAst.pyValues || {}).join(', ') || '—'}
+              {' · '}pickle protocol {report.checks.rpycAst.maxProtocol || 0}
+            </p>
+          )}
           {report.checks?.video?.count > 0 && (
             <p className="text-[11px] text-gray-500">
               Videos total {formatBytes(report.checks.video.videoBytes)}

@@ -40,7 +40,7 @@ class LaneConfigTests(unittest.TestCase):
         self.assertFalse(LANES["py2-pyapp"].offline_supported)
         self.assertEqual(LANES["py2-pyapp"].save_domain, "py2")
         self.assertEqual(LANES["py2-pyapp"].base_shell_plugin, "pyapp_shell")
-        self.assertEqual(LANES["py3-modern"].pinned_host_release, "8.5.2")
+        self.assertEqual(LANES["py3-modern"].pinned_host_release, "8.6.2")
         self.assertTrue(LANES["py3-modern"].offline_supported)
         self.assertEqual(LANES["py3-modern"].save_domain, "default")
 

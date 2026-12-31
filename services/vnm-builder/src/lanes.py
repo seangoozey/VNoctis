@@ -19,7 +19,7 @@ class LaneConfig:
 LANES: dict[str, LaneConfig] = {
     "py3-modern": LaneConfig(
         id="py3-modern",
-        pinned_host_release="8.5.2",
+        pinned_host_release="8.6.2",
         base_shell_plugin="modern_shell",
         offline_supported=True,
         save_domain="default",
@@ -34,7 +34,7 @@ LANES: dict[str, LaneConfig] = {
 }
 
 
-DEFAULT_PY3_MODERN_HOST_RELEASE = "8.5.2"
+DEFAULT_PY3_MODERN_HOST_RELEASE = "8.6.2"
 PY3_MODERN_HOST_ENV = "PY3_MODERN_HOST_SDK"
 _RELEASE_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -55,7 +55,7 @@ def py3_modern_host_release(environ: dict | None = None) -> str:
         return DEFAULT_PY3_MODERN_HOST_RELEASE
     if not _RELEASE_RE.match(raw):
         raise ValueError(
-            f"{PY3_MODERN_HOST_ENV} must be an exact major.minor.patch release (e.g. 8.5.2), got {raw!r}"
+            f"{PY3_MODERN_HOST_ENV} must be an exact major.minor.patch release (e.g. 8.6.2), got {raw!r}"
         )
     return raw
 

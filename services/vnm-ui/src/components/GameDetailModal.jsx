@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import CompressionOptions from './CompressionOptions';
 import GameSdkStatus from './GameSdkStatus';
-import { laneDefaultForEngineVersion, laneHostRelease, laneBadgeInfo, defaultPromoteOnPass, monkeypatchBlocksAuto, failedBuildRouteLabel } from '../lib/lanes';
+import { laneDefaultForEngineVersion, laneHostRelease, laneBadgeInfo, defaultPromoteOnPass, monkeypatchBlocksAuto, failedBuildRouteLabel, isGameNewerThanHost } from '../lib/lanes';
 import WebPreflight from './WebPreflight';
 import ScreenshotLightbox from './ScreenshotLightbox';
 import MetadataEditModal from './MetadataEditModal';
@@ -73,6 +73,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [showBuildOptions, setShowBuildOptions] = useState(false);
   const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, slot: 'auto', usePatches: true, ready: false });
   const [lanePreviewSdk, setLanePreviewSdk] = useState(null);
+  const [buildPreflightData, setBuildPreflightData] = useState(null);
   const [laneOverride, setLaneOverride] = useState('');
   const [promoteOnPassDraft, setPromoteOnPassDraft] = useState(true);
   const [promoteOnPassTouched, setPromoteOnPassTouched] = useState(false);
@@ -282,6 +283,30 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const handleCompressionChange = useCallback((opts) => {
     setBuildOptions(previous => ({ ...previous, ...opts }));
   }, []);
+
+  const buildLaneFlags = lanePreviewSdk?.lanePreview?.flags || null;
+  const buildLaneRoutingOn = Boolean(buildLaneFlags?.laneRouting && buildLaneFlags?.pluginRegistry);
+  const buildDefaultLane = laneDefaultForEngineVersion(lanePreviewSdk?.gameVersion, buildLaneRoutingOn);
+  const buildEffectiveLane = laneOverride || buildDefaultLane;
+  const buildPy3HostConfigured = lanePreviewSdk?.lanePreview?.lanes?.['py3-modern']?.hostRelease
+    || buildLaneFlags?.py3ModernHostSdk || null;
+  const buildEffectiveHost = laneHostRelease(buildEffectiveLane, buildPy3HostConfigured);
+  const hostTooOldForBuild = buildEffectiveLane === 'py3-modern'
+    && isGameNewerThanHost(lanePreviewSdk?.gameVersion, buildEffectiveHost);
+  const buildPfReport = buildPreflightData?.report || null;
+  const buildPfMatchesHost = !buildPfReport?.targetRelease || buildPfReport.targetRelease === buildEffectiveHost;
+  const preflightBlocksForBuild = Boolean(
+    buildPfReport?.buildBlocked && buildPfMatchesHost && !buildPreflightData?.staleTarget
+  );
+  const startBuildBlockedByHost = hostTooOldForBuild || preflightBlocksForBuild;
+  const hostBlockMessages = [...new Set([
+    ...(hostTooOldForBuild
+      ? [`Game engine Ren'Py ${lanePreviewSdk?.gameVersion} is newer than the pinned py3-modern build host SDK ${buildEffectiveHost}. Set PY3_MODERN_HOST_SDK to a compatible newer release (and cache that SDK) before building.`]
+      : []),
+    ...(preflightBlocksForBuild && Array.isArray(buildPfReport?.buildBlockReasons)
+      ? buildPfReport.buildBlockReasons.filter(r => typeof r === 'string')
+      : []),
+  ])];
 
   const handleConfirmBuild = useCallback(async () => {
     if (buildTriggered || buildSubmittingRef.current) return;
@@ -1083,7 +1108,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 Active web build: {hasPresentWebArtifact(game) ? `present (${game.builtSdkTarget || (game.activeWebHostSdkVersion ? `${game.activeWebHostSdkVersion} host` : 'SDK unknown')})` : `not present (${game?.webArtifactState || 'none'})`}. Candidate builds are promoted reversibly from Build Status.
               </p>
             </div>
-            <WebPreflight gameId={gameId} pluginMode={Boolean(lanePreviewSdk?.lanePreview?.flags?.pluginRegistry)} laneOverride={laneOverride} />
+            <WebPreflight gameId={gameId} pluginMode={Boolean(lanePreviewSdk?.lanePreview?.flags?.pluginRegistry)} laneOverride={laneOverride} onReportChange={setBuildPreflightData} />
             {(() => {
               const laneFlags = lanePreviewSdk?.lanePreview?.flags || null;
               const laneRoutingOn = Boolean(laneFlags?.laneRouting && laneFlags?.pluginRegistry);
@@ -1118,6 +1143,12 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   {effectiveLane === 'py3-modern' && laneRoutingOn && (
                     <p className="m-0 text-indigo-700 dark:text-indigo-300">Modern lane notes: compiles against pinned lane host SDK {effectiveHostRelease} with compatibility profile (not the game target dropdown); saves use the default production save domain once promoted.</p>
                   )}
+                  {hostBlockMessages.length > 0 && (
+                    <div role="alert" className="m-0 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-xs text-red-700 dark:text-red-300 space-y-1" data-testid="build-host-block-banner">
+                      <p className="m-0 font-semibold">Build refused for this host SDK — Start Build disabled</p>
+                      {hostBlockMessages.map((msg, idx) => <p key={idx} className="m-0">{msg}</p>)}
+                    </div>
+                  )}
                   {laneFlags?.pluginRegistry && (
                     <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">Lane builds pin their lane host SDK, so the per-game target SDK dropdown is hidden here. Manage cached SDKs in Admin Dashboard → SDK section.</p>
                   )}
@@ -1140,7 +1171,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                         className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
                       >
                         <option value="">{laneRoutingOn ? 'Auto (lane default from engine version)' : 'Auto (py3-modern — lane routing off)'}</option>
-                        <option value="py3-modern">Modern Py3 (py3-modern — host SDK {py3HostConfigured || '8.5.2'})</option>
+                        <option value="py3-modern">Modern Py3 (py3-modern — host SDK {py3HostConfigured || '8.6.2'})</option>
                         <option value="py2-pyapp">Py2 Native Runtime (py2-pyapp — pinned host SDK 7.6.3)</option>
                       </select>
                       {pwGateOn && (
@@ -1200,7 +1231,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
               </button>
               <button
                 onClick={handleConfirmBuild}
-                disabled={!buildOptions.ready || buildSubmitting || buildTriggered}
+                disabled={!buildOptions.ready || buildSubmitting || buildTriggered || startBuildBlockedByHost}
                 data-testid="start-build-button"
                 className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-semibold transition-colors disabled:opacity-50"
               >

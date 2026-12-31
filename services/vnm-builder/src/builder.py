@@ -391,10 +391,17 @@ class RenPyBuilder:
                 raise RuntimeError("py2-pyapp lane requires WEB_PLUGIN_REGISTRY=true")
             lane_cfg = LANES[effective_lane]
             offline_supported = lane_cfg.offline_supported
+            if plugin_mode and host_release_pin:
+                from rpyc_ast import game_engine_too_new_reason
+                engine_block_reason = game_engine_too_new_reason(game_version, host_release_pin, effective_lane)
+                if engine_block_reason:
+                    failure_stage = "host-sdk-guard"
+                    await _log(f"[vnm-builder] Build refused before SDK selection: {engine_block_reason}")
+                    raise RuntimeError(engine_block_reason)
 
             # Select the SDK prepared by the API's dedicated SDK job. In plugin lane
             # mode both lanes pin their lane host SDK (py2-pyapp -> 7.6.3, py3-modern ->
-            # 8.5.2 by default or PY3_MODERN_HOST_SDK); legacy mode keeps sdk_target.
+            # 8.6.2 by default or PY3_MODERN_HOST_SDK); legacy mode keeps sdk_target.
             await self._notify_api_status(job_id, "building", stage="selecting-sdk")
             select_target = host_release_pin if plugin_mode else sdk_target
             sdk_path, sdk_version = await self._select_sdk(game_path, _log, select_target)
@@ -574,6 +581,20 @@ class RenPyBuilder:
                     "sourceProfile": source_profile,
                     "normalizerSummary": normalizer_summary,
                 })
+
+            # Backstop .rpyc AST/protocol guard on the fully prepared overlay
+            # (unpacked .rpa, patches, and plugin outputs) before web_build runs.
+            if plugin_mode:
+                from rpyc_ast import assert_host_can_load_rpyc, scan_game_tree_rpyc
+                rpyc_guard_summary = await owned_file_work(
+                    scan_game_tree_rpyc, Path(build_source) / "game", sdk_version, effective_lane,
+                )
+                try:
+                    assert_host_can_load_rpyc(rpyc_guard_summary, game_version, sdk_version, effective_lane)
+                except RuntimeError as guard_exc:
+                    failure_stage = "host-sdk-guard"
+                    await _log(f"[vnm-builder] Build refused by .rpyc host guard before web_build: {guard_exc}")
+                    raise
 
             # ── web_build via launcher ───────────────────────
             await _log("[vnm-builder] Building web distribution via web_build...")

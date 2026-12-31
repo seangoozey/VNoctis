@@ -60,12 +60,12 @@ class LaneScanTargetTests(unittest.TestCase):
                 self.assertEqual(lane_scan_target_override(str(root), "7.4.11"), ("7.6.3", "py2-pyapp"))
                 self.assertEqual(
                     lane_scan_target_override(str(root), "7.4.11", explicit_lane="py3-modern"),
-                    ("8.5.2", "py3-modern"),
+                    ("8.6.2", "py3-modern"),
                 )
                 with self.assertRaises(ValueError):
                     lane_scan_target_override(str(root), "7.4.11", explicit_lane="bogus-lane")
             with mock.patch.dict(os.environ, {**PLUGIN_ENV, "WEB_LANE_ROUTING": "false"}):
-                self.assertEqual(lane_scan_target_override(str(root), "7.4.11"), ("8.5.2", "py3-modern"))
+                self.assertEqual(lane_scan_target_override(str(root), "7.4.11"), ("8.6.2", "py3-modern"))
             with mock.patch.dict(os.environ, {"WEB_PLUGIN_REGISTRY": "false", "WEB_TEMPLATE_SHELL_HOOKS": "false"}):
                 self.assertEqual(lane_scan_target_override(str(root), "7.4.11"), ("7.4.11", None))
 
@@ -97,8 +97,8 @@ class LaneScanTargetTests(unittest.TestCase):
 
                 # Explicit lane override scans the overridden lane's host even when lane routing is on.
                 modern = scan_game_preflight(builder, str(root), target_override="7.4.11", lane_override="py3-modern")
-                self.assertEqual(builder.seen_targets[-1], "8.5.2")
-                self.assertEqual(modern["targetRelease"], "8.5.2")
+                self.assertEqual(builder.seen_targets[-1], "8.6.2")
+                self.assertEqual(modern["targetRelease"], "8.6.2")
                 self.assertEqual(modern["buildLane"], "py3-modern")
 
     def test_lint_resolves_lane_host_sdk_before_sdk_cache_lookup(self):

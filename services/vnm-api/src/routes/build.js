@@ -2,7 +2,7 @@ import { gameSdkStatus, prepareGameSdk } from '../services/sdkJobs.js';
 import { validatePatchSnapshot } from '../services/patches.js';
 import { getWebBuilderFlags } from '../services/featureFlags.js';
 import { candidateSandboxDomain } from '../services/buildArtifacts.js';
-import { monkeypatchBlocksAutoPromote } from '../services/preflight.js';
+import { monkeypatchBlocksAutoPromote, py3HostBlocksGame } from '../services/preflight.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -87,15 +87,39 @@ export default async function buildRoutes(fastify) {
     // mode laneHostTarget stays null and the game's SDK target policy applies.
     let effectiveLane = requestedLane || (flags.pluginRegistry ? 'py3-modern' : null);
     let laneHostTarget = effectiveLane === 'py2-pyapp' ? '7.6.3' : (effectiveLane === 'py3-modern' && flags.pluginRegistry ? flags.py3ModernHostSdk : null);
-    if (flags.pluginRegistry && flags.laneRouting && !requestedLane) {
+    let preview = null;
+    if (flags.pluginRegistry) {
       try {
-        const preview = await gameSdkStatus(fastify, game);
+        preview = await gameSdkStatus(fastify, game);
+      } catch { /* prepareGameSdk below surfaces status errors to caller; cached .rpyc check below is local. */ }
+      if (flags.laneRouting && !requestedLane) {
         const major = preview?.gameVersion ? parseInt(String(preview.gameVersion).split('.')[0], 10) : null;
         if (Number.isFinite(major) && major < 8) {
           effectiveLane = 'py2-pyapp';
           laneHostTarget = '7.6.3';
         }
-      } catch { /* prepareGameSdk below surfaces status errors to caller */ }
+      }
+    }
+    // Refuse deterministic host-incompatible builds before queuing SDK download Jobs.
+    if (effectiveLane === 'py3-modern' && laneHostTarget && py3HostBlocksGame(preview?.gameVersion, laneHostTarget)) {
+      return reply.code(409).send({
+        code: 'PY3_HOST_BELOW_GAME_ENGINE',
+        message: `Game engine Ren'Py ${preview.gameVersion} is newer than the pinned py3-modern build host SDK ${laneHostTarget}. Set PY3_MODERN_HOST_SDK to a compatible newer release (and cache that SDK) before building.`,
+      });
+    }
+    let cachedPreflight = null;
+    try { cachedPreflight = game.webPreflightJson ? JSON.parse(game.webPreflightJson) : null; } catch { cachedPreflight = null; }
+    const rpycAst = cachedPreflight?.checks?.rpycAst;
+    if (laneHostTarget && cachedPreflight?.buildBlocked && rpycAst?.hostCompatible === false
+        && cachedPreflight.targetRelease === laneHostTarget
+        && (!cachedPreflight.buildLane || cachedPreflight.buildLane === effectiveLane)) {
+      const reasons = Array.isArray(cachedPreflight.buildBlockReasons)
+        ? cachedPreflight.buildBlockReasons.filter(r => typeof r === 'string' && r.includes('.rpyc'))
+        : [];
+      return reply.code(409).send({
+        code: 'RPYC_HOST_INCOMPATIBLE',
+        message: `Preflight found existing .rpyc scripts incompatible with build host SDK ${laneHostTarget}. ${reasons.join(' ') || 'Rescan preflight or use a compatible build host SDK.'}`,
+      });
     }
     const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId, laneHostTarget);
     const sdkJobId = sdkPreparation.job?.id || null;

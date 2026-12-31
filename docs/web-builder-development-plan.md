@@ -1078,7 +1078,10 @@ deploy/soak runs are owner-executed):**
   On 8.6.2 `select_and_plan`, `modern_startup_scheduler` and `lazy_saves` cleanly
   skip with `host-fingerprint-mismatch` (never half-patch). Main behavioral risk is
   new `Lexer.strict_expression=True` default (load-time expression syntax errors).
-  Default `py3-modern` host remains `8.5.2` pending owner live-build soak and go/no-go.
+  Owner approved `8.6.2` default host cutover (2026-12-30): `py3-modern` default pin is now
+  `8.6.2` (`PY3_MODERN_HOST_SDK` still overrides / rolls back), with preflight + API +
+  builder guards refusing Py3 games whose engine or `.rpyc` AST exceeds the pinned host.
+  See `docs/web-builder-862-parity.md` §6.
 - **Operator runbook & verification:** full staged rollout/rollback procedures,
   manifest format, container commands, and post-`v1.3.0` rollback caveats in
   `docs/web-builder-rollout.md`. Prisma migration SQL contains no `;` in comments.

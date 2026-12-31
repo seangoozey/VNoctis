@@ -24,6 +24,12 @@ from unrpa import UnRPA
 from build_storage import create_source_overlay
 from patches import apply_patches, relative_path
 from progressive import DEFAULT_PROGRESSIVE_RULES, filters_match, parse_progressive_rules
+from rpyc_ast import (
+    MAX_RPYC_FILE_BYTES,
+    collect_rpyc_samples,
+    game_engine_too_new_reason,
+    summarize_rpyc_collection,
+)
 from sdk_manager import release_version
 
 MAX_SCRIPTS = 20_000
@@ -428,6 +434,54 @@ def scan_game_preflight(
         if order[level] > order[risk_level]:
             risk_level = level
 
+    # Non-executing .rpyc AST/pickle fingerprint + deterministic host compatibility.
+    all_rpyc_keys = {p for p in files if _extension(p) == ".rpyc"}
+    raw_rpyc_items: list[tuple[str, bytes]] = []
+    for path in sorted(all_rpyc_keys):
+        size, kind, ref = files[path]
+        if size <= 0 or size > MAX_RPYC_FILE_BYTES:
+            continue
+        raw = None
+        try:
+            if kind == "bytes":
+                raw = ref  # type: ignore[assignment]
+            elif kind == "loose":
+                raw = Path(ref).read_bytes()  # type: ignore[arg-type]
+            else:
+                raw = script_payloads.get(path)
+        except OSError:
+            raw = None
+        if raw is not None and len(raw) <= MAX_RPYC_FILE_BYTES:
+            raw_rpyc_items.append((path, raw))
+    rpyc_samples = collect_rpyc_samples(raw_rpyc_items)
+    rpyc_summary = summarize_rpyc_collection(
+        rpyc_samples, all_rpyc_keys, set(files.keys()), target_release, build_lane,
+    )
+    build_block_reasons: list[str] = []
+    engine_block_reason = game_engine_too_new_reason(game_version, target_release, build_lane)
+    if engine_block_reason:
+        build_block_reasons.append(engine_block_reason)
+        raise_risk("incompatible")
+        findings.append({
+            "level": "incompatible",
+            "code": "py3-host-below-game-engine",
+            "title": "Game engine is newer than the supported py3-modern build host",
+            "detail": engine_block_reason,
+        })
+    if rpyc_summary.get("hostCompatible") is False:
+        rpyc_reason = (
+            f"Existing .rpyc scripts cannot be loaded by build host SDK {target_release}: "
+            + "; ".join(rpyc_summary.get("reasons") or [])
+        )
+        build_block_reasons.append(rpyc_reason)
+        raise_risk("incompatible")
+        findings.append({
+            "level": "incompatible",
+            "code": "rpyc-ast-host-incompatible",
+            "title": f"Existing .rpyc scripts are incompatible with build host SDK {target_release or '—'}",
+            "detail": rpyc_reason,
+        })
+
     if native_plugins:
         risk_level = "incompatible"
         findings.append({
@@ -618,6 +672,8 @@ def scan_game_preflight(
         "legacyWebPackaging": legacy_web_packaging,
         "targetSdkCached": target_sdk_path is not None,
         "riskLevel": risk_level,
+        "buildBlocked": bool(build_block_reasons),
+        "buildBlockReasons": build_block_reasons,
         "findings": findings,
         "counts": {
             "archives": archive_count,
@@ -633,6 +689,7 @@ def scan_game_preflight(
                 "sizeBytes": native_plugin_bytes,
                 "examples": native_plugins[:MAX_ISSUE_EXAMPLES],
             },
+            "rpycAst": rpyc_summary,
             "video": {
                 "count": len(videos),
                 "videoBytes": video_bytes,

@@ -16,9 +16,9 @@ from plugins import discover_plugins, select_and_plan  # noqa: E402
 
 class LaneHostPinningTests(unittest.TestCase):
     def test_py3_host_release_default_override_and_validation(self):
-        self.assertEqual(py3_modern_host_release({}), "8.5.2")
+        self.assertEqual(py3_modern_host_release({}), "8.6.2")
         self.assertEqual(py3_modern_host_release({"PY3_MODERN_HOST_SDK": "8.6.2"}), "8.6.2")
-        self.assertEqual(lane_host_release("py3-modern", {}), "8.5.2")
+        self.assertEqual(lane_host_release("py3-modern", {}), "8.6.2")
         self.assertEqual(lane_host_release("py3-modern", {"PY3_MODERN_HOST_SDK": "8.6.2"}), "8.6.2")
         self.assertEqual(lane_host_release("py2-pyapp", {"PY3_MODERN_HOST_SDK": "8.6.2"}), "7.6.3")
         with self.assertRaises(ValueError):

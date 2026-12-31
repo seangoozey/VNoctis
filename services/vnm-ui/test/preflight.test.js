@@ -49,9 +49,9 @@ test('Build Options dialog shows preflight below SDK status without breaking lay
 
 test('Target-SDK lint section is hidden when plugin registry mode is active', () => {
   const modal = source('src/components/GameDetailModal.jsx');
-  assert.match(modal, /<WebPreflight gameId=\{gameId\} pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\} laneOverride=\{laneOverride\} \/>/);
+  assert.match(modal, /<WebPreflight gameId=\{gameId\} pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\} laneOverride=\{laneOverride\} onReportChange=\{setBuildPreflightData\} \/>/);
   const panel = source('src/components/WebPreflight.jsx');
-  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false, laneOverride = '' \}\)/);
+  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false, laneOverride = '', onReportChange = null \}\)/);
   assert.match(panel, /\{!pluginMode && \(\s*<div className="mt-3 border-t border-white\/10 pt-3" data-testid="target-sdk-lint-section">/);
   assert.match(panel, /Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability\./);
 });

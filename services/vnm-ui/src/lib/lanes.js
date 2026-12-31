@@ -13,7 +13,27 @@ export function laneDefaultForEngineVersion(gameVersion, laneRoutingEnabled = tr
 
 export function laneHostRelease(lane, py3HostOverride = null) {
   if (lane === 'py2-pyapp') return '7.6.3';
-  return py3HostOverride || '8.5.2';
+  return py3HostOverride || '8.6.2';
+}
+
+function releaseTriple(value) {
+  const match = /^\s*(\d+)\.(\d+)\.(\d+)/.exec(String(value || ''));
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+/**
+ * True when a py3-modern game engine release is newer than the selected build
+ * host release (for example 8.7.0 game vs 8.6.2 host). Unknown versions return
+ * false; server preflight/.rpyc guards still apply.
+ */
+export function isGameNewerThanHost(gameVersion, hostRelease) {
+  const game = releaseTriple(gameVersion);
+  const host = releaseTriple(hostRelease);
+  if (!game || !host) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (game[i] !== host[i]) return game[i] > host[i];
+  }
+  return false;
 }
 
 export function laneBadgeInfo(lane) {
