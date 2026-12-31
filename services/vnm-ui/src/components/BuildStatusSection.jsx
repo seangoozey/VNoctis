@@ -112,7 +112,7 @@ function VerificationDetailsBlock({ b, onEvidence, testIdPrefix }) {
       </summary>
       <div className="mt-1.5 space-y-1 text-gray-600 dark:text-gray-300">
         <p className="m-0">Checks: {Object.entries(pw.checks || {}).map(([k, val]) => `${k}=${val}`).join(', ') || '—'}</p>
-        <p className="m-0">Renderer: {pw.metrics?.renderer || '—'} · local save roundtrip: {pw.metrics?.localSaveRoundtrip === true ? 'passed' : pw.metrics?.localSaveRoundtrip === false ? 'failed' : 'not run'}</p>
+        <p className="m-0">Renderer: {pw.metrics?.renderer || '—'} (config.gl2={String(pw.metrics?.configGl2 ?? '—')}, WebGL2={pw.metrics?.webgl2Available == null ? '—' : pw.metrics.webgl2Available ? 'yes' : 'no'}) · save roundtrip: {pw.metrics?.localSaveRoundtrip === true ? 'passed' : pw.metrics?.localSaveRoundtrip === false ? 'failed' : 'not run'}</p>
         {pw.metrics?.runtimeExceptionSummary && <p className="m-0 text-red-600 dark:text-red-300 break-words">Exception screen: {pw.metrics.runtimeExceptionSummary}</p>}
         {pw.metrics?.videoDimensions && <p className="m-0">Video probe: {pw.metrics.videoDimensions[0]}×{pw.metrics.videoDimensions[1]} · advanced {(pw.metrics.videoCurrentTimeDelta || 0).toFixed(2)}s{pw.metrics.probeVideo ? ` (${pw.metrics.probeVideo})` : ''}</p>}
         {pw.metrics?.movieSkipReason && <p className="m-0">Movie probe skipped: {pw.metrics.movieSkipReason}</p>}

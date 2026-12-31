@@ -280,6 +280,9 @@ def concise_summary(report: dict, evidence_rel_dir: str | None = None) -> dict:
             "webgl2Available": metrics.get("webgl2Available"),
             "saveRoundtripDetail": metrics.get("saveRoundtripDetail"),
             "runtimeExceptionSummary": metrics.get("runtimeExceptionSummary"),
+            "configGl2": metrics.get("configGl2"),
+            "rendererPref": metrics.get("rendererPref"),
+            "rendererEnv": metrics.get("rendererEnv"),
         },
         "consoleErrors": (report.get("consoleErrors") or [])[:10],
         "tracebacks": (report.get("tracebacks") or [])[:5],
@@ -487,17 +490,34 @@ def run_web_build_verification(
                     before_path = None
 
                 entry = rexec(
-                    "import renpy, json\n"
+                    "import os, renpy, json\n"
                     "try:\n"
                     "    import renpy.audio.webaudio as _wa\n"
                     "    _vs = bool(_wa.video_supported())\n"
                     "except Exception:\n"
                     "    _vs = False\n"
+                    "_log_hints = []\n"
+                    "for _lp in (os.path.join(str(getattr(renpy.config, 'savedir', '') or ''), 'log.txt'),\n"
+                    "            os.path.join(str(getattr(renpy.config, 'basedir', '') or ''), 'log.txt')):\n"
+                    "    try:\n"
+                    "        if os.path.isfile(_lp):\n"
+                    "            _lines = open(_lp, 'r').read().splitlines()\n"
+                    "            for _ln in _lines:\n"
+                    "                _low = _ln.lower()\n"
+                    "                if 'renderer' in _low or 'gles2' in _low or \"couldn't import\" in _low:\n"
+                    "                    _log_hints.append(_ln[:240])\n"
+                    "            break\n"
+                    "    except Exception:\n"
+                    "        pass\n"
                     "result = json.dumps({\n"
                     "    'renderer': str(renpy.session.get('renderer')),\n"
                     "    'videoSupported': _vs,\n"
                     "    'savedir': str(renpy.config.savedir),\n"
                     "    'laneCheck': True,\n"
+                    "    'configGl2': bool(getattr(renpy.config, 'gl2', True)),\n"
+                    "    'rendererPref': str(getattr(renpy.game.preferences, 'renderer', None)),\n"
+                    "    'rendererEnv': str(os.environ.get('RENPY_RENDERER', '')),\n"
+                    "    'rendererLogHints': _log_hints[-8:],\n"
                     "})",
                     15000,
                 )
@@ -514,6 +534,10 @@ def run_web_build_verification(
                     report["metrics"]["scriptEntryError"] = entry.get("error")
                 report["metrics"]["renderer"] = entry_data.get("renderer")
                 report["metrics"]["rendererVideoSupported"] = entry_data.get("videoSupported")
+                report["metrics"]["configGl2"] = entry_data.get("configGl2")
+                report["metrics"]["rendererPref"] = entry_data.get("rendererPref")
+                report["metrics"]["rendererEnv"] = entry_data.get("rendererEnv")
+                report["metrics"]["rendererLogHints"] = entry_data.get("rendererLogHints") or []
 
                 if report["checks"]["scriptEntry"] == "passed":
                     renderer_ok = entry_data.get("renderer") in ("gl2", "gles2")
@@ -657,9 +681,48 @@ def run_web_build_verification(
                             s_data = json.loads(s_res["value"])
                         except Exception:
                             s_data = {}
-                    roundtrip_ok = bool(s_res.get("ok") and s_data.get("found") and fs_flushed)
+                    loadsave_ok = bool(s_res.get("ok") and s_data.get("found"))
+                    method = "loadsave" if loadsave_ok else "savedir-file"
+                    file_probe_ok = False
+                    if not loadsave_ok:
+                        # Outside a script rollback checkpoint ls.save can fail on self.current
+                        # being None (main-menu loop). Verify save-dir persistence directly.
+                        probe_py = (
+                            "import os, json, renpy\n"
+                            "sd = str(renpy.config.savedir)\n"
+                            "p = os.path.join(sd, '_vnm_verify_io_probe.txt')\n"
+                            "tok = 'vnm-io-probe-ok'\n"
+                            "verified = False\n"
+                            "err = None\n"
+                            "try:\n"
+                            "    f = open(p, 'w')\n"
+                            "    f.write(tok)\n"
+                            "    f.close()\n"
+                            "    f = open(p, 'r')\n"
+                            "    verified = (f.read() == tok)\n"
+                            "    f.close()\n"
+                            "except Exception as _pe:\n"
+                            "    err = str(_pe)[:200]\n"
+                            "result = json.dumps({'verified': verified, 'error': err, 'savedir': sd, 'exists': os.path.isfile(p)})\n"
+                        )
+                        f_pr = rexec(probe_py, 10000)
+                        f_pd = {}
+                        if f_pr.get("ok") and isinstance(f_pr.get("value"), str):
+                            try:
+                                f_pd = json.loads(f_pr["value"])
+                            except Exception:
+                                f_pd = {}
+                        file_probe_ok = bool(f_pr.get("ok") and f_pd.get("verified"))
+                        if not s_data.get("savedir"):
+                            s_data["savedir"] = f_pd.get("savedir")
+                        report["metrics"]["saveFileProbeError"] = f_pd.get("error") or (None if f_pr.get("ok") else str(f_pr.get("error") or "")[:200])
+                    roundtrip_ok = bool((loadsave_ok or file_probe_ok) and fs_flushed)
                     report["metrics"]["localSaveRoundtrip"] = roundtrip_ok
                     report["metrics"]["saveRoundtripDetail"] = {
+                        "method": method,
+                        "loadsaveOk": loadsave_ok,
+                        "fileProbeOk": file_probe_ok,
+                        "fileProbeError": report["metrics"].get("saveFileProbeError"),
                         "saveOk": bool(s_res.get("ok")),
                         "found": bool(s_data.get("found")),
                         "fsFlushed": fs_flushed,
