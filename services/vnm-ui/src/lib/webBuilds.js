@@ -41,6 +41,24 @@ export function candidateActionState(c = {}) {
 }
 
 /**
+ * Format the game-patch (patch-store) status for display above the plugins list.
+ * Returns { state: 'patched'|'unpatched'|'unknown', text: string }.
+ */
+export function formatPatchSummary(patches) {
+  if (patches && patches.patched === true) {
+    const count = Number.isFinite(Number(patches.count)) ? Number(patches.count) : (Array.isArray(patches.names) ? patches.names.length : 0);
+    const names = Array.isArray(patches.names) ? patches.names.filter(n => typeof n === 'string' && n) : [];
+    const extra = count > names.length ? ` (+${count - names.length} more)` : '';
+    const namesText = names.length ? `: ${names.join(', ')}${extra}` : '';
+    return { state: 'patched', text: `Patched — ${count} patch${count === 1 ? '' : 'es'} applied${namesText}` };
+  }
+  if (patches && patches.patched === false) {
+    return { state: 'unpatched', text: 'Not patched (no game patches applied to this build)' };
+  }
+  return { state: 'unknown', text: 'Not recorded (older build)' };
+}
+
+/**
  * Normalize the active web build plus retained candidate/previous builds into
  * one ordered list for Build Status: active first, then other builds.
  */
@@ -72,6 +90,7 @@ export function collectWebBuilds(game) {
       playwrightStatus: game.activeWebPlaywrightStatus || 'not-run',
       playwrightSummary: game.activeWebPlaywrightSummary || null,
       pluginSummary: Array.isArray(game.activeWebPluginSummary) ? game.activeWebPluginSummary : null,
+      patches: game.activeWebPatches || null,
       normalizerSummary: game.activeWebNormalizerSummary || null,
       videoExternalizedCount: game.activeWebVideoExternalizedCount != null ? Number(game.activeWebVideoExternalizedCount) : null,
       evidenceCandidateId: game.activeWebEvidenceCandidateId || null,
@@ -106,6 +125,7 @@ export function collectWebBuilds(game) {
       failureSummary: c.failureSummary || null,
       normalizerSummary: c.normalizerSummary || null,
       pluginSummary: Array.isArray(c.pluginSummary) ? c.pluginSummary : null,
+      patches: c.patches || null,
       videoExternalizedCount: c.videoExternalizedCount != null ? Number(c.videoExternalizedCount) : null,
       offlineSupported: c.offlineSupported == null ? null : Boolean(c.offlineSupported),
       saveDomain: c.saveDomain || null,

@@ -103,6 +103,25 @@ function safeJson(value) {
   try { return JSON.parse(String(value)); } catch { return null; }
 }
 
+/**
+ * Summarize game (patch-store) patches applied to a build from its workJob.input
+ * snapshot. Returns null when the input snapshot is unavailable.
+ */
+export function patchSummaryFromWorkInput(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  if (input.patches === undefined && input.usePatches === undefined) return null;
+  const usePatches = input.usePatches !== false;
+  const list = Array.isArray(input.patches) ? input.patches : [];
+  const names = list.map(p => (typeof p?.name === 'string' && p.name) ? p.name : '').filter(Boolean);
+  const patched = Boolean(usePatches && list.length > 0);
+  return {
+    patched,
+    count: patched ? list.length : 0,
+    names: patched ? names.slice(0, 20) : [],
+    revision: typeof input.patchRevision === 'number' ? input.patchRevision : null,
+  };
+}
+
 export function serializeCandidate(c) {
   if (!c) return null;
   const buildStatus = c.buildStatus || 'succeeded';
@@ -133,6 +152,7 @@ export function serializeCandidate(c) {
     videoExternalizedCount: c.videoExternalizedCount != null ? Number(c.videoExternalizedCount) : null,
     normalizerSummary: safeJson(c.normalizerSummary),
     pluginSummary: safeJson(c.pluginSummary),
+    patches: c.patches || null,
     playwrightStatus: c.playwrightStatus || 'not-run',
     playwrightSummary: safeJson(c.playwrightSummary),
     verifiedAt: c.verifiedAt || null,
@@ -296,8 +316,18 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
   } else if (!oldActiveExisted && !skipFileSwap) {
     await fastify.prisma.webBuildCandidate.delete({ where: { id: candidate.id } }).catch(() => {});
   }
+  let workInput = null;
+  const jobIdForPatches = candidate.jobId || promotedSnapshot.jobId || null;
+  if (jobIdForPatches && typeof fastify.prisma.workJob?.findUnique === 'function') {
+    const work = await fastify.prisma.workJob.findUnique({ where: { id: jobIdForPatches } }).catch(() => null);
+    if (work?.input) {
+      try { workInput = JSON.parse(work.input); } catch { workInput = null; }
+    }
+  }
+  const existingMarker = (await readBuildMarker(activeRoot)) || {};
+  const promotedPatches = patchSummaryFromWorkInput(workInput) || existingMarker.patches || null;
+
   if (!skipFileSwap) {
-    const existingMarker = await readBuildMarker(activeRoot) || {};
     await writeBuildMarker(activeRoot, {
       ...existingMarker,
       gameId: game.id,
@@ -310,6 +340,7 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       offlineSupported: promotedSnapshot.offlineSupported,
       pluginSummary: safeJson(candidate.pluginSummary),
       normalizerSummary: safeJson(candidate.normalizerSummary),
+      patches: promotedPatches,
       playwrightStatus: candidate.playwrightStatus || 'not-run',
       playwrightSummary: safeJson(candidate.playwrightSummary),
       videoExternalizedCount: candidate.videoExternalizedCount != null ? Number(candidate.videoExternalizedCount) : null,
@@ -317,14 +348,8 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
   }
 
   let builtPatchRevision = game.builtPatchRevision ?? 0;
-  if (candidate.jobId && typeof fastify.prisma.workJob?.findUnique === 'function') {
-    const work = await fastify.prisma.workJob.findUnique({ where: { id: candidate.jobId } }).catch(() => null);
-    if (work?.input) {
-      try {
-        const wi = JSON.parse(work.input);
-        builtPatchRevision = wi.usePatches === false ? -1 : (typeof wi.patchRevision === 'number' ? wi.patchRevision : builtPatchRevision);
-      } catch { /* keep previous */ }
-    }
+  if (workInput && typeof workInput === 'object') {
+    builtPatchRevision = workInput.usePatches === false ? -1 : (typeof workInput.patchRevision === 'number' ? workInput.patchRevision : builtPatchRevision);
   }
 
   const updated = await fastify.prisma.game.update({

@@ -165,3 +165,37 @@ test('Failed build attempts appear in Build History and pre-build warning box', 
   assert.match(modal, /data-testid="build-options-failed-history"/);
   assert.match(modal, /game\.failedBuilds\.slice\(0, 3\)/);
 });
+
+test('patch summary formatting and placement just above the plugins list', async () => {
+  const { formatPatchSummary } = await import('../src/lib/webBuilds.js');
+  assert.deepEqual(formatPatchSummary({ patched: true, count: 2, names: ['A', 'B'] }), {
+    state: 'patched', text: 'Patched — 2 patches applied: A, B',
+  });
+  assert.deepEqual(formatPatchSummary({ patched: true, count: 1, names: ['Only'] }), {
+    state: 'patched', text: 'Patched — 1 patch applied: Only',
+  });
+  assert.equal(formatPatchSummary({ patched: true, count: 4, names: ['A', 'B'] }).text, 'Patched — 4 patches applied: A, B (+2 more)');
+  assert.equal(formatPatchSummary({ patched: false, count: 0 }).state, 'unpatched');
+  assert.equal(formatPatchSummary(null).state, 'unknown');
+
+  const game = {
+    buildStatus: 'built', webArtifactState: 'present', webBuildDirName: 'g',
+    activeWebPatches: { patched: true, count: 1, names: ['ActivePatch'] },
+    candidates: [
+      { id: 'c1', patches: { patched: false, count: 0 } },
+      { id: 'c2' },
+    ],
+  };
+  const list = collectWebBuilds(game);
+  assert.equal(list[0].patches.patched, true);
+  assert.equal(list[1].patches.patched, false);
+  assert.equal(list[2].patches, null);
+
+  const bsec = readFileSync(new URL('../src/components/BuildStatusSection.jsx', import.meta.url), 'utf8');
+  const block = bsec.slice(bsec.indexOf('function PluginSummaryBlock'), bsec.indexOf('function VerificationDetailsBlock'));
+  const patchLineIdx = block.indexOf('data-testid="build-patched-line"');
+  const pluginsLineIdx = block.indexOf('Plugins applied (');
+  assert.ok(patchLineIdx > -1 && pluginsLineIdx > -1 && patchLineIdx < pluginsLineIdx, 'patch line renders above Plugins applied');
+  assert.match(bsec, /<PluginSummaryBlock plugins=\{game\.activeWebPluginSummary\} patches=\{game\.activeWebPatches\} \/>/);
+  assert.match(bsec, /<PluginSummaryBlock plugins=\{b\.pluginSummary\} patches=\{b\.patches\} \/>/);
+});

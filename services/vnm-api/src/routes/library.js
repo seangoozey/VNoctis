@@ -18,7 +18,7 @@ import { activeWebDirName, hasPresentWebArtifact } from '../services/launchMode.
 import {
   activeBuildRoot, activeDirNameForArtifacts, directorySizeBytes, removeWebArtifacts, promoteCandidateBuild,
   serializeCandidate, serializeArtifactEvent, safeWebBuildPath, recordArtifactEvent,
-  writeBuildMarker, webBuildsRoot, candidateSandboxDomain,
+  writeBuildMarker, webBuildsRoot, candidateSandboxDomain, patchSummaryFromWorkInput,
 } from '../services/buildArtifacts.js';
 import { requestCandidateVerification } from '../services/candidateVerification.js';
 import { summarizeMonkeypatchScreenFromJson } from '../services/preflight.js';
@@ -332,12 +332,38 @@ export default async function libraryRoutes(fastify) {
       }
     } catch { activeMarker = null; }
 
+    // Resolve per-build patch summaries from each build's own workJob.input snapshot.
+    const jobIdsForPatches = new Set();
+    if (game.activeBuildJobId) jobIdsForPatches.add(game.activeBuildJobId);
+    for (const list of [candidates, retiredBuilds]) {
+      if (Array.isArray(list)) for (const c of list) if (c?.jobId) jobIdsForPatches.add(c.jobId);
+    }
+    const patchByJobId = new Map();
+    if (jobIdsForPatches.size && typeof fastify.prisma.workJob?.findMany === 'function') {
+      const wjobs = await fastify.prisma.workJob.findMany({ where: { id: { in: [...jobIdsForPatches] } } }).catch(() => []);
+      for (const w of (wjobs || [])) {
+        try {
+          const summary = patchSummaryFromWorkInput(w.input ? JSON.parse(w.input) : null);
+          if (summary) patchByJobId.set(w.id, summary);
+        } catch { /* malformed JSON -> leave unresolved */ }
+      }
+    }
+    if (Array.isArray(candidates)) {
+      candidates = candidates.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null }));
+    }
+    if (Array.isArray(retiredBuilds)) {
+      retiredBuilds = retiredBuilds.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null }));
+    }
+    const activeWebPatches = (game.activeBuildJobId && patchByJobId.get(game.activeBuildJobId))
+      || activeMarker?.patches || (game.builtPatchRevision === -1 ? { patched: false, count: 0, names: [], revision: null } : null);
+
     return {
       ...parseGameJsonFields(game),
       activeWebHostSdkVersion: activeMarker?.hostSdkVersion || null,
       activeWebPlaywrightStatus: activeMarker?.playwrightStatus || null,
       activeWebPlaywrightSummary: activeMarker?.playwrightSummary || null,
       activeWebPluginSummary: activeMarker?.pluginSummary || null,
+      activeWebPatches,
       activeWebNormalizerSummary: activeMarker?.normalizerSummary || null,
       activeWebVideoExternalizedCount: activeMarker?.videoExternalizedCount != null ? Number(activeMarker.videoExternalizedCount) : null,
       activeWebEvidenceCandidateId: activeMarker?.candidateId || null,

@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import { getBuildStatusBadge } from '../lib/utils';
 import { hasPresentWebArtifact } from '../lib/launchMode';
-import { collectWebBuilds, buildStateBadge, playwrightStateBadge, candidateActionState } from '../lib/webBuilds';
+import { collectWebBuilds, buildStateBadge, playwrightStateBadge, candidateActionState, formatPatchSummary } from '../lib/webBuilds';
 import { laneBadgeInfo, monkeypatchBlocksAuto } from '../lib/lanes';
 
 function formatDateTime(value) {
@@ -80,16 +80,26 @@ function ReasonConfirmDialog({ title, message, reason, onReasonChange, confirmLa
   );
 }
 
-function PluginSummaryBlock({ plugins }) {
-  if (!Array.isArray(plugins) || plugins.length === 0) return null;
-  const applied = plugins.filter(p => p?.status === 'applied');
-  const other = plugins.filter(p => p && p.status !== 'applied');
+function PluginSummaryBlock({ plugins, patches }) {
+  const list = Array.isArray(plugins) ? plugins : [];
+  if (list.length === 0 && !patches) return null;
+  const patchInfo = formatPatchSummary(patches);
+  const applied = list.filter(p => p?.status === 'applied');
+  const other = list.filter(p => p && p.status !== 'applied');
   return (
     <div className="w-full text-[11px] text-gray-600 dark:text-gray-300 space-y-1" data-testid="plugin-summary-block">
+      <p className="m-0" data-testid="build-patched-line" data-patched={patchInfo.state}>
+        <span className={`font-medium ${patchInfo.state === 'patched' ? 'text-emerald-700 dark:text-emerald-300' : 'text-gray-700 dark:text-gray-200'}`}>
+          Game patches:
+        </span>{' '}
+        <span className={patchInfo.state === 'unknown' ? 'text-gray-400 dark:text-gray-500' : ''}>{patchInfo.text}</span>
+      </p>
+      {list.length > 0 && (
       <p className="m-0">
         <span className="font-medium text-gray-700 dark:text-gray-200">Plugins applied ({applied.length}):</span>{' '}
         <span className="font-mono break-words">{applied.map(p => p.id).join(', ') || 'none'}</span>
       </p>
+      )}
       {other.length > 0 && (
         <details className="text-gray-500 dark:text-gray-400">
           <summary className="cursor-pointer select-none inline">Skipped / not run ({other.length})</summary>
@@ -580,9 +590,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             {' · duration '}{formatDuration(activeJob.startedAt, activeJob.completedAt)}
           </p>
         )}
-        {artifactPresent && (game?.activeWebPlaywrightSummary || game?.activeWebPluginSummary) && (
+        {artifactPresent && (game?.activeWebPlaywrightSummary || game?.activeWebPluginSummary || game?.activeWebPatches) && (
           <div className="mt-2 w-full space-y-1.5">
-            <PluginSummaryBlock plugins={game.activeWebPluginSummary} />
+            <PluginSummaryBlock plugins={game.activeWebPluginSummary} patches={game.activeWebPatches} />
             {(game.activeWebNormalizerSummary?.totalRewrites != null || game.activeWebVideoExternalizedCount != null) && (
               <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400" data-testid="active-normalizer-video-summary">
                 {game.activeWebNormalizerSummary?.totalRewrites != null ? `Normalizer: ${game.activeWebNormalizerSummary.totalRewrites} rewrites` : ''}
@@ -680,7 +690,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                           {b.failureSummary.stage ? `[${b.failureSummary.stage}] ` : ''}{b.failureSummary.primaryError || ''}
                         </div>
                       )}
-                      <PluginSummaryBlock plugins={b.pluginSummary} />
+                      <PluginSummaryBlock plugins={b.pluginSummary} patches={b.patches} />
                       <VerificationDetailsBlock b={b} onEvidence={() => setEvidenceTarget(b)} testIdPrefix="candidate" />
                       <p className="m-0 text-[11px] font-mono text-gray-400 dark:text-gray-500 break-all">{b.webBuildPath}</p>
                       <BuildMetaEditor
