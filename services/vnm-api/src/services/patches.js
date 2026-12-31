@@ -3,6 +3,20 @@ import { join, posix } from 'node:path';
 
 export const legacyPatchStorage = () => join(process.env.WEB_BUILDS_PATH || '/web-builds', '.vnm-patches');
 export const patchStorage = () => process.env.PATCH_STORAGE_PATH || legacyPatchStorage();
+
+/** Classify a preview upload failure so server storage failures surface as 5xx with clear guidance. */
+export function classifyPatchPreviewError(error) {
+  if (['EACCES', 'EPERM', 'ENOSPC', 'EROFS'].includes(error?.code)) {
+    return {
+      statusCode: 500,
+      message: `Patch storage is not writable by the API container (${error.code} on ${error.path || 'patch storage path'}). Ensure the /patches-store host mount is owned by PUID:PGID and restart vnm-api.`,
+    };
+  }
+  return {
+    statusCode: 400,
+    message: error?.stderr?.trim().slice(-1000) || error?.message || 'Patch preview failed.',
+  };
+}
 const allowed = new Set('rpy rpyc rpym rpymc py png jpg jpeg webp avif gif bmp ico svg ogg opus mp3 wav flac m4a mp4 webm ogv ttf otf woff woff2 json csv xml txt md glsl'.split(' '));
 export const validId = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
 export function packageRoots(files) {
@@ -92,7 +106,7 @@ export async function patchPreview(prisma, game, packageId, root) {
     revision: game.patchRevision, canInstall: nativeProject && files.length > 0 && !files.some(file => file.conflict),
     warnings: [
       ...(!nativeProject ? ['This entry has no native game/ directory. Patches require a rebuildable Ren’Py project.'] : []),
-      'Game and engine compatibility cannot be guaranteed by inspection. Rebuild and test after installation.',
+      'Game and engine compatibility cannot be guaranteed by inspection. Test a patched build after installation.',
       ...(files.some(file => /\.rpym?c$/i.test(file.path)) ? ['Compiled-only scripts depend on their original engine version.'] : []),
       ...(mapping.excluded.some(file => file.reason.startsWith('Unsupported')) ? ['Some files cannot be installed. Review exclusions and the package instructions.'] : []),
     ] };

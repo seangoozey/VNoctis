@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { changePatchSet, patchPreview, patchStorage, validId, cleanPatchDrafts } from '../services/patches.js';
+import { changePatchSet, patchPreview, patchStorage, validId, cleanPatchDrafts, classifyPatchPreviewError } from '../services/patches.js';
 const execute = promisify(execFile);
 const inspector = fileURLToPath(new URL('../services/patch_archive.py', import.meta.url));
 const limit = 256 * 1024 * 1024;
@@ -33,9 +33,9 @@ export default async function patchRoutes(app) {
     const name = basename(upload.filename || '');
     if (!/\.(rpy|zip)$/i.test(name)) { upload.file.resume(); return reply.code(400).send({ message: 'Select a .rpy or .zip patch package.' }); }
     const packageId = randomUUID(), folder = join(patchStorage(), request.patchGame.id, packageId);
-    await mkdir(join(folder, 'files'), { recursive: true });
     const archive = join(folder, 'upload');
     try {
+      await mkdir(join(folder, 'files'), { recursive: true });
       await pipeline(upload.file, createWriteStream(archive, { flags: 'wx' }));
       if (upload.file.truncated) throw new Error('Patch upload exceeds 256 MiB.');
       const { stdout } = await execute(process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'), [inspector, archive, join(folder, 'files'), name], { timeout: 120000, maxBuffer: 8 * 1024 * 1024 });
@@ -44,8 +44,9 @@ export default async function patchRoutes(app) {
       await rm(archive);
       return await patchPreview(app.prisma, request.patchGame, packageId);
     } catch (error) {
-      await rm(folder, { recursive: true, force: true });
-      return reply.code(400).send({ message: error.stderr?.trim().slice(-1000) || error.message });
+      await rm(folder, { recursive: true, force: true }).catch(() => {});
+      const failure = classifyPatchPreviewError(error);
+      return reply.code(failure.statusCode).send({ message: failure.message });
     }
   });
   app.post(base + '/:packageId/preview', async (request, reply) => {
@@ -85,10 +86,15 @@ export default async function patchRoutes(app) {
     if (patch) {
       await changePatchSet(app.prisma, request.patchGame.id, Number(request.query.revision), tx => tx.gamePatch.delete({ where: { id: patch.id } }));
       // Mutations are forbidden while queued/running builds reference this package.
-      await rm(join(patchStorage(), request.patchGame.id, patch.id), { recursive: true, force: true });
+      // Leftover unreferenced files are cleaned up by cleanPatchDrafts after 24h if removal fails.
+      await rm(join(patchStorage(), request.patchGame.id, patch.id), { recursive: true, force: true })
+        .catch(err => request.log.warn({ err }, 'Patch directory cleanup deferred'));
     } else {
       const folder = join(patchStorage(), request.patchGame.id, request.params.packageId);
-      if (!await lstat(join(folder, '.claimed')).catch(() => null)) await rm(folder, { recursive: true, force: true });
+      if (!await lstat(join(folder, '.claimed')).catch(() => null)) {
+        await rm(folder, { recursive: true, force: true })
+          .catch(err => request.log.warn({ err }, 'Draft patch directory cleanup deferred'));
+      }
     }
     return { ok: true };
   });

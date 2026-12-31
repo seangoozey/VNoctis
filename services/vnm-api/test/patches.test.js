@@ -12,7 +12,7 @@ import { ZipFile } from 'yazl';
 import patchRoutes from '../src/routes/patches.js';
 import buildRoutes from '../src/routes/build.js';
 import internalRoutes from '../src/routes/internal.js';
-import { mapPackage, packageRoots } from '../src/services/patches.js';
+import { mapPackage, packageRoots, classifyPatchPreviewError } from '../src/services/patches.js';
 const gameId='a'.repeat(32), admin={'x-role':'admin'};
 async function fixture(t) {
  const root=await mkdtemp(join(tmpdir(),'vnm-patch-')), db=new DatabaseSync(join(root,'test.db'));
@@ -87,4 +87,29 @@ test('build preflight rejects a missing enabled patch file without queuing work'
  assert.equal(await prisma.workJob.count(),0);assert.equal((await prisma.game.findUnique({where:{id:gameId}})).buildStatus,'not_built');
  response=await send('PUT',base,{patches:[{id:preview.packageId,enabled:false}],revision:1,confirmed:true});assert.equal(response.statusCode,200,response.body);
  response=await send('POST',`/api/v1/build/${gameId}`,{compressAssets:false});assert.equal(response.statusCode,202,response.body);const work=await prisma.workJob.findUnique({where:{id:response.json().jobId}});assert.equal(JSON.parse(work.input).patches.length,0);
+});
+
+test('patch storage permission errors classify as 5xx and API entrypoint chowns /patches-store',async t=>{
+ const perm=classifyPatchPreviewError(Object.assign(new Error("EACCES: permission denied, mkdir '/patches-store/abc'"),{code:'EACCES',path:'/patches-store/abc'}));
+ assert.equal(perm.statusCode,500);assert.match(perm.message,/Patch storage is not writable by the API container/);assert.match(perm.message,/PUID:PGID/);
+ const badZip=classifyPatchPreviewError(Object.assign(new Error('Bad zip'),{stderr:'not a zip'}));
+ assert.equal(badZip.statusCode,400);assert.equal(badZip.message,'not a zip');
+
+ const {upload}=await fixture(t);
+ const prev=process.env.PATCH_STORAGE_PATH;
+ const dir=await mkdtemp(join(tmpdir(),'vnm-patch-blocker-'));
+ await writeFile(join(dir,'blocker'),'file-not-dir');
+ process.env.PATCH_STORAGE_PATH=join(dir,'blocker');
+ try {
+   const response=await upload('patch.rpy','init python:\n    value=1');
+   assert.ok(response.statusCode>=400&&response.statusCode<600,'route returns structured HTTP error, not crash');
+   assert.ok(response.json().message);
+ } finally {
+   if(prev===undefined) delete process.env.PATCH_STORAGE_PATH; else process.env.PATCH_STORAGE_PATH=prev;
+   await rm(dir,{recursive:true,force:true});
+ }
+
+ const entry=readFileSync('docker-entrypoint.sh','utf8');
+ assert.match(entry,/mkdir -p [^\n]*\/patches-store/);
+ assert.match(entry,/chown -R "\$PUID:\$PGID"[^\n]*\/patches-store/);
 });
