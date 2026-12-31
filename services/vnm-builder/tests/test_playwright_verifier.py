@@ -194,3 +194,42 @@ class EvidenceSharedPermissionsTests(unittest.TestCase):
             ensure_dirs = [c.args[0] for c in m_ensure.call_args_list]
             self.assertIn(ev_dir, ensure_dirs)
             self.assertIn(ev_dir.parent, ensure_dirs)
+
+
+
+class MovieProbeScriptV4Tests(unittest.TestCase):
+    def test_probe_script_uses_dedicated_channel_and_sync_playback(self):
+        import ast
+        from playwright_verifier import build_movie_probe_script, VERIFIER_VERSION
+
+        self.assertEqual(VERIFIER_VERSION, 4)
+        src = build_movie_probe_script("videos/other/my clip.webm", "_vnm_verify_mv")
+        tree = ast.parse(src)
+        self.assertIsNotNone(tree)
+        # Py2-compatible syntax (py2-pyapp lane runs this script under Python 2.7).
+        for node in ast.walk(tree):
+            self.assertFalse(isinstance(node, ast.JoinedStr), "probe script must not use f-strings")
+        # Py2.6+ supports `except X as e`; verify function wrapper and synchronous playback calls.
+        self.assertIn("def _vnm_probe_mv(_ch, _probe):", src)
+        self.assertIn('register_channel(_ch, renpy.config.movie_mixer', src)
+        self.assertNotIn("debug_sound", src, "must not toggle global debug_sound across background audio thread")
+        self.assertIn("renpy.audio.renpysound.set_video(_c.number, _c.movie, True)", src)
+        self.assertIn("renpy.audio.renpysound.play(_c.number, _loaded, _probe)", src)
+        self.assertIn("renpy.audio.audio.load(_probe)", src)
+        self.assertIn("playTraceback", src)
+        self.assertNotIn("Movie(", src, "probe must not depend on Movie displayable _play wrapper")
+
+    def test_concise_summary_carries_movie_error_and_diag(self):
+        rep = {
+            "status": "failed",
+            "checks": {"movieProbe": "failed"},
+            "metrics": {
+                "probeVideo": "videos/a.webm",
+                "movieError": "example error",
+                "movieProbeDiag": {"remoteType": None, "loadableAudio": True},
+            },
+        }
+        s = concise_summary(rep)
+        self.assertEqual(s["verifierVersion"], 4)
+        self.assertEqual(s["metrics"]["movieError"], "example error")
+        self.assertEqual(s["metrics"]["movieProbeDiag"], {"remoteType": None, "loadableAudio": True})

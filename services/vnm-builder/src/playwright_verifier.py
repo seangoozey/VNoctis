@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 3
+VERIFIER_VERSION = 4
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -55,6 +55,89 @@ def _concurrency_semaphore() -> threading.Semaphore:
             sem = threading.Semaphore(limit)
             _CONCURRENCY_SEMAPHORES[limit] = sem
         return sem
+
+
+def build_movie_probe_script(probe_rel: str, channel_name: str = "_vnm_verify_mv") -> str:
+    """Return Py2/Py3-safe Python to play probe_rel via RenPyWeb's synchronous video audio path.
+
+    Runs inside a real function so locals are immune to py_exec globals/locals split.
+    Drives audio.load + renpysound.set_video + renpysound.play directly inside our own
+    try/except instead of relying on the background Channel.periodic thread (which
+    silently drops exceptions when debug_sound is False, and turning debug_sound True
+    there can abort other channels via the periodic-thread error queue).
+    """
+    ch_json = json.dumps(channel_name)
+    probe_json = json.dumps(probe_rel)
+    return (
+        "import renpy, json\n"
+        "def _vnm_probe_mv(_ch, _probe):\n"
+        "    import traceback\n"
+        "    _diag = {}\n"
+        "    _diag['webaudioCfg'] = bool(getattr(renpy.config, 'webaudio', None))\n"
+        "    _diag['isWebaudio'] = bool(getattr(renpy.audio.renpysound, 'is_webaudio', False))\n"
+        "    _diag['pcmOk'] = bool(getattr(renpy.audio.audio, 'pcm_ok', None))\n"
+        "    _diag['webVideoBase'] = str(getattr(renpy.config, 'web_video_base', None))\n"
+        "    _diag['audioCb'] = repr(getattr(renpy.config, 'audio_filename_callback', None))[:120]\n"
+        "    _rf = getattr(renpy.loader, 'remote_files', {}) or {}\n"
+        "    _ent = _rf.get(_probe)\n"
+        "    if _ent:\n"
+        "        _diag['remoteType'] = str(_ent.get('type'))\n"
+        "        _diag['remoteSize'] = str(_ent.get('size'))\n"
+        "    try:\n"
+        "        _diag['loadablePlain'] = bool(renpy.loader.loadable(_probe))\n"
+        "    except Exception as _loe:\n"
+        "        _diag['loadableError'] = str(_loe)[:120]\n"
+        "    _loaded = None\n"
+        "    try:\n"
+        "        _loaded = renpy.audio.audio.load(_probe)\n"
+        "        _lt = _loaded.__class__.__name__\n"
+        "        _diag['loadType'] = str(_lt)\n"
+        "        if _lt in ('str', 'unicode'):\n"
+        "            _diag['loadValue'] = str(_loaded)[:140]\n"
+        "        else:\n"
+        "            _diag['loadIsNotReady'] = bool(_loaded is renpy.audio.audio.AudioNotReady)\n"
+        "    except Exception as _le:\n"
+        "        _diag['loadError'] = type(_le).__name__ + ': ' + str(_le)[:200]\n"
+        "    renpy.audio.music.register_channel(_ch, renpy.config.movie_mixer, loop=True, stop_on_mute=False, movie=True, framedrop=True, force=True)\n"
+        "    try:\n"
+        "        renpy.audio.music.stop(channel=_ch, fadeout=0)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    _c = renpy.audio.audio.get_channel(_ch)\n"
+        "    _play_err = None\n"
+        "    if _loaded is not None and not _diag.get('loadIsNotReady'):\n"
+        "        try:\n"
+        "            renpy.audio.renpysound.set_video(_c.number, _c.movie, True)\n"
+        "            renpy.audio.renpysound.play(_c.number, _loaded, _probe)\n"
+        "        except Exception as _pe:\n"
+        "            _play_err = type(_pe).__name__ + ': ' + str(_pe)[:300]\n"
+        "            _diag['playTraceback'] = traceback.format_exc()[-900:]\n"
+        "    return {'channel': _ch, 'channelNum': _c.number, 'ok': _play_err is None and _loaded is not None, 'playError': _play_err, 'diag': _diag}\n"
+        f"result = json.dumps(_vnm_probe_mv({ch_json}, {probe_json}))\n"
+    )
+
+
+_DIRECT_VIDEO_PROBE_JS = r"""async ({ rel, ms }) => {
+  const url = './game/' + rel.split('/').map(encodeURIComponent).join('/');
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = url; v.loop = true;
+  v.style.display = 'none';
+  document.body.appendChild(v);
+  const samples = [];
+  let playErr = null;
+  try {
+    try { await v.play(); } catch (e) { playErr = String((e && e.name) || e); }
+    for (let i = 0; i < 4; i++) {
+      await new Promise(r => setTimeout(r, Math.min(900, Math.max(250, ms / 5))));
+      samples.push({ currentTime: v.currentTime || 0, readyState: v.readyState, videoWidth: v.videoWidth || 0, error: v.error ? v.error.code : null });
+    }
+  } finally {
+    try { v.pause(); } catch (e) {}
+    if (v.parentElement) v.parentElement.removeChild(v);
+  }
+  const times = samples.map(s => s.currentTime);
+  return { src: v.currentSrc || v.src || url, samples, playError: playErr, delta: times.length ? Math.max.apply(null, times) - Math.min.apply(null, times) : 0 };
+}"""
 
 
 def pick_probe_video(output_dir: str | Path) -> str | None:
@@ -340,6 +423,10 @@ def concise_summary(report: dict, evidence_rel_dir: str | None = None) -> dict:
             "videoDimensions": metrics.get("videoDimensions"),
             "videoCurrentTimeDelta": metrics.get("videoCurrentTimeDelta"),
             "probeVideo": metrics.get("probeVideo"),
+            "movieError": metrics.get("movieError"),
+            "movieProbeDiag": metrics.get("movieProbeDiag"),
+            "probeChannelPlaying": metrics.get("probeChannelPlaying"),
+            "directVideoDelta": (metrics.get("directVideoProbe") or {}).get("delta") if isinstance(metrics.get("directVideoProbe"), dict) else None,
             "screenshotBytesDiffer": metrics.get("screenshotBytesDiffer"),
             "movieSkipReason": metrics.get("movieSkipReason"),
             "localSaveRoundtrip": metrics.get("localSaveRoundtrip"),
@@ -622,14 +709,8 @@ def run_web_build_verification(
                 elif report["checks"]["scriptEntry"] != "passed":
                     report["checks"]["movieProbe"] = "not-run"
                 else:
-                    start_py = (
-                        "import renpy, json, renpy.display.video as dv\n"
-                        f"_vm = dv.Movie(play={json.dumps(probe_rel)}, size=(640, 360), loop=True)\n"
-                        "_vm.ensure_channels()\n"
-                        "_vm.play(None)\n"
-                        "renpy.game._vnm_verify_movie = _vm\n"
-                        "result = json.dumps({'channel': str(_vm.channel), 'ok': True})\n"
-                    )
+                    channel_name = "_vnm_verify_mv"
+                    start_py = build_movie_probe_script(probe_rel, channel_name)
                     started_probe = rexec(start_py, 15000)
                     if not started_probe.get("ok"):
                         report["checks"]["movieProbe"] = "timeout" if started_probe.get("timeout") else "failed"
@@ -641,7 +722,12 @@ def run_web_build_verification(
                             channel_info = json.loads(started_probe.get("value") or "{}")
                         except Exception:
                             pass
-                        channel_name = channel_info.get("channel") or "movie"
+                        channel_name = channel_info.get("channel") or channel_name
+                        report["metrics"]["movieProbeDiag"] = channel_info.get("diag")
+                        report["metrics"]["probeChannel"] = channel_name
+                        if channel_info.get("playError"):
+                            report["metrics"]["movieError"] = channel_info.get("playError")
+                        report["metrics"]["probeChannelNum"] = channel_info.get("channelNum")
                         samples = []
                         for _ in range(6):
                             time.sleep(1.0)
@@ -671,6 +757,26 @@ def run_web_build_verification(
                         report["metrics"]["videoDimensions"] = dimensions
                         ok_video = bool(dimensions and dimensions[0] > 0 and matched_video_delta > 0.5)
                         report["checks"]["movieProbe"] = "passed" if ok_video else "failed"
+                        # Channel playing state right before cleanup (diagnostic only).
+                        playing_res = rexec(
+                            "import renpy, json\n"
+                            f"result = json.dumps({{ 'playing': bool(renpy.audio.music.get_playing(channel={json.dumps(channel_name)})) }})\n",
+                            5000,
+                        )
+                        if playing_res.get("ok") and isinstance(playing_res.get("value"), str):
+                            try:
+                                report["metrics"]["probeChannelPlaying"] = json.loads(playing_res["value"]).get("playing")
+                            except Exception:
+                                pass
+                        if not ok_video:
+                            # Non-scoring browser HTTP <video> diagnostic so a failure report
+                            # distinguishes file/network decode issues from Ren'Py channel issues.
+                            try:
+                                report["metrics"]["directVideoProbe"] = page.evaluate(
+                                    _DIRECT_VIDEO_PROBE_JS, {"rel": probe_rel, "ms": 4000}
+                                )
+                            except Exception as direct_exc:
+                                report["metrics"]["directVideoProbe"] = {"error": str(direct_exc)[:200]}
                         try:
                             after_path = ev_dir / "movie.png"
                             page.screenshot(path=str(after_path), timeout=15000)
@@ -681,11 +787,15 @@ def run_web_build_verification(
                             report["metrics"]["screenshotBytesDiffer"] = (
                                 before_path.read_bytes() != after_path.read_bytes()
                             )
-                        # Stop channel cleanly after sampling.
+                        # Stop playback cleanly after sampling (both low-level channel num and channel name).
+                        ch_num = report["metrics"].get("probeChannelNum")
                         rexec(
                             "import renpy\n"
-                            f"renpy.audio.music.stop(channel={json.dumps(channel_name)}, fadeout=0)\n"
-                            "result = True\n",
+                            "def _vnm_stop_mv():\n"
+                            + (f"    try:\n        renpy.audio.renpysound.stop({int(ch_num)})\n    except Exception:\n        pass\n" if isinstance(ch_num, int) and not isinstance(ch_num, bool) else "    pass\n")
+                            + f"    renpy.audio.music.stop(channel={json.dumps(channel_name)}, fadeout=0)\n"
+                            "    return True\n"
+                            "result = _vnm_stop_mv()\n",
                             8000,
                         )
 
@@ -693,29 +803,32 @@ def run_web_build_verification(
                 if report["checks"]["scriptEntry"] == "passed":
                     # Runs inside the game's Python (Py2 on py2-pyapp): no f-strings / Py3-only syntax.
                     save_py = (
-                        "import os, json, time, renpy\n"
-                        "import renpy.loadsave as ls\n"
-                        "sd = str(renpy.config.savedir)\n"
-                        "target_name = '_vnm_verify_local'\n"
-                        "save_err = None\n"
-                        "try:\n"
-                        "    ls.save(target_name)\n"
-                        "except Exception as e1:\n"
-                        "    save_err = str(e1)[:180]\n"
-                        "    target_name = '1-1'\n"
+                        "import renpy\n"
+                        "def _vnm_save_probe():\n"
+                        "    import os, json, time, renpy\n"
+                        "    import renpy.loadsave as ls\n"
+                        "    sd = str(renpy.config.savedir)\n"
+                        "    target_name = '_vnm_verify_local'\n"
+                        "    save_err = None\n"
                         "    try:\n"
                         "        ls.save(target_name)\n"
-                        "    except Exception as e2:\n"
-                        "        save_err = (str(e1) + ' | fallback: ' + str(e2))[:320]\n"
-                        "        target_name = None\n"
-                        "names = []\n"
-                        "for _i in range(15):\n"
-                        "    names = sorted(os.listdir(sd)) if os.path.isdir(sd) else []\n"
-                        "    if target_name and any(target_name in n for n in names):\n"
-                        "        break\n"
-                        "    time.sleep(0.2)\n"
-                        "found = bool(target_name) and any(target_name in n for n in names)\n"
-                        "result = json.dumps({'savedir': sd, 'targetName': target_name, 'found': found, 'count': len(names), 'sample': names[:8], 'saveError': save_err})\n"
+                        "    except Exception as e1:\n"
+                        "        save_err = str(e1)[:180]\n"
+                        "        target_name = '1-1'\n"
+                        "        try:\n"
+                        "            ls.save(target_name)\n"
+                        "        except Exception as e2:\n"
+                        "            save_err = (save_err + ' | fallback: ' + str(e2))[:320]\n"
+                        "            target_name = None\n"
+                        "    names = []\n"
+                        "    for _i in range(15):\n"
+                        "        names = sorted(os.listdir(sd)) if os.path.isdir(sd) else []\n"
+                        "        if target_name and any(target_name in n for n in names):\n"
+                        "            break\n"
+                        "        time.sleep(0.2)\n"
+                        "    found = bool(target_name) and any(target_name in n for n in names)\n"
+                        "    return json.dumps({'savedir': sd, 'targetName': target_name, 'found': found, 'count': len(names), 'sample': names[:8], 'saveError': save_err})\n"
+                        "result = _vnm_save_probe()\n"
                     )
                     s_res = rexec(save_py, 20000)
                     fs_flushed = False
