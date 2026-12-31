@@ -1,23 +1,23 @@
-"""Lazy save hydration plugin — overlay adapter and verified index marker hook."""
+"""Lazy-save plugin hooks (overlay adapter + shell capability marker)."""
 
-import hashlib
 import zipfile
 
-from lazy_saves import FINGERPRINTS, HOOK_NAME, MARKER, prepare_lazy_saves
+from lazy_saves import HOOK_NAME, build_marker, match_host_sdk_files, prepare_lazy_saves
 
 
 def check(ctx):
     """Pre-web_build host fingerprint gate (read-only, fast)."""
-    for name, expected in FINGERPRINTS.items():
-        data = ctx.read_host_sdk_bytes(f"renpy/{name}.py")
-        if not data or hashlib.sha256(data).hexdigest() != expected:
-            return False, "host-fingerprint-mismatch"
+    if match_host_sdk_files(ctx.read_host_sdk_bytes) is None:
+        return False, "host-fingerprint-mismatch"
     return True, None
 
 
 def apply_overlay(ctx):
     ok = ctx.apply_overlay_wrapper(prepare_lazy_saves, ctx.host_sdk_path)
     ctx.shared["lazy_applied"] = bool(ok)
+    if ok:
+        profile = match_host_sdk_files(ctx.read_host_sdk_bytes)
+        ctx.shared["lazy_engine"] = profile["engine"] if profile else "8.5.2.26010301"
     if not ok:
         return {"status": "skipped", "reason": "host-fingerprint-mismatch"}
     return {"status": "applied", "reason": None}
@@ -32,5 +32,5 @@ def apply_shell(ctx):
                 return {"status": "skipped", "reason": "lazy-rpyc-not-in-archive"}
     except (OSError, KeyError, zipfile.BadZipFile):
         return {"status": "skipped", "reason": "lazy-rpyc-not-in-archive"}
-    ctx.inject_shell_hook("VNM_SHELL_HEAD", MARKER)
+    ctx.inject_shell_hook("VNM_SHELL_HEAD", build_marker(ctx.shared.get("lazy_engine") or "8.5.2.26010301"))
     return {"status": "applied", "reason": None}

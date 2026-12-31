@@ -57,7 +57,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
     location: { pathname, search: `?vnmGame=${game}&vnmUser=${user}&vnmBuild=${encodeURIComponent(buildVersion || '')}${saveDomain ? `&vnmSaveDomain=${encodeURIComponent(saveDomain)}` : ''}`, origin: 'https://vnm.test' },
     URLSearchParams, Uint8Array, AbortController, DOMException,
     ...(server.fileDownloads ? { crypto: webcrypto } : {}),
-    ...(adapter ? { __VNM_SAVE_ADAPTER__: { version: 1, engine: '8.5.2.26010301' } } : {}),
+    ...(adapter ? { __VNM_SAVE_ADAPTER__: { version: 1, engine: typeof adapter === 'string' ? adapter : '8.5.2.26010301' } } : {}),
     AbortSignal: { any: signals => AbortSignal.any(signals), timeout: ms => { requestTimeouts.push(ms); return AbortSignal.timeout(ms); } },
     console: { warn: (...args) => warnings.push(args) },
     setTimeout: (fn, ms, ...args) => server.pausePrefetch && ms === 1000 ? 0 : setTimeout(fn, ms, ...args), clearTimeout,
@@ -310,6 +310,21 @@ test('guarded lazy startup loads the newest slot and keeps remote slots visible 
   assert.equal(Buffer.from(page.fs.readFile(`${root}/game/1-2-LT1.save`)).toString(), '1-2');
   const reload = browser(server, databases, { metadata, adapter: true }); await reload.start();
   assert.equal(reload.runtime().active, true); assert.equal(server.alternates.length, 0);
+});
+
+test('lazy startup accepts supported 8.5.2 and 8.6.2 adapter engines and rejects unknown engines', async () => {
+  const make = (slot, mtime) => ({ path: `game/${slot}-LT1.save`, mtime, data: Buffer.from(slot).toString('base64') });
+  const makeServer = () => {
+    const s = new Map([['A:X', { revision: 1, snapshot: { version: 1, files: [make('1-1', 100)] } }]]);
+    s.fileDownloads = true; s.referenceUploads = true; s.pausePrefetch = true; s.directories = new Map([['A:X', 'game']]);
+    return s;
+  };
+  const p852 = browser(makeServer(), new Map(), { adapter: true }); await p852.start();
+  assert.equal(p852.runtime()?.active, true, '8.5.2.26010301 engine marker still activates lazy saves');
+  const p862 = browser(makeServer(), new Map(), { adapter: '8.6.2.26112614' }); await p862.start();
+  assert.equal(p862.runtime()?.active, true, '8.6.2.26112614 engine marker activates lazy saves');
+  const pUnknown = browser(makeServer(), new Map(), { adapter: '8.6.3.99999999' }); await pUnknown.start();
+  assert.notEqual(pUnknown.runtime()?.active, true, 'unverified adapter engine must not activate lazy saves');
 });
 
 test('remote-only rotation and offline recovery preserve the logical folder', async () => {

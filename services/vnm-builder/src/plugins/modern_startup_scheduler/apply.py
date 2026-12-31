@@ -1,20 +1,13 @@
 """Fingerprint-gated startup scheduler overlay and post-build web runtime hook."""
 
-import hashlib
-
-from startup import SCREEN_SHA256, prepare_startup
-from startup_web import FINGERPRINTS, publish_startup_scheduler
+from startup import prepare_startup
+from startup_web import match_full_host_profile, publish_startup_scheduler
 
 
 def check(ctx):
     """Verify screen.py, renpy.js and renpy-pre.js fingerprints before web_build."""
-    screen_data = ctx.read_host_sdk_bytes("renpy/display/screen.py")
-    if not screen_data or hashlib.sha256(screen_data).hexdigest() != SCREEN_SHA256:
+    if match_full_host_profile(ctx.read_host_sdk_bytes) is None:
         return False, "host-fingerprint-mismatch"
-    for name, expected in FINGERPRINTS.items():
-        data = ctx.read_host_sdk_bytes(f"web/{name}")
-        if not data or hashlib.sha256(data).hexdigest() != expected:
-            return False, "host-fingerprint-mismatch"
     return True, None
 
 

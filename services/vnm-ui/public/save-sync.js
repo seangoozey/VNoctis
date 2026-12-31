@@ -417,7 +417,7 @@
   }
   function canUseLazy(remote) {
     const directory = remote.saveDirectory;
-    return window.__VNM_SAVE_ADAPTER__?.version === 1 && window.__VNM_SAVE_ADAPTER__.engine === '8.5.2.26010301' &&
+    return window.__VNM_SAVE_ADAPTER__?.version === 1 && ['8.5.2.26010301', '8.6.2.26112614'].includes(window.__VNM_SAVE_ADAPTER__.engine) &&
       remote.referenceUploads && remote.previewDownloads && remote.fileDownloads &&
       remote.saveBuildVersion === (params.get('vnmBuild') || null) && typeof directory === 'string' && directory &&
       !/[\\:\x00-\x1f]/.test(directory) && directory.split('/').every(p => p && p !== '.' && p !== '..') && directory.split('/')[0] !== 'tokens';

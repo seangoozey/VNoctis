@@ -656,7 +656,7 @@ class RenPyBuilder:
                 )
             if not plugin_mode:
                 if lazy_saves:
-                    publish_lazy_marker(index_file)
+                    publish_lazy_marker(index_file, engine=sdk_version)
                 startup_scheduler = await owned_file_work(publish_startup_scheduler, output_dir) if startup else False
                 if startup and not startup_scheduler:
                     raise RuntimeError('Web runtime changed after startup adapter verification')

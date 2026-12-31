@@ -39,6 +39,9 @@ if "httpx" not in sys.modules:
 LOCAL_SDK_852 = Path(os.environ.get("VNM_TEST_SDK_852") or (
     ROOT.parents[1] / ".web-compat-research" / "tmp" / "sdk852" / "renpy-8.5.2-sdk"
 ))
+LOCAL_SDK_862 = Path(os.environ.get("VNM_TEST_SDK_862") or (
+    ROOT.parents[1] / ".startup-profile" / "runtime" / "renpy-sdk" / ".vnm-sdk-versions" / "8.6.2"
+))
 
 SIM_WEB_BUILD_SCRIPT = r"""
 import json
@@ -125,16 +128,17 @@ class BuilderPluginParityTests(unittest.TestCase):
     def tearDown(self):
         self.tmp_ctx.cleanup()
 
-    def _make_sdk(self, name="sdk", mutate_web=False) -> Path:
+    def _make_sdk(self, name="sdk", mutate_web=False, base_sdk=None) -> Path:
+        base = Path(base_sdk) if base_sdk is not None else LOCAL_SDK_852
         sdk = self.tmp / name
         (sdk / "renpy" / "display").mkdir(parents=True)
         (sdk / "web").mkdir()
         (sdk / "launcher" / "game").mkdir(parents=True)
         for rel in ("renpy/loadsave.py", "renpy/savelocation.py", "renpy/display/screen.py",
                     "renpy/config.py", "renpy/__init__.py"):
-            shutil.copy2(LOCAL_SDK_852 / rel, sdk / rel)
+            shutil.copy2(base / rel, sdk / rel)
         for rel in ("web/renpy.js", "web/renpy-pre.js", "web/index.html"):
-            shutil.copy2(LOCAL_SDK_852 / rel, sdk / rel)
+            shutil.copy2(base / rel, sdk / rel)
         if mutate_web:
             (sdk / "web" / "renpy.js").write_bytes((sdk / "web" / "renpy.js").read_bytes() + b"\n// unverified build\n")
         (sdk / "renpy.sh").write_text("#!/bin/sh\n", encoding="utf-8")
@@ -160,7 +164,7 @@ class BuilderPluginParityTests(unittest.TestCase):
         return game_root
 
     def _run_build(self, sdk: Path, game: Path, *, plugin_mode: bool, job_id: str,
-                   force_fail: bool = False) -> tuple[dict, dict, Path]:
+                   force_fail: bool = False, sdk_version: str = "8.5.2.26010301") -> tuple[dict, dict, Path]:
         import builder as builder_mod
 
         games_dir = self.tmp / f"games-{job_id}"
@@ -176,7 +180,7 @@ class BuilderPluginParityTests(unittest.TestCase):
             callbacks.append({"status": status, **kwargs, **(kwargs.get("extra") or {})})
 
         async def fake_select(game_path, log_fn, target_release=None):
-            return sdk, "8.5.2.26010301"
+            return sdk, sdk_version
 
         instance._notify_api_status = fake_notify
         instance._select_sdk = fake_select
@@ -291,6 +295,27 @@ class BuilderPluginParityTests(unittest.TestCase):
         self.assertTrue(plugin_cb["done_or_failed"]["offlineSupported"])
         marker = json.loads(plg_pub[".vnm-build.json"].decode("utf-8"))
         self.assertEqual(marker["lane"], "py3-modern")
+
+    def test_8_6_2_host_applies_ported_fingerprint_plugins(self):
+        if not ((LOCAL_SDK_862 / "renpy" / "loadsave.py").is_file()
+                and (LOCAL_SDK_862 / "web" / "renpy.js").is_file()):
+            self.skipTest("Local SDK 8.6.2 research copy not available")
+        sdk = self._make_sdk("sdk-862", base_sdk=LOCAL_SDK_862)
+        game = self._make_game("Modern862Game")
+        # Build host pin is PY3_MODERN_HOST_SDK default 8.6.2; keep it explicit for the parity run.
+        with mock.patch.dict(os.environ, {"PY3_MODERN_HOST_SDK": "8.6.2"}):
+            result, cb, overlay = self._run_build(sdk, game, plugin_mode=True, job_id="h862", sdk_version="8.6.2.26112614")
+        self.assertEqual(cb["done_or_failed"]["status"], "done")
+        summary = {item["id"]: item["status"] for item in cb["done_or_failed"]["pluginSummary"]}
+        self.assertEqual(summary["lazy_saves"], "applied")
+        self.assertEqual(summary["modern_startup_scheduler"], "applied")
+        self.assertTrue((overlay / "game" / "_vnm_lazy_saves.rpy").exists())
+        self.assertTrue((overlay / "game" / "_vnm_startup.rpy").exists())
+        pub = self._read_tree(self.tmp / "builds-h862" / game.name)
+        plg_index = pub["index.html"].decode("utf-8")
+        self.assertIn('engine:"8.6.2.26112614"', plg_index)
+        self.assertIn("vnmStartupYield(resolve)", pub["renpy.js"].decode("utf-8"))
+        self.assertIn("vnmStartupLoading = false", pub["renpy-pre.js"].decode("utf-8"))
 
     def test_non_8_5_2_host_skips_fingerprint_plugins_before_web_build(self):
         sdk = self._make_sdk("sdk-unverified", mutate_web=True)

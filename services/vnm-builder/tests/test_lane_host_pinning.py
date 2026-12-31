@@ -37,8 +37,8 @@ class LaneHostPinningTests(unittest.TestCase):
                 assert_coherent_web_flags(env)
             self.assertIn("must be enabled or disabled together", str(ctx.exception))
 
-    def test_non_852_host_skips_fingerprint_locked_plugins_cleanly(self):
-        """On an unverified 8.6.2 host, hash-locked plugins skip (never half-patch)."""
+    def test_unknown_host_skips_fingerprint_locked_plugins_cleanly(self):
+        """On an unknown/modified host SDK, hash-locked plugins skip (never half-patch)."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             overlay = tmp_path / "overlay"
