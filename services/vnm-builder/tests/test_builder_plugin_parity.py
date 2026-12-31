@@ -272,7 +272,7 @@ class BuilderPluginParityTests(unittest.TestCase):
         plg_index_entry = next(f for f in plg_manifest["files"] if f["path"] == "index.html")
         self.assertEqual(plg_index_entry["hash"], hashlib.sha256(plg_pub["index.html"]).hexdigest())
 
-        # 3. Plugin summary reports all 8 expected plugins applied on pinned 8.5.2.
+        # 3. Plugin summary reports expected modern plugins applied and py2-only plugins skipped.
         summary = {item["id"]: item["status"] for item in plugin_cb["done_or_failed"]["pluginSummary"]}
         self.assertEqual(summary, {
             "config_profile": "applied",
@@ -283,6 +283,7 @@ class BuilderPluginParityTests(unittest.TestCase):
             "modern_startup_scheduler": "applied",
             "progressive_policy": "applied",
             "save_metadata": "applied",
+            "py2_httplib_compat": "skipped",
             "pyapp_shell": "skipped",
         })
         self.assertEqual(plugin_cb["done_or_failed"]["lane"], "py3-modern")

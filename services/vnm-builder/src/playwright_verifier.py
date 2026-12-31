@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 2
+VERIFIER_VERSION = 3
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -216,6 +216,40 @@ _REXEC_JS = r"""async ({ script, ms }) => {
 }"""
 
 
+# Runs inside game Python (Py2 on py2-pyapp — no Py3-only syntax). Detects Ren'Py's
+# modal exception screen (`screen _exception`), which still runs ui.interact() and
+# would otherwise pass naive "python bridge responds" boot checks.
+_EXCEPTION_PROBE_PY = (
+    "import renpy, json\n"
+    "_out = {'onExceptionScreen': False, 'tracebackText': ''}\n"
+    "try:\n"
+    "    _scr = renpy.exports.get_screen('_exception')\n"
+    "    if _scr is not None:\n"
+    "        _out['onExceptionScreen'] = True\n"
+    "        _scope = getattr(_scr, 'scope', None) or {}\n"
+    "        _txt = _scope.get('full') or _scope.get('short') or ''\n"
+    "        if not _txt and _scope.get('traceback_fn'):\n"
+    "            try:\n"
+    "                _fh = open(_scope.get('traceback_fn'), 'r')\n"
+    "                _txt = _fh.read()\n"
+    "                _fh.close()\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "        _out['tracebackText'] = str(_txt)[:4000]\n"
+    "except Exception as _pe:\n"
+    "    _out['probeError'] = str(_pe)[:200]\n"
+    "result = json.dumps(_out)\n"
+)
+
+
+def _last_nonempty_line(text: str) -> str:
+    for line in reversed((text or "").splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped[:200]
+    return "exception screen active"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -245,6 +279,7 @@ def concise_summary(report: dict, evidence_rel_dir: str | None = None) -> dict:
             "rendererVideoSupported": metrics.get("rendererVideoSupported"),
             "webgl2Available": metrics.get("webgl2Available"),
             "saveRoundtripDetail": metrics.get("saveRoundtripDetail"),
+            "runtimeExceptionSummary": metrics.get("runtimeExceptionSummary"),
         },
         "consoleErrors": (report.get("consoleErrors") or [])[:10],
         "tracebacks": (report.get("tracebacks") or [])[:5],
@@ -386,6 +421,15 @@ def run_web_build_verification(
                     except Exception as exc:
                         return {"ok": False, "timeout": False, "error": str(exc)[:500], "traceback": None}
 
+                def probe_runtime_exception():
+                    r = rexec(_EXCEPTION_PROBE_PY, 8000)
+                    if r.get("ok") and isinstance(r.get("value"), str):
+                        try:
+                            return json.loads(r["value"])
+                        except Exception:
+                            return {}
+                    return {}
+
                 page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
                 t_boot = time.monotonic()
                 ready = False
@@ -393,6 +437,19 @@ def run_web_build_verification(
                 while time.monotonic() - t_boot < limit_timeout:
                     hb = rexec("result = 6 * 7", 5000)
                     if hb.get("ok") and hb.get("value") == 42:
+                        exc_probe = probe_runtime_exception()
+                        if exc_probe.get("onExceptionScreen"):
+                            tb_text = exc_probe.get("tracebackText") or ""
+                            report["metrics"]["runtimeException"] = tb_text[:2000] or _last_nonempty_line(tb_text)
+                            report["metrics"]["runtimeExceptionSummary"] = _last_nonempty_line(tb_text)
+                            report["checks"]["boot"] = "failed"
+                            report["metrics"]["bootMs"] = int((time.monotonic() - t_boot) * 1000)
+                            try:
+                                page.screenshot(path=str(ev_dir / "exception.png"), timeout=10000)
+                                report["screenshots"].append("exception.png")
+                            except Exception:
+                                pass
+                            return _finish("failed", f"Game reached Ren'Py exception screen during boot: {_last_nonempty_line(tb_text)}")
                         ready = True
                         break
                     try:
@@ -617,6 +674,12 @@ def run_web_build_verification(
 
                 failed_checks = []
                 timeout_checks = []
+                late_exc = probe_runtime_exception()
+                if late_exc.get("onExceptionScreen"):
+                    tb_text = late_exc.get("tracebackText") or ""
+                    report["metrics"]["runtimeException"] = tb_text[:2000]
+                    report["metrics"]["runtimeExceptionSummary"] = _last_nonempty_line(tb_text)
+                    failed_checks.append("runtimeException")
                 for key in ("boot", "scriptEntry", "menuSmoke"):
                     if report["checks"][key] == "failed":
                         failed_checks.append(key)
@@ -631,7 +694,10 @@ def run_web_build_verification(
                         timeout_checks.append("movieProbe")
 
                 if report["tracebacks"] or failed_checks:
-                    return _finish("failed", ("Failed checks: " + ", ".join(failed_checks)) if failed_checks else "Unhandled page errors recorded")
+                    if failed_checks:
+                        detail = f" ({report['metrics']['runtimeExceptionSummary']})" if report["metrics"].get("runtimeExceptionSummary") else ""
+                        return _finish("failed", "Failed checks: " + ", ".join(failed_checks) + detail)
+                    return _finish("failed", "Unhandled page errors recorded")
                 if timeout_checks:
                     return _finish("timeout", "Timeout in: " + ", ".join(timeout_checks))
                 return _finish("passed")
