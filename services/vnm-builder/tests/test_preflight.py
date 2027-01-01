@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import pickle
 from pathlib import Path
 import sys
@@ -106,6 +107,15 @@ class RpycStringTests(unittest.TestCase):
 
 class StaticPreflightScanTests(unittest.TestCase):
     def setUp(self):
+        # Default to non-plugin static-scan mode so ambient server env flags
+        # (WEB_PLUGIN_REGISTRY / WEB_TEMPLATE_SHELL_HOOKS / WEB_LANE_ROUTING=true)
+        # do not redirect scan target to lane host. Individual tests patch flags on.
+        self._env_patch = patch.dict(os.environ, {
+            "WEB_PLUGIN_REGISTRY": "false",
+            "WEB_TEMPLATE_SHELL_HOOKS": "false",
+            "WEB_LANE_ROUTING": "false",
+        }, clear=False)
+        self._env_patch.start()
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
         self.game_root = base / "Game"
@@ -121,6 +131,7 @@ class StaticPreflightScanTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+        self._env_patch.stop()
 
     def test_loose_and_rpa_scripts_images_patches_and_risk(self):
         (self.game_root / "game" / "native.pyd").write_bytes(b"MZ")
