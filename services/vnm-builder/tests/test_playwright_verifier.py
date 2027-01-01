@@ -92,6 +92,21 @@ class ConsoleFilterAndSummaryTests(unittest.TestCase):
         self.assertFalse(_is_ignored_console_error("Error syncing IDBFS: IndexedDB error"))
         self.assertFalse(_is_ignored_console_error("Error: FS.syncfs failed: transaction aborted"))
 
+    def test_js_runtime_exit_failure_classifier(self):
+        from playwright_verifier import _js_runtime_exit_failure
+        # Healthy post-boot state: empty status and no traceback file.
+        self.assertIsNone(_js_runtime_exit_failure({"status": "", "modLastStatus": "", "traceback": ""}))
+        self.assertIsNone(_js_runtime_exit_failure({"status": "Preparing...", "modLastStatus": "Preparing...", "traceback": ""}))
+        self.assertIsNone(_js_runtime_exit_failure(None))
+        # Bye! with or without a traceback file is a failure.
+        self.assertIn("Bye!", _js_runtime_exit_failure({"status": "Bye!", "modLastStatus": "Bye!", "traceback": ""}))
+        self.assertIn("Bye!", _js_runtime_exit_failure({"status": "", "modLastStatus": "Bye!", "traceback": ""}))
+        tb = "While running game code:\n  File \"game/script.rpy\", line 9\nTypeError: 'float' object has no attribute '__getitem__'\nRen'Py 7.6.3\n"
+        self.assertEqual(
+            _js_runtime_exit_failure({"status": "Bye!", "traceback": tb}),
+            "TypeError: 'float' object has no attribute '__getitem__'",
+        )
+
     def test_concise_summary_bounds_errors(self):
         report = {
             "status": "failed",
@@ -219,7 +234,7 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
         import ast
         from playwright_verifier import build_movie_probe_script, VERIFIER_VERSION
 
-        self.assertEqual(VERIFIER_VERSION, 9)
+        self.assertEqual(VERIFIER_VERSION, 10)
         src = build_movie_probe_script("videos/other/my clip.webm", "_vnm_verify_mv")
         self.assertIn("webaudioVideoSupported", src)
         tree = ast.parse(src)
@@ -248,7 +263,7 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
             },
         }
         s = concise_summary(rep)
-        self.assertEqual(s["verifierVersion"], 9)
+        self.assertEqual(s["verifierVersion"], 10)
         self.assertEqual(s["metrics"]["movieError"], "example error")
         self.assertEqual(s["metrics"]["movieProbeDiag"], {"remoteType": None, "loadableAudio": True})
 

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 9
+VERIFIER_VERSION = 10
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -387,6 +387,28 @@ _FS_BOOT_DIAG_JS = r"""({ wantLog }) => {
 }"""
 
 
+# Pure JS (never enters Python bridge, which stops answering once Module.quit runs).
+# Reads shell exception bridge cache, FS traceback.txt, and engine status text.
+_FS_RUNTIME_EXIT_JS = r"""() => {
+  const out = { status: '', modLastStatus: '', traceback: '' };
+  try {
+    const el = document.getElementById('status');
+    if (el) out.status = String(el.textContent || '').slice(0, 200);
+    const ml = window.Module && window.Module.setStatus && window.Module.setStatus.last && window.Module.setStatus.last.text;
+    if (ml) out.modLastStatus = String(ml).slice(0, 80);
+    if (window.__vnmLastTraceback) out.traceback = String(window.__vnmLastTraceback);
+    const F = window.FS || (window.Module && window.Module.FS);
+    if (F && !out.traceback) {
+      for (const p of ['/traceback.txt', 'traceback.txt']) {
+        try { out.traceback = F.readFile(p, {encoding: 'utf8'}) || ''; if (out.traceback) break; } catch (e) {}
+      }
+    }
+    if (out.traceback && out.traceback.length > 4000) out.traceback = out.traceback.slice(-4000);
+  } catch (e) {}
+  return out;
+}"""
+
+
 _EXCEPTION_LINE_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception)\b")
 _RENPY_LINK_TAG_RE = re.compile(r"\{/?a(?:=[^}]*)?\}")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -418,6 +440,23 @@ def _exception_summary_line(text: str) -> str:
         if _EXCEPTION_LINE_RE.match(stripped):
             return stripped[:200]
     return _last_nonempty_line(clean)
+
+
+def _js_runtime_exit_failure(d: dict) -> str | None:
+    """Pure classifier for _FS_RUNTIME_EXIT_JS output: returns summary or None.
+
+    Post-boot only — a healthy post-boot session never has a status of Bye! or a
+    non-empty fatal traceback.txt in Emscripten FS.
+    """
+    if not isinstance(d, dict):
+        return None
+    tb = str(d.get("traceback") or "").strip()
+    if tb:
+        return _exception_summary_line(tb)
+    st = str(d.get("status") or d.get("modLastStatus") or "").strip().lower()
+    if st.startswith("bye!"):
+        return "Engine exited with status Bye! (no Python traceback file)"
+    return None
 
 
 def _utc_now_iso() -> str:
@@ -670,12 +709,21 @@ def run_web_build_verification(
                             out = json.loads(r["value"])
                         except Exception:
                             out = {}
-                    if out.get("onExceptionScreen") and not out.get("tracebackText"):
-                        # Screen scope may not expose text directly; read Emscripten FS traceback.txt.
+                    if not r.get("ok"):
+                        out["bridgeOk"] = False
+                    if (not out.get("onExceptionScreen")) or (not out.get("tracebackText")) or (not r.get("ok")):
+                        # Bridge may be dead (Module.quit already ran) or screen scope lacks text;
+                        # read Emscripten FS traceback.txt and engine status purely via JS.
                         try:
-                            d = page.evaluate(_FS_BOOT_DIAG_JS, {"wantLog": True})
-                            if isinstance(d, dict) and d.get("traceback"):
-                                out["tracebackText"] = str(d["traceback"])[:4000]
+                            d = page.evaluate(_FS_RUNTIME_EXIT_JS, {})
+                            if isinstance(d, dict):
+                                fs_tb = str(d.get("traceback") or "")
+                                if fs_tb and not out.get("tracebackText"):
+                                    out["tracebackText"] = fs_tb[:6000]
+                                    out["tracebackFromFs"] = True
+                                st = str(d.get("status") or d.get("modLastStatus") or "").strip().lower()
+                                if st.startswith("bye!"):
+                                    out["engineQuit"] = True
                         except Exception:
                             pass
                     return out
@@ -690,6 +738,35 @@ def run_web_build_verification(
                     if tb_text[-2000:] not in report["tracebacks"]:
                         report["tracebacks"].append(tb_text[-2000:])
                     return summary
+
+                def check_early_runtime_exit(stage_label: str):
+                    """Fail fast (pure JS, never blocks on dead bridge) if game quit/crashed post-boot."""
+                    try:
+                        d = page.evaluate(_FS_RUNTIME_EXIT_JS, {})
+                    except Exception:
+                        return None
+                    summary = _js_runtime_exit_failure(d if isinstance(d, dict) else {})
+                    if not summary:
+                        return None
+                    tb_text = str((d or {}).get("traceback") or "") if isinstance(d, dict) else ""
+                    if tb_text:
+                        report["metrics"]["runtimeException"] = tb_text[-3000:]
+                        if tb_text[-2000:] not in report["tracebacks"]:
+                            report["tracebacks"].append(tb_text[-2000:])
+                    report["metrics"]["runtimeExceptionSummary"] = summary
+                    report["metrics"]["engineExitStage"] = stage_label
+                    report["checks"]["runtimeException"] = "failed"
+                    try:
+                        shot = ev_dir / "exception.png"
+                        if shot.name not in report["screenshots"]:
+                            page.screenshot(path=str(shot), timeout=10000)
+                            report["screenshots"].append(shot.name)
+                    except Exception:
+                        pass
+                    return _finish(
+                        "failed",
+                        f"Game exited or raised an unhandled exception after {stage_label} ({summary})",
+                    )
 
                 page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
                 t_boot = time.monotonic()
@@ -845,6 +922,10 @@ def run_web_build_verification(
                     video_ok = bool(renderer_ok and entry_data.get("videoSupported"))
                     report["checks"]["videoSupported"] = "passed" if video_ok else ("failed" if expect_video else "skipped")
 
+                early_exit = check_early_runtime_exit("post-scriptEntry")
+                if early_exit is not None:
+                    return early_exit
+
                 # Movie probe with a local .webm relative to game/.
                 probe_rel = pick_probe_video(out_dir) if expect_video else None
                 report["metrics"]["probeVideo"] = probe_rel
@@ -952,6 +1033,10 @@ def run_web_build_verification(
                             "result = _vnm_stop_mv()\n",
                             8000,
                         )
+
+                early_exit = check_early_runtime_exit("post-movieProbe")
+                if early_exit is not None:
+                    return early_exit
 
                 # Non-destructive menu/loop smoke + local isolated save roundtrip.
                 if report["checks"]["scriptEntry"] == "passed":
@@ -1069,14 +1154,17 @@ def run_web_build_verification(
                 failed_checks = []
                 timeout_checks = []
                 late_exc = probe_runtime_exception()
-                if late_exc.get("onExceptionScreen"):
+                if late_exc.get("onExceptionScreen") or late_exc.get("engineQuit") or (late_exc.get("tracebackFromFs") and late_exc.get("tracebackText")):
                     tb_text = late_exc.get("tracebackText") or ""
                     report["metrics"]["runtimeException"] = tb_text[-3000:]
                     if not tb_text and late_exc.get("scopeKeys"):
                         report["metrics"]["exceptionScopeKeys"] = late_exc.get("scopeKeys")
-                    summary_line = _exception_summary_line(tb_text)
-                    if not tb_text and late_exc.get("scopeKeys"):
+                    summary_line = _exception_summary_line(tb_text) if tb_text else None
+                    if not summary_line and late_exc.get("engineQuit"):
+                        summary_line = "Engine exited with status Bye! (no Python traceback file)"
+                    if not summary_line and late_exc.get("scopeKeys"):
                         summary_line = "exception screen active (scope keys: " + ", ".join(late_exc["scopeKeys"][:15]) + ")"
+                    summary_line = summary_line or "Exception detected after menuSmoke"
                     report["metrics"]["runtimeExceptionSummary"] = summary_line
                     failed_checks.append("runtimeException")
                     try:

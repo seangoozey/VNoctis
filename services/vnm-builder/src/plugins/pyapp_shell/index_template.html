@@ -641,6 +641,85 @@
         }, 50);
       })();
     </script>
+    <script>
+      // Surface fatal Python tracebacks that RenPyWeb would otherwise report only as "Bye!".
+      (function () {
+        var lastShown = '';
+        var dismissed = '';
+        function summaryLine(tb) {
+          var lines = String(tb || '').split('\n');
+          for (var i = lines.length - 1; i >= 0; i--) {
+            var s = lines[i].replace(/\x1b\[[0-9;]*m/g, '').replace(/\{\/?a(=[^}]*)?\}/g, '').trim();
+            if (/^[A-Za-z_][\w.]*(?:Error|Exception)\b/.test(s)) return s.slice(0, 200);
+          }
+          return 'Game exited with an unhandled exception';
+        }
+        function show(tb) {
+          lastShown = tb;
+          window.__vnmLastTraceback = tb;
+          var ov = document.getElementById('vnm-exception-overlay');
+          if (!ov) {
+            ov = document.createElement('div');
+            ov.id = 'vnm-exception-overlay';
+            ov.setAttribute('data-testid', 'pyapp-exception-overlay');
+            ov.style.cssText = 'position:fixed;inset:20px;z-index:99999;background:rgba(18,18,22,0.96);color:#eee;border:1px solid #d33;border-radius:8px;padding:14px 16px;display:flex;flex-direction:column;font:13px monospace;box-shadow:0 8px 30px rgba(0,0,0,.5);max-width:960px;margin:auto;';
+            var head = document.createElement('div');
+            head.style.cssText = 'font-weight:bold;color:#ff8080;font-size:14px;margin-bottom:6px;';
+            head.textContent = 'Unhandled Python exception — engine stopped';
+            var sum = document.createElement('div');
+            sum.id = 'vnm-exception-summary';
+            sum.style.cssText = 'color:#ffd27d;margin-bottom:8px;white-space:pre-wrap;word-break:break-word;';
+            var pre = document.createElement('pre');
+            pre.id = 'vnm-exception-traceback';
+            pre.style.cssText = 'flex:1;overflow:auto;background:#111;padding:10px;border-radius:4px;margin:0 0 10px 0;white-space:pre-wrap;word-break:break-word;font-size:12px;';
+            var bar = document.createElement('div');
+            bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
+            var copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.textContent = 'Copy traceback';
+            copyBtn.style.cssText = 'padding:5px 10px;cursor:pointer;';
+            copyBtn.onclick = function () {
+              var t = window.__vnmLastTraceback || '';
+              if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).catch(function () {});
+            };
+            var closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.textContent = 'Hide overlay';
+            closeBtn.style.cssText = 'padding:5px 10px;cursor:pointer;';
+            closeBtn.onclick = function () { dismissed = window.__vnmLastTraceback || ''; ov.style.display = 'none'; };
+            bar.appendChild(copyBtn);
+            bar.appendChild(closeBtn);
+            ov.appendChild(head);
+            ov.appendChild(sum);
+            ov.appendChild(pre);
+            ov.appendChild(bar);
+            document.body.appendChild(ov);
+          }
+          ov.querySelector('#vnm-exception-summary').textContent = summaryLine(tb);
+          ov.querySelector('#vnm-exception-traceback').textContent = tb;
+          ov.style.display = 'flex';
+        }
+        setInterval(function () {
+          var tb = window.__vnmLastTraceback || '';
+          if (!tb) {
+            try {
+              var F = window.FS || (window.Module && window.Module.FS);
+              if (!F) return;
+              for (var i = 0; i < 2; i++) {
+                try {
+                  var v = F.readFile(i === 0 ? '/traceback.txt' : 'traceback.txt', { encoding: 'utf8' }) || '';
+                  if (v) { tb = v; break; }
+                } catch (e) {}
+              }
+            } catch (e) {}
+          }
+          if (tb) {
+            window.__vnmLastTraceback = tb;
+            if (tb !== dismissed && (tb !== lastShown || !document.getElementById('vnm-exception-overlay'))) show(tb);
+          }
+        }, 1000);
+      })();
+    </script>
     <script async type="text/javascript" src="index.js"></script>
     <!-- VNM_SHELL_END_HOOKS -->
   </body>
