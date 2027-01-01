@@ -732,6 +732,18 @@
             ov.appendChild(bar);
             document.body.appendChild(ov);
           }
+          // Games may enter browser Fullscreen (canvas in top layer), which always
+          // paints above normal z-index DOM. Game already quit (Bye!), so exit
+          // fullscreen so the player can read, copy, or download the traceback.
+          try {
+            var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+            var exitFn = document.exitFullscreen || document.webkitExitFullscreen;
+            if (fsEl && exitFn) {
+              var fsp = exitFn.call(document);
+              if (fsp && fsp.catch) fsp.catch(function () {});
+            }
+          } catch (e) {}
+          if (ov.parentElement !== document.body) document.body.appendChild(ov);
           ov.querySelector('#vnm-exception-summary').textContent = summaryLine(tb);
           ov.querySelector('#vnm-exception-traceback').textContent = tb;
           ov.style.display = 'flex';
