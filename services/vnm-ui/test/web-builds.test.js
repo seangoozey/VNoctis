@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { collectWebBuilds } from '../src/lib/webBuilds.js';
+import { collectWebBuilds, evidenceScreenshotNames } from '../src/lib/webBuilds.js';
 
 test('collectWebBuilds lists active first with its own jobId and SDK, then every retained build with SDK labels', () => {
   const game = {
@@ -198,4 +198,22 @@ test('patch summary formatting and placement just above the plugins list', async
   assert.ok(patchLineIdx > -1 && pluginsLineIdx > -1 && patchLineIdx < pluginsLineIdx, 'patch line renders above Plugins applied');
   assert.match(bsec, /<PluginSummaryBlock plugins=\{game\.activeWebPluginSummary\} patches=\{game\.activeWebPatches\} \/>/);
   assert.match(bsec, /<PluginSummaryBlock plugins=\{b\.pluginSummary\} patches=\{b\.patches\} \/>/);
+});
+
+test('evidenceScreenshotNames prefers report.json list and rejects traversal or non-image names', () => {
+  assert.deepEqual(
+    evidenceScreenshotNames({ screenshots: ['before.png', 'menu.png', 'exception.png', '../secret.png', 'x.svg', '..\\evil.png'] }, null),
+    ['before.png', 'menu.png', 'exception.png'],
+  );
+  assert.deepEqual(evidenceScreenshotNames({ screenshots: [] }, { screenshots: ['before.png', 'movie.png'] }), ['before.png', 'movie.png']);
+  assert.ok(evidenceScreenshotNames(null, null).includes('menu.png'));
+});
+
+test('Build Status flushes dirty notes before promote and renders promoted build history records', () => {
+  const bsec = readFileSync(new URL('../src/components/BuildStatusSection.jsx', import.meta.url), 'utf8');
+  assert.match(bsec, /candidateSaversRef\.current\.get\(b\.candidateId\)/);
+  assert.match(bsec, /registerSaver=\{registerCandidateSaver\}/);
+  assert.match(bsec, /evidenceScreenshotNames\(reportData, candidate\.playwrightSummary\)/);
+  assert.match(bsec, /data-testid="promoted-builds-list"/);
+  assert.match(bsec, /data-testid="promoted-build-item"/);
 });

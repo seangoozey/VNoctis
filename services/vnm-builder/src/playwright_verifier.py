@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 8
+VERIFIER_VERSION = 9
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -192,6 +192,10 @@ def _is_ignored_console_error(text: str, url: str = "") -> bool:
     if "favicon.ico" in (url or "") or "favicon.ico" in text:
         return True
     if _PYAPP_VERBOSE_RE.match(text.strip()):
+        return True
+    # Benign Emscripten warning when engine save sync and verifier flush overlap;
+    # real syncfs/IDBFS failures (Error syncing IDBFS, IndexedDB errors) are NOT ignored.
+    if re.search(r"\b\d+\s+FS\.syncfs operations in flight at once\b", text or ""):
         return True
     return False
 
@@ -1079,6 +1083,16 @@ def run_web_build_verification(
                         late_shot = ev_dir / "late-exception.png"
                         page.screenshot(path=str(late_shot), timeout=10000)
                         report["screenshots"].append(late_shot.name)
+                    except Exception:
+                        pass
+                else:
+                    # Post-menu-smoke screenshot shows the rendered game/menu state rather
+                    # than the shell loading bar captured in before.png during boot.
+                    try:
+                        menu_shot = ev_dir / "menu.png"
+                        page.screenshot(path=str(menu_shot), timeout=10000)
+                        if menu_shot.name not in report["screenshots"]:
+                            report["screenshots"].append(menu_shot.name)
                     except Exception:
                         pass
                 for key in ("boot", "scriptEntry", "menuSmoke"):

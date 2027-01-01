@@ -497,6 +497,35 @@
   <!-- VNM_SHELL_HEAD_HOOKS -->
   <script src="renpy-pre.js"></script>
   <!-- VNM_SHELL_AFTER_PREJS_HOOKS -->
+  <script>
+    // Serialize Emscripten FS.syncfs calls so engine saves and page flushes never overlap.
+    (function () {
+      function wrapFs(FS) {
+        if (!FS || typeof FS.syncfs !== 'function' || FS.syncfs.__vnmSyncfsQueue) return false;
+        var orig = FS.syncfs.bind(FS);
+        var chain = Promise.resolve();
+        function queued(populate, callback) {
+          if (typeof populate === 'function') { callback = populate; populate = false; }
+          var cb = typeof callback === 'function' ? callback : function () {};
+          chain = chain.then(function () {
+            return new Promise(function (resolve) {
+              function done(err) { try { cb(err); } finally { resolve(); } }
+              try { orig(populate, done); } catch (e) { done(e); }
+            });
+          }).catch(function () {});
+        }
+        queued.__vnmSyncfsQueue = true;
+        FS.syncfs = queued;
+        return true;
+      }
+      var tries = 0;
+      var timer = setInterval(function () {
+        var done = false;
+        try { done = wrapFs(window.FS || (window.Module && window.Module.FS)); } catch (e) {}
+        if (done || ++tries > 400) clearInterval(timer);
+      }, 50);
+    })();
+  </script>
   <script async type="text/javascript" src="renpy.js"></script>
   <!-- VNM_SHELL_END_HOOKS -->
 </body>

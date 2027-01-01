@@ -204,6 +204,9 @@ export async function removeWebArtifacts(fastify, game, { state, reason = null, 
  * so promoting again or picking the old candidate swaps back.
  */
 export async function promoteCandidateBuild(fastify, game, candidate, actorUserId = null, options = {}) {
+  if (candidate?.promotedAt) {
+    throw Object.assign(new Error('This build was already promoted to active; manage it from the active build card.'), { statusCode: 409, code: 'CANDIDATE_ALREADY_PROMOTED' });
+  }
   const skipFileSwap = options?.skipFileSwap === true;
   const activeDir = activeDirNameForArtifacts(game);
   const activeRoot = activeBuildRoot(game);
@@ -314,7 +317,13 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       source: game.buildSource || 'builder',
     }).catch(() => {});
   } else if (!oldActiveExisted && !skipFileSwap) {
-    await fastify.prisma.webBuildCandidate.delete({ where: { id: candidate.id } }).catch(() => {});
+    // Keep the promoted build's record (notes, label, verdict, verification summary)
+    // instead of deleting it: its .vnm-evidence/<id> bundle and history entry stay linked.
+    // Files moved to the active directory, so it is marked promotedAt rather than listed as a live candidate.
+    await fastify.prisma.webBuildCandidate.update({
+      where: { id: candidate.id },
+      data: { promotedAt: now, promoteOnPass: false },
+    }).catch(() => {});
   }
   let workInput = null;
   const jobIdForPatches = candidate.jobId || promotedSnapshot.jobId || null;

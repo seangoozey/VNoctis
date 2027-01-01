@@ -33,7 +33,7 @@ async function withCandidateLock(candidateId, fn) {
 export async function promoteCandidateOnce(fastify, candidateId, { expectedJobId = null, actorUserId = null, reason = null } = {}) {
   return withCandidateLock(candidateId, async () => {
     const fresh = await fastify.prisma.webBuildCandidate.findUnique({ where: { id: candidateId } });
-    if (!fresh || fresh.removedAt || fresh.buildStatus !== 'succeeded') return { promoted: false, reason: 'not-promotable' };
+    if (!fresh || fresh.removedAt || fresh.promotedAt || fresh.buildStatus !== 'succeeded') return { promoted: false, reason: 'not-promotable' };
     if (expectedJobId && fresh.jobId !== expectedJobId) return { promoted: false, reason: 'job-superseded' };
     if (!fresh.jobId) return { promoted: false, reason: 'missing-job' };
     const game = await fastify.prisma.game.findUnique({ where: { id: fresh.gameId } });
@@ -68,7 +68,7 @@ export async function autoPromoteIfEligible(fastify, candidateId, expectedJobId 
 }
 
 export async function requestCandidateVerification(fastify, game, row, actorUserId = null) {
-  if (!row || row.removedAt || row.buildStatus !== 'succeeded') {
+  if (!row || row.removedAt || row.buildStatus !== 'succeeded' || row.promotedAt) {
     throw Object.assign(new Error('Only a built candidate with files on disk can be verified.'), { statusCode: 409, code: 'CANDIDATE_NOT_BUILT' });
   }
   if (row.playwrightStatus === 'running' || row.playwrightStatus === 'queued') {
@@ -148,7 +148,7 @@ export async function reconcileCandidatePromotions(prisma, log = console, rootPa
       const cid = entry.name.slice('promote-'.length);
       if (!/^[a-f0-9-]{36}$/i.test(cid)) continue;
       const row = await prisma.webBuildCandidate.findUnique({ where: { id: cid } }).catch(() => null);
-      if (!row) continue;
+      if (!row || row.promotedAt) continue;
       const stagingDir = join(stagingPath, entry.name);
       const candDir = resolveUnderRoot(row.dirName);
       const game = await prisma.game.findUnique({ where: { id: row.gameId } }).catch(() => null);
@@ -223,7 +223,7 @@ export async function reconcileCandidatePromotions(prisma, log = console, rootPa
   try {
     const rows = typeof prisma.webBuildCandidate?.findMany === 'function'
       ? await prisma.webBuildCandidate.findMany({
-        where: { removedAt: null, playwrightStatus: { in: ['passed', 'failed', 'timeout', 'error'] } },
+        where: { removedAt: null, promotedAt: null, playwrightStatus: { in: ['passed', 'failed', 'timeout', 'error'] } },
         take: 500,
       }).catch(() => [])
       : [];

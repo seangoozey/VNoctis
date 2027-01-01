@@ -91,6 +91,45 @@ async function findGameCandidate(fastify, gameId, candidateId) {
   return row && row.gameId === gameId ? row : null;
 }
 
+/**
+ * Evidence bundles are immutable per producing candidate ID (.vnm-evidence/<candidateId>).
+ * Older promotions deleted the WebBuildCandidate row on first promote, and active
+ * markers store the producing candidateId — so authorize evidence for a game when
+ * ANY of these tie that candidateId to this game: a live/retired/promoted candidate
+ * row, the active build marker on disk, or a producing WorkJob input snapshot.
+ */
+async function authorizeEvidenceForGame(fastify, gameId, candidateId) {
+  if (typeof candidateId !== 'string' || !/^[a-f0-9-]{36}$/.test(candidateId)) return false;
+  const row = await findGameCandidate(fastify, gameId, candidateId);
+  if (row) return true;
+  // A candidate row owned by another game must never fall through to job/marker matching.
+  if (typeof fastify.prisma.webBuildCandidate?.findUnique === 'function') {
+    const other = await fastify.prisma.webBuildCandidate.findUnique({ where: { id: candidateId } }).catch(() => null);
+    if (other) return false;
+  }
+  try {
+    const game = await fastify.prisma.game.findUnique({ where: { id: gameId } }).catch(() => null);
+    const dirName = game ? activeDirNameForArtifacts(game) : null;
+    if (dirName) {
+      const marker = JSON.parse(await readFile(safeWebBuildPath(`${dirName}/.vnm-build.json`), 'utf8'));
+      if (marker?.candidateId === candidateId) return true;
+    }
+  } catch { /* missing or invalid active marker — try workJob lookup */ }
+  if (typeof fastify.prisma.workJob?.findMany === 'function') {
+    const jobs = await fastify.prisma.workJob.findMany({
+      where: { gameId, input: { contains: candidateId } },
+      select: { input: true },
+    }).catch(() => []);
+    for (const j of (jobs || [])) {
+      try {
+        const parsed = JSON.parse(j.input || '{}');
+        if (parsed && parsed.candidateId === candidateId) return true;
+      } catch { /* malformed job input JSON */ }
+    }
+  }
+  return false;
+}
+
 export default async function libraryRoutes(fastify) {
   const gamesPath = process.env.GAMES_PATH || '/games';
 
@@ -282,6 +321,7 @@ export default async function libraryRoutes(fastify) {
 
     let candidates = undefined;
     let retiredBuilds = undefined;
+    let promotedBuilds = undefined;
     let failedBuilds = undefined;
     let artifactEvents = undefined;
     if (request.user?.role === 'admin') {
@@ -309,10 +349,12 @@ export default async function libraryRoutes(fastify) {
         });
       }
       if (typeof fastify.prisma.webBuildCandidate?.findMany === 'function') {
-        const rows = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId, removedAt: null }, orderBy: { createdAt: 'desc' } }).catch(() => []);
+        const rows = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId, removedAt: null, promotedAt: null }, orderBy: { createdAt: 'desc' } }).catch(() => []);
         candidates = rows.map(serializeCandidate);
         const retired = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId, removedAt: { not: null } }, orderBy: { removedAt: 'desc' }, take: 50 }).catch(() => []);
         retiredBuilds = retired.map(serializeCandidate);
+        const promoted = await fastify.prisma.webBuildCandidate.findMany({ where: { gameId, removedAt: null, promotedAt: { not: null } }, orderBy: { promotedAt: 'desc' }, take: 50 }).catch(() => []);
+        promotedBuilds = promoted.map(serializeCandidate);
       }
       if (typeof fastify.prisma.gameArtifactEvent?.findMany === 'function') {
         const rows = await fastify.prisma.gameArtifactEvent.findMany({ where: { gameId }, orderBy: { createdAt: 'desc' }, take: 30 }).catch(() => []);
@@ -335,7 +377,7 @@ export default async function libraryRoutes(fastify) {
     // Resolve per-build patch summaries from each build's own workJob.input snapshot.
     const jobIdsForPatches = new Set();
     if (game.activeBuildJobId) jobIdsForPatches.add(game.activeBuildJobId);
-    for (const list of [candidates, retiredBuilds]) {
+    for (const list of [candidates, retiredBuilds, promotedBuilds]) {
       if (Array.isArray(list)) for (const c of list) if (c?.jobId) jobIdsForPatches.add(c.jobId);
     }
     const patchByJobId = new Map();
@@ -353,6 +395,9 @@ export default async function libraryRoutes(fastify) {
     }
     if (Array.isArray(retiredBuilds)) {
       retiredBuilds = retiredBuilds.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null }));
+    }
+    if (Array.isArray(promotedBuilds)) {
+      promotedBuilds = promotedBuilds.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null }));
     }
     const activeWebPatches = (game.activeBuildJobId && patchByJobId.get(game.activeBuildJobId))
       || activeMarker?.patches || (game.builtPatchRevision === -1 ? { patched: false, count: 0, names: [], revision: null } : null);
@@ -373,6 +418,7 @@ export default async function libraryRoutes(fastify) {
       activeBuildJob,
       ...(candidates !== undefined ? { candidates } : {}),
       ...(retiredBuilds !== undefined ? { retiredBuilds } : {}),
+      ...(promotedBuilds !== undefined ? { promotedBuilds } : {}),
       ...(failedBuilds !== undefined ? { failedBuilds } : {}),
       ...(artifactEvents !== undefined ? { artifactEvents } : {}),
     };
@@ -658,7 +704,7 @@ export default async function libraryRoutes(fastify) {
   fastify.get('/library/:gameId/candidates', async (request, reply) => {
     if (!requireAdmin(request, reply)) return;
     const rows = typeof fastify.prisma.webBuildCandidate?.findMany === 'function'
-      ? await fastify.prisma.webBuildCandidate.findMany({ where: { gameId: request.params.gameId, removedAt: null }, orderBy: { createdAt: 'desc' } }).catch(() => [])
+      ? await fastify.prisma.webBuildCandidate.findMany({ where: { gameId: request.params.gameId, removedAt: null, promotedAt: null }, orderBy: { createdAt: 'desc' } }).catch(() => [])
       : [];
     return rows.map(serializeCandidate);
   });
@@ -724,6 +770,7 @@ export default async function libraryRoutes(fastify) {
     if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
     const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
     if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    if (row.promotedAt) return reply.code(409).send({ code: 'CANDIDATE_ALREADY_PROMOTED', message: 'This build was promoted to active; manage it from the active build card.' });
     if (row.removedAt) return reply.code(409).send({ code: 'CANDIDATE_FILES_REMOVED', message: 'Files for this build were removed; only its history record and build log remain.' });
     if ((row.buildStatus || 'succeeded') !== 'succeeded') return reply.code(409).send({ code: 'CANDIDATE_BUILD_FAILED', message: 'A failed or unfinished candidate build cannot be promoted.' });
     if (row.playwrightStatus === 'running' || row.playwrightStatus === 'queued') {
@@ -739,6 +786,7 @@ export default async function libraryRoutes(fastify) {
     if (!game) return reply.code(404).send({ code: 'GAME_NOT_FOUND', message: 'Game not found.' });
     const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
     if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    if (row.promotedAt) return reply.code(409).send({ code: 'CANDIDATE_ALREADY_PROMOTED', message: 'This build was promoted to active; manage it from the active build card.' });
     try {
       const result = await requestCandidateVerification(fastify, game, row, request.user?.userId || null);
       return reply.code(202).send(result);
@@ -754,6 +802,7 @@ export default async function libraryRoutes(fastify) {
     const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
     if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
     if (row.removedAt) return { ok: true, bytesFreed: 0, alreadyRemoved: true };
+    if (row.promotedAt) return reply.code(409).send({ code: 'CANDIDATE_ALREADY_PROMOTED', message: 'This build is the active build; remove its files from the active build card instead.' });
     if (row.buildStatus === 'queued' || row.buildStatus === 'building') {
       return reply.code(409).send({ code: 'CANDIDATE_BUILD_IN_PROGRESS', message: 'Cancel the running build job before removing this candidate.' });
     }
@@ -791,16 +840,18 @@ export default async function libraryRoutes(fastify) {
 
   fastify.get('/library/:gameId/candidates/:candidateId/evidence', async (request, reply) => {
     if (!requireAdmin(request, reply)) return;
-    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
-    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    const evidenceId = String(request.params.candidateId || '');
+    if (!(await authorizeEvidenceForGame(fastify, request.params.gameId, evidenceId))) {
+      return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    }
     try {
-      const raw = await readFile(join(evidenceRootFor(row.id), 'report.json'), 'utf8');
+      const raw = await readFile(join(evidenceRootFor(evidenceId), 'report.json'), 'utf8');
       return JSON.parse(raw);
     } catch (err) {
       if (err?.code === 'ENOENT') {
-        return reply.code(404).send({ code: 'EVIDENCE_NOT_FOUND', message: `Verification report not found on disk at expected path (.vnm-evidence/${row.id}/report.json).` });
+        return reply.code(404).send({ code: 'EVIDENCE_NOT_FOUND', message: `Verification report not found on disk at expected path (.vnm-evidence/${evidenceId}/report.json).` });
       }
-      request.log?.warn?.({ err: err?.message || String(err), code: err?.code, candidateId: row.id }, 'Evidence report read failed');
+      request.log?.warn?.({ err: err?.message || String(err), code: err?.code, candidateId: evidenceId }, 'Evidence report read failed');
       return reply.code(500).send({
         code: 'EVIDENCE_READ_FAILED',
         message: `Verification report exists on server path but could not be read (${err?.code || 'read error'} — check container permissions).`,
@@ -814,10 +865,12 @@ export default async function libraryRoutes(fastify) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.(?:png|jpe?g)$/i.test(fileName) || fileName.includes('..')) {
       return reply.code(400).send({ code: 'INVALID_EVIDENCE_FILE', message: 'Invalid evidence filename.' });
     }
-    const row = await findGameCandidate(fastify, request.params.gameId, request.params.candidateId);
-    if (!row) return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    const evidenceId = String(request.params.candidateId || '');
+    if (!(await authorizeEvidenceForGame(fastify, request.params.gameId, evidenceId))) {
+      return reply.code(404).send({ code: 'CANDIDATE_NOT_FOUND', message: 'Candidate build not found.' });
+    }
     try {
-      const buf = await readFile(join(evidenceRootFor(row.id), fileName));
+      const buf = await readFile(join(evidenceRootFor(evidenceId), fileName));
       return reply.type(fileName.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg')
         .header('Cache-Control', 'private, max-age=60')
         .send(buf);

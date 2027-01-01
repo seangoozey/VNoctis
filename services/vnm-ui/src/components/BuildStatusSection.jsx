@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import { getBuildStatusBadge } from '../lib/utils';
 import { hasPresentWebArtifact } from '../lib/launchMode';
-import { collectWebBuilds, buildStateBadge, playwrightStateBadge, candidateActionState, formatPatchSummary } from '../lib/webBuilds';
+import { collectWebBuilds, buildStateBadge, playwrightStateBadge, candidateActionState, formatPatchSummary, evidenceScreenshotNames } from '../lib/webBuilds';
 import { laneBadgeInfo, monkeypatchBlocksAuto } from '../lib/lanes';
 
 function formatDateTime(value) {
@@ -160,16 +160,15 @@ function CandidateEvidenceModal({ gameId, candidate, onClose }) {
     const controller = new AbortController();
     const evidenceOwnerId = candidate.evidenceCandidateId || candidate.candidateId;
     const evidencePath = `/library/${gameId}/candidates/${evidenceOwnerId}/evidence`;
-    const screenshotList = (Array.isArray(candidate.playwrightSummary?.screenshots) && candidate.playwrightSummary.screenshots.length
-      ? candidate.playwrightSummary.screenshots : ['before.png', 'movie.png']).slice(0, 6);
-
     (async () => {
+      let reportData = null;
       try {
-        const reportData = await api.get(evidencePath, { signal: controller.signal });
+        reportData = await api.get(evidencePath, { signal: controller.signal });
         if (!cancelled) setReport(reportData);
       } catch (err) {
         if (!cancelled && err?.name !== 'AbortError') setReportError(err?.message || 'Could not load evidence report.');
       }
+      const screenshotList = evidenceScreenshotNames(reportData, candidate.playwrightSummary);
       for (const shotName of screenshotList) {
         try {
           const imgUrl = await fetchEvidenceImageObjectUrl(evidencePath, shotName, controller.signal);
@@ -212,34 +211,51 @@ function CandidateEvidenceModal({ gameId, candidate, onClose }) {
   );
 }
 
-function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', onSaved }) {
+function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', onSaved, registerSaver }) {
   const [open, setOpen] = useState(false);
   const [labelDraft, setLabelDraft] = useState(label || '');
   const [notesDraft, setNotesDraft] = useState(notes || '');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const dirtyRef = useRef(false);
+  const flushRef = useRef(null);
 
   const toggle = () => {
+    dirtyRef.current = false;
     setLabelDraft(label || '');
     setNotesDraft(notes || '');
     setErr('');
     setOpen(v => !v);
   };
 
-  const save = async () => {
-    if (busy) return;
+  const doSave = async () => {
+    if (busy) return false;
     setBusy(true);
     setErr('');
     try {
       await api.patch(`/library/${gameId}/build-meta`, { candidateId, label: labelDraft.trim() || null, notes: notesDraft.trim() || null });
+      dirtyRef.current = false;
       setOpen(false);
       await onSaved?.();
+      return true;
     } catch (e) {
       setErr(e.message || 'Could not save label or notes.');
+      return false;
     } finally {
       setBusy(false);
     }
   };
+
+  flushRef.current = () => (!open || !dirtyRef.current ? Promise.resolve(true) : doSave());
+
+  useEffect(() => {
+    if (typeof registerSaver !== 'function' || !candidateId) return undefined;
+    const flush = () => flushRef.current?.() ?? Promise.resolve(true);
+    registerSaver(candidateId, flush);
+    return () => registerSaver(candidateId, null);
+  }, [registerSaver, candidateId]);
+
+  const save = async () => { await doSave(); };
 
   const preview = label
     ? `🏷 ${label}${notes ? ` · ${notes.slice(0, 90)}${notes.length > 90 ? '…' : ''}` : ''}`
@@ -257,7 +273,7 @@ function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', o
             type="text"
             value={labelDraft}
             maxLength={120}
-            onChange={(e) => setLabelDraft(e.target.value)}
+            onChange={(e) => { dirtyRef.current = true; setLabelDraft(e.target.value); }}
             placeholder="Build label (e.g. 7.4.11 baseline, no patches)"
             data-testid="build-meta-label-input"
             className="w-full px-2 py-1 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-white placeholder-gray-400"
@@ -266,14 +282,14 @@ function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', o
             rows={2}
             value={notesDraft}
             maxLength={4000}
-            onChange={(e) => setNotesDraft(e.target.value)}
+            onChange={(e) => { dirtyRef.current = true; setNotesDraft(e.target.value); }}
             placeholder="Notes, limitations, why it failed or what was tried… (kept even after build files are removed)"
             data-testid="build-meta-notes-input"
             className="w-full px-2 py-1 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-white placeholder-gray-400"
           />
           <div className="flex items-center justify-end gap-2">
             {err && <span className="mr-auto text-[11px] text-red-500">{err}</span>}
-            <button type="button" onClick={() => setOpen(false)} disabled={busy} className="px-2 py-1 text-[11px] text-gray-500 hover:text-gray-800 dark:hover:text-gray-200">Cancel</button>
+            <button type="button" onClick={() => { dirtyRef.current = false; setOpen(false); }} disabled={busy} className="px-2 py-1 text-[11px] text-gray-500 hover:text-gray-800 dark:hover:text-gray-200">Cancel</button>
             <button type="button" onClick={save} disabled={busy} data-testid="build-meta-save" className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium disabled:opacity-50">
               {busy ? 'Saving…' : 'Save'}
             </button>
@@ -309,6 +325,12 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
   const [zipBusy, setZipBusy] = useState(false);
   const [zipError, setZipError] = useState('');
   const [evidenceTarget, setEvidenceTarget] = useState(null);
+  const candidateSaversRef = useRef(new Map());
+  const registerCandidateSaver = useCallback((cid, fn) => {
+    if (!cid) return;
+    if (fn) candidateSaversRef.current.set(cid, fn);
+    else candidateSaversRef.current.delete(cid);
+  }, []);
   const zipInputRef = useRef(null);
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
@@ -699,6 +721,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                         label={b.label || ''}
                         notes={b.notes || ''}
                         onSaved={onRefresh}
+                        registerSaver={registerCandidateSaver}
                       />
                     </div>
 
@@ -742,7 +765,15 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                       <button
                         type="button"
                         disabled={!state.canPromote}
-                        onClick={() => openDialog('promote', b)}
+                        onClick={async () => {
+                          // Flush any unsaved notes/label draft first so promoting never discards typed notes.
+                          const flush = candidateSaversRef.current.get(b.candidateId);
+                          if (flush) {
+                            const ok = await flush();
+                            if (!ok) return;
+                          }
+                          openDialog('promote', b);
+                        }}
                         data-testid="candidate-promote"
                         title={state.canPromote ? (state.promoteNeedsWarning ? 'Promote manually despite unpassed verification' : 'Promote verified candidate to active Web play') : 'Promote is disabled until build succeeds and verification finishes.'}
                         className="px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 disabled:hover:bg-emerald-600"
@@ -825,6 +856,50 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             </ul>
             </div>
           )}
+          {(game.promotedBuilds || []).length > 0 && (
+            <div>
+              <h5 className="m-0 mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">Promoted build records (notes &amp; evidence kept)</h5>
+              <ul className="space-y-2 m-0 p-0 list-none" data-testid="promoted-builds-list">
+                {game.promotedBuilds.map(r => (
+                  <li key={r.id} data-testid="promoted-build-item" className="rounded border border-emerald-500/25 bg-emerald-500/5 px-2.5 py-2 text-xs space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-gray-800 dark:text-gray-100">SDK {r.hostSdkVersion || r.sdkTarget || 'unknown'}</span>
+                        {r.label && <span className="text-indigo-600 dark:text-indigo-300 font-medium">[{r.label}]</span>}
+                        <span className="text-gray-500">promoted {formatDateTime(r.promotedAt || r.builtAt)}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(r.playwrightSummary || r.playwrightStatus) && (
+                          <button
+                            type="button"
+                            onClick={() => setEvidenceTarget({
+                              evidenceCandidateId: r.id,
+                              playwrightSummary: r.playwrightSummary,
+                              label: r.label || null,
+                              sdkLabel: `SDK ${r.hostSdkVersion || r.sdkTarget || 'active'}`,
+                            })}
+                            className="px-2 py-1 rounded bg-indigo-600/15 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-600/25 font-medium"
+                          >
+                            View evidence
+                          </button>
+                        )}
+                        {r.jobId && <Link to={`/build-log/${r.jobId}`} className="text-blue-600 dark:text-blue-400 hover:underline">View build log</Link>}
+                      </div>
+                    </div>
+                    {r.notes && <p className="m-0 text-xs text-gray-700 dark:text-gray-200 whitespace-pre-wrap break-words">{r.notes}</p>}
+                    <BuildMetaEditor
+                      gameId={game.id}
+                      candidateId={r.id}
+                      label={r.label || ''}
+                      notes={r.notes || ''}
+                      onSaved={onRefresh}
+                      registerSaver={registerCandidateSaver}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {(game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').length > 0 && (
             <ul className="space-y-1.5 m-0 p-0 list-none text-[11px] text-gray-600 dark:text-gray-300">
               {(game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').map(e => (
@@ -836,7 +911,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               ))}
             </ul>
           )}
-          {!(game.failedBuilds?.length) && !(game.retiredBuilds?.length) && !(game.artifactEvents || []).some(e => e.action === 'removed' || e.action === 'abandoned') && (
+          {!(game.failedBuilds?.length) && !(game.retiredBuilds?.length) && !(game.promotedBuilds?.length) && !(game.artifactEvents || []).some(e => e.action === 'removed' || e.action === 'abandoned') && (
             <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">No failed or removed builds yet. Failed build logs and removed build records (labels, notes, verdicts, reasons) are kept here.</p>
           )}
         </div>

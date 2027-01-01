@@ -41,6 +41,22 @@ export function candidateActionState(c = {}) {
 }
 
 /**
+ * Pick screenshot filenames for the evidence modal from the full evidence report
+ * first (its top-level `screenshots` list includes menu/exception/late shots),
+ * falling back to concise summary names or the common verifier filenames.
+ */
+export function evidenceScreenshotNames(reportData = null, playwrightSummary = null) {
+  const clean = (list) => (Array.isArray(list) ? list : []).filter(n =>
+    typeof n === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.(?:png|jpe?g)$/i.test(n) && !n.includes('..')
+  );
+  const fromReport = [...new Set(clean(reportData?.screenshots))];
+  if (fromReport.length) return fromReport.slice(0, 8);
+  const fromSummary = [...new Set(clean(playwrightSummary?.screenshots))];
+  if (fromSummary.length) return fromSummary.slice(0, 8);
+  return ['before.png', 'menu.png', 'movie.png', 'exception.png', 'late-exception.png', 'boot-timeout.png'];
+}
+
+/**
  * Format the game-patch (patch-store) status for display above the plugins list.
  * Returns { state: 'patched'|'unpatched'|'unknown', text: string }.
  */

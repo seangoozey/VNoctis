@@ -87,6 +87,10 @@ class ConsoleFilterAndSummaryTests(unittest.TestCase):
         self.assertTrue(_is_ignored_console_error("Failed to load resource", "http://x/favicon.ico"))
         self.assertFalse(_is_ignored_console_error("Traceback (most recent call last):"))
         self.assertFalse(_is_ignored_console_error("TypeError: bad type"))
+        self.assertTrue(_is_ignored_console_error("warning: 2 FS.syncfs operations in flight at once, probably just doing extra work"))
+        self.assertTrue(_is_ignored_console_error("Warning: 3 FS.syncfs operations in flight at once, probably just doing extra work"))
+        self.assertFalse(_is_ignored_console_error("Error syncing IDBFS: IndexedDB error"))
+        self.assertFalse(_is_ignored_console_error("Error: FS.syncfs failed: transaction aborted"))
 
     def test_concise_summary_bounds_errors(self):
         report = {
@@ -215,7 +219,7 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
         import ast
         from playwright_verifier import build_movie_probe_script, VERIFIER_VERSION
 
-        self.assertEqual(VERIFIER_VERSION, 8)
+        self.assertEqual(VERIFIER_VERSION, 9)
         src = build_movie_probe_script("videos/other/my clip.webm", "_vnm_verify_mv")
         self.assertIn("webaudioVideoSupported", src)
         tree = ast.parse(src)
@@ -244,7 +248,7 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
             },
         }
         s = concise_summary(rep)
-        self.assertEqual(s["verifierVersion"], 8)
+        self.assertEqual(s["verifierVersion"], 9)
         self.assertEqual(s["metrics"]["movieError"], "example error")
         self.assertEqual(s["metrics"]["movieProbeDiag"], {"remoteType": None, "loadableAudio": True})
 
