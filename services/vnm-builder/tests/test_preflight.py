@@ -194,6 +194,43 @@ class StaticPreflightScanTests(unittest.TestCase):
         self.assertEqual(r_cross["checks"]["rpycAst"]["rpySourceCount"], 1)
         self.assertIn(r_cross["riskLevel"], ("moderate", "high"))
 
+    def test_keyword_speaker_preflight_auto_host_and_manual_override(self):
+        import os
+        from unittest.mock import patch
+        (self.game_root / "game" / "script.rpy").write_text(
+            'define class = Character("Class")\nlabel start:\n    class "*Breathe in*"\n    return\n'
+        )
+        env = {
+            "WEB_PLUGIN_REGISTRY": "true",
+            "WEB_TEMPLATE_SHELL_HOOKS": "true",
+            "WEB_LANE_ROUTING": "true",
+            "PY3_MODERN_HOST_SDK": "8.6.2",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            builder = make_builder(self.game_root, self.default_sdk, self.web_builds, target="8.6.2")
+            auto_rep = scan_game_preflight(builder, str(self.game_root), None, None, None, "py3-modern")
+            self.assertEqual(auto_rep["buildLane"], "py3-modern")
+            self.assertEqual(auto_rep["targetRelease"], "8.5.2")
+            self.assertIsNone(auto_rep["hostOverride"])
+            self.assertEqual(auto_rep["laneResolution"]["source"], "preflight-auto")
+            self.assertEqual(auto_rep["laneResolution"]["autoHostRelease"], "8.5.2")
+            self.assertEqual(auto_rep["laneResolution"]["keywordSpeakerCount"], 1)
+            self.assertIn("keyword-speaker-auto-host", {f["code"] for f in auto_rep["findings"]})
+            self.assertFalse(auto_rep["buildBlocked"])
+
+            ov_rep = scan_game_preflight(builder, str(self.game_root), None, None, None, "py3-modern", host_override="8.6.2")
+            self.assertEqual(ov_rep["targetRelease"], "8.6.2")
+            self.assertEqual(ov_rep["hostOverride"], "8.6.2")
+            self.assertEqual(ov_rep["laneResolution"]["source"], "override")
+            self.assertIn("keyword-speaker-strict-host-risk", {f["code"] for f in ov_rep["findings"]})
+            self.assertFalse(ov_rep["buildBlocked"])
+
+            # Clean source (no keyword speaker) stays on default host 8.6.2 in Auto.
+            (self.game_root / "game" / "script.rpy").write_text('define s = Character("S")\nlabel start:\n    s "hi"\n    return\n')
+            clean_rep = scan_game_preflight(builder, str(self.game_root), None, None, None, "py3-modern")
+            self.assertEqual(clean_rep["targetRelease"], "8.6.2")
+            self.assertEqual(clean_rep["laneResolution"]["source"], "lane-default")
+
 
 class PreflightRouteTests(unittest.TestCase):
     def setUp(self):

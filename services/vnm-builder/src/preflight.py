@@ -156,6 +156,7 @@ def scan_game_preflight(
     patches: list | None = None,
     game_id: str | None = None,
     lane_override: str | None = None,
+    host_override: str | None = None,
 ) -> dict:
     started = time.monotonic()
     root = Path(game_path).resolve()
@@ -386,17 +387,75 @@ def scan_game_preflight(
         monkeypatch_rpy, monkeypatch_py, native_plugin_count=len(native_plugins),
     )
 
-    # Policy target and target SDK web capabilities. In plugin lane mode scan
-    # against the lane's pinned host SDK rather than the legacy per-game target.
-    from lanes import lane_scan_target_override
-    scan_target_override, build_lane = lane_scan_target_override(str(root), target_override, explicit_lane=lane_override)
+    # Policy target and target SDK web capabilities. In plugin lane mode resolve
+    # (lane, host) together so preflight, Build Options, and the build itself scan
+    # and compile with the same host SDK.
+    from keyword_speaker import scan_keyword_speaker_usage
+    from lanes import (
+        FALLBACK_PY3_HOST_RELEASE,
+        assert_coherent_web_flags,
+        auto_py3_host_from_keyword_scan,
+        env_flag,
+        lane_host_release,
+        lane_scan_target_override,
+        py3_modern_host_release,
+        resolve_lane_and_host,
+    )
+    kw_scan = scan_keyword_speaker_usage(monkeypatch_rpy)
+    plugin_lane_mode = env_flag("WEB_PLUGIN_REGISTRY", False) or env_flag("WEB_TEMPLATE_SHELL_HOOKS", False)
+    lane_resolution: dict | None = None
+
+    if plugin_lane_mode:
+        assert_coherent_web_flags()
+        from sdk_manager import detect_renpy_version
+        engine_for_lane = detect_renpy_version(str(root))
+        default_py3_host = py3_modern_host_release()
+        fallback_host = FALLBACK_PY3_HOST_RELEASE
+        # Compute Auto host suggestion for py3-modern before final resolution.
+        resolved_probe = resolve_lane_and_host(
+            lane_override, engine_for_lane,
+            lane_routing_enabled=env_flag("WEB_LANE_ROUTING", False),
+            plugin_enabled=True,
+        )
+        default_host_for_lane = resolved_probe["hostRelease"]
+        if resolved_probe["lane"] == "py3-modern":
+            auto_host, _auto_source, auto_reason = auto_py3_host_from_keyword_scan(
+                default_host=default_py3_host,
+                keyword_speaker_count=kw_scan["keywordSpeakerCount"],
+                game_version=engine_for_lane,
+                fallback_host=fallback_host,
+            )
+        else:
+            auto_host, auto_reason = default_host_for_lane, None
+        resolved = resolve_lane_and_host(
+            lane_override, engine_for_lane,
+            host_override=host_override,
+            lane_routing_enabled=env_flag("WEB_LANE_ROUTING", False),
+            plugin_enabled=True,
+            auto_host_release=auto_host,
+        )
+        scan_target_override = resolved["hostRelease"]
+        build_lane = resolved["lane"]
+        lane_resolution = {
+            "lane": build_lane,
+            "hostRelease": resolved["hostRelease"],
+            "source": resolved["source"],
+            "defaultPy3HostRelease": default_py3_host,
+            "autoHostRelease": auto_host,
+            "autoReason": auto_reason,
+            "keywordSpeakerCount": kw_scan["keywordSpeakerCount"],
+            "keywordSpeakerNames": kw_scan["names"],
+        }
+    else:
+        scan_target_override, build_lane = lane_scan_target_override(str(root), target_override, explicit_lane=lane_override)
+
     try:
         status = builder.game_sdk_status(str(root), scan_target_override)
-        target_release = status.get("targetRelease") or status.get("release")
+        target_release = scan_target_override or (status.get("targetRelease") or status.get("release"))
         policy = status.get("policy")
         game_version = status.get("gameVersion")
     except ValueError:
-        target_release = release_version(getattr(builder, "sdk_version", None))
+        target_release = scan_target_override or release_version(getattr(builder, "sdk_version", None))
         policy = "configured"
         game_version = None
 
@@ -503,6 +562,57 @@ def scan_game_preflight(
                 "legacy .rpy constructs that the game's original engine accepted. Non-blocking."
             ),
         })
+
+    if lane_resolution and build_lane == "py3-modern" and kw_scan["keywordSpeakerCount"] > 0:
+        names_str = ", ".join(f"'{n}'" for n in kw_scan["names"])
+        src = lane_resolution["source"]
+        if src == "preflight-auto":
+            findings.append({
+                "level": "low",
+                "code": "keyword-speaker-auto-host",
+                "title": f"Auto selected host SDK {target_release} for Python-keyword speaker names",
+                "detail": lane_resolution.get("autoReason") or (
+                    f"Keyword speaker names ({names_str}) appear in {kw_scan['keywordSpeakerCount']} say line(s); "
+                    f"using host SDK {target_release}."
+                ),
+            })
+        elif src == "override":
+            if target_release != default_py3_host:
+                findings.append({
+                    "level": "low",
+                    "code": "keyword-speaker-host-override",
+                    "title": f"Keyword speaker names ({names_str}) — using host SDK {target_release} (manual override)",
+                    "detail": (
+                        f"{kw_scan['keywordSpeakerCount']} say line(s) use a Python-keyword character name. "
+                        f"Manual override selected host SDK {target_release} instead of default host {default_py3_host}; "
+                        "8.6.x strict speaker precompile rejects Python keywords as expressions while 8.5.2 parses them."
+                    ),
+                })
+            else:
+                raise_risk("moderate")
+                findings.append({
+                    "level": "moderate",
+                    "code": "keyword-speaker-strict-host-risk",
+                    "title": f"Python-keyword speaker names ({names_str}) may fail strict host SDK {target_release}",
+                    "detail": (
+                        f"{kw_scan['keywordSpeakerCount']} say line(s) name a character with a Python keyword "
+                        f"({names_str}). Ren'Py {target_release} strict speaker precompilation compiles the speaker "
+                        "name as a Python expression and rejects keywords with SyntaxError, even though runtime "
+                        "speaker lookup uses the store dictionary. Select host SDK 8.5.2 (or Auto) to avoid this. "
+                        "Non-blocking."
+                    ),
+                })
+        else:
+            raise_risk("moderate")
+            findings.append({
+                "level": "moderate",
+                "code": "keyword-speaker-strict-host-risk",
+                "title": f"Python-keyword speaker names ({names_str}) may fail host SDK {target_release}",
+                "detail": (
+                    f"{kw_scan['keywordSpeakerCount']} say line(s) use Python-keyword speaker names ({names_str}). "
+                    f"Auto could not select the 8.5.2 fallback host; consider overriding host SDK to 8.5.2 in Build Options."
+                ),
+            })
 
     if native_plugins:
         risk_level = "incompatible"
@@ -688,6 +798,8 @@ def scan_game_preflight(
         "schemaVersion": 2,
         "monkeypatchScreen": monkeypatch_screen_result,
         "buildLane": build_lane,
+        "hostOverride": host_override if plugin_lane_mode else None,
+        "laneResolution": lane_resolution,
         "targetRelease": target_release,
         "policy": policy,
         "engineVersion": game_version,
@@ -712,6 +824,7 @@ def scan_game_preflight(
                 "examples": native_plugins[:MAX_ISSUE_EXAMPLES],
             },
             "rpycAst": rpyc_summary,
+            "keywordSpeakerSource": kw_scan,
             "video": {
                 "count": len(videos),
                 "videoBytes": video_bytes,

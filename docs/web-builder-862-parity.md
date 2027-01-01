@@ -143,6 +143,17 @@ Policy summary (plugin lane mode):
   - Lifting the cap is explicit: set `PY3_MODERN_HOST_SDK` to a newer compatible release
     (`major.minor.patch`) and let its SDK Job cache it. Build Options shows the refusal
     banner and disables Start Build while a game exceeds the selected host.
+  - **Per-game host selection (implemented):** manual `hostRelease` override (`8.5.2` or
+    `8.6.2`) > preflight Auto host (`laneResolution.autoHostRelease`) > `PY3_MODERN_HOST_SDK`.
+    Auto host detects Python-keyword character/speaker names (e.g. `define class = ...`
+    followed by `class "..."` say lines, which fail 8.6.2 strict `PyExpr` precompilation on
+    source re-parse) via pure `tokenize` scanning in `keyword_speaker.py`, so preflight
+    targets `8.5.2` upfront and Build Options shows `8.5.2 (auto from preflight)` plus a
+    manual Host SDK override dropdown. An uncached override queues the SDK download Job
+    first. Safety-net fallback: Auto builds on `py3-modern` (`allowHostFallback=true`) that
+    fail `web_build` with a `SyntaxError` retry once on cached `8.5.2` when the game engine
+    is `<= 8.5.2`; explicit overrides never auto-fallback. Both `py3HostBlocksGame` and
+    `.rpyc` `hostCompatible` guards still run against the resolved host.
 - **Non-executing `.rpyc` AST/pickle fingerprint** (`src/rpyc_ast.py`, `checks.rpycAst`):
   - Inspects loose `game/` `.rpyc`, `.rpa` archive entries, and enabled patch scripts via
     `pickletools.genops` stack modeling (never imports game classes or executes code).

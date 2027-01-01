@@ -2,7 +2,13 @@ import { gameSdkStatus, prepareGameSdk } from '../services/sdkJobs.js';
 import { validatePatchSnapshot } from '../services/patches.js';
 import { getWebBuilderFlags } from '../services/featureFlags.js';
 import { candidateSandboxDomain } from '../services/buildArtifacts.js';
-import { monkeypatchBlocksAutoPromote, py3HostBlocksGame } from '../services/preflight.js';
+import {
+  SUPPORTED_PY3_HOSTS,
+  isSupportedPy3Host,
+  monkeypatchBlocksAutoPromote,
+  py3HostBlocksGame,
+  resolvePy3HostDecision,
+} from '../services/preflight.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -59,6 +65,16 @@ export default async function buildRoutes(fastify) {
         message: 'py2-pyapp lane requires WEB_PLUGIN_REGISTRY=true and WEB_TEMPLATE_SHELL_HOOKS=true on the server.',
       });
     }
+    const rawHostRelease = request.body?.hostRelease ?? null;
+    if (rawHostRelease !== null && rawHostRelease !== '') {
+      if (!flags.pluginRegistry) {
+        return reply.code(400).send({ code: 'HOST_RELEASE_REQUIRES_LANE_MODE', message: 'hostRelease override requires plugin lane mode.' });
+      }
+      if (!isSupportedPy3Host(rawHostRelease)) {
+        return reply.code(400).send({ code: 'INVALID_HOST_RELEASE', message: `hostRelease must be one of: ${SUPPORTED_PY3_HOSTS.join(', ')}` });
+      }
+    }
+    const hostOverride = rawHostRelease || null;
     const activeBuildAlreadyPresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
     const promoteOnPass = typeof request.body?.promoteOnPass === 'boolean'
       ? request.body.promoteOnPass
@@ -82,12 +98,12 @@ export default async function buildRoutes(fastify) {
     const installedPatches = usePatches ? await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } }) : [];
     const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
     await validatePatchSnapshot(gameId, patches);
-    // Resolve the effective lane so API SDK preparation and builder lane host
-    // selection agree. In plugin mode every lane pins its host SDK; in legacy
-    // mode laneHostTarget stays null and the game's SDK target policy applies.
+    // Resolve effective lane and host SDK together so API SDK preparation, Build
+    // Options display, and builder host selection all use the same host release.
     let effectiveLane = requestedLane || (flags.pluginRegistry ? 'py3-modern' : null);
-    let laneHostTarget = effectiveLane === 'py2-pyapp' ? '7.6.3' : (effectiveLane === 'py3-modern' && flags.pluginRegistry ? flags.py3ModernHostSdk : null);
     let preview = null;
+    let cachedPreflight = null;
+    try { cachedPreflight = game.webPreflightJson ? JSON.parse(game.webPreflightJson) : null; } catch { cachedPreflight = null; }
     if (flags.pluginRegistry) {
       try {
         preview = await gameSdkStatus(fastify, game);
@@ -96,9 +112,17 @@ export default async function buildRoutes(fastify) {
         const major = preview?.gameVersion ? parseInt(String(preview.gameVersion).split('.')[0], 10) : null;
         if (Number.isFinite(major) && major < 8) {
           effectiveLane = 'py2-pyapp';
-          laneHostTarget = '7.6.3';
         }
       }
+      if (hostOverride && effectiveLane === 'py2-pyapp') {
+        return reply.code(400).send({ code: 'INVALID_HOST_RELEASE', message: 'hostRelease override is only supported on py3-modern.' });
+      }
+    }
+    let laneHostTarget = null;
+    let hostDecision = null;
+    if (flags.pluginRegistry) {
+      hostDecision = resolvePy3HostDecision({ lane: effectiveLane, hostOverride, flags, preflightReport: cachedPreflight });
+      laneHostTarget = hostDecision.hostRelease;
     }
     // Refuse deterministic host-incompatible builds before queuing SDK download Jobs.
     if (effectiveLane === 'py3-modern' && laneHostTarget && py3HostBlocksGame(preview?.gameVersion, laneHostTarget)) {
@@ -107,8 +131,6 @@ export default async function buildRoutes(fastify) {
         message: `Game engine Ren'Py ${preview.gameVersion} is newer than the pinned py3-modern build host SDK ${laneHostTarget}. Set PY3_MODERN_HOST_SDK to a compatible newer release (and cache that SDK) before building.`,
       });
     }
-    let cachedPreflight = null;
-    try { cachedPreflight = game.webPreflightJson ? JSON.parse(game.webPreflightJson) : null; } catch { cachedPreflight = null; }
     const rpycAst = cachedPreflight?.checks?.rpycAst;
     if (laneHostTarget && cachedPreflight?.buildBlocked && rpycAst?.hostCompatible === false
         && cachedPreflight.targetRelease === laneHostTarget
@@ -147,6 +169,10 @@ export default async function buildRoutes(fastify) {
       if (slot !== 'active') jobInput.slot = slot;
       if (effectiveLane) jobInput.lane = effectiveLane;
       if (laneHostTarget) jobInput.hostSdkVersion = laneHostTarget;
+      if (flags.pluginRegistry && effectiveLane === 'py3-modern') {
+        jobInput.allowHostFallback = !hostOverride;
+        jobInput.hostResolutionSource = hostDecision?.source || 'lane-default';
+      }
       if (candidateId) {
         jobInput.candidateId = candidateId;
         jobInput.promoteOnPass = promoteOnPass;

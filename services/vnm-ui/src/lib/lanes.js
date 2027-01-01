@@ -16,6 +16,27 @@ export function laneHostRelease(lane, py3HostOverride = null) {
   return py3HostOverride || '8.6.2';
 }
 
+export const SUPPORTED_PY3_HOSTS = ['8.5.2', '8.6.2'];
+
+/**
+ * Preview the py3-modern build host shown in Build Options and passed to
+ * POST /build. Precedence: manual hostOverride > preflight Auto host > lane default.
+ * py2-pyapp always uses its fixed 7.6.3 host.
+ */
+export function py3HostPreview(lane, hostOverride = '', py3DefaultHost = '8.6.2', py3AutoHost = null) {
+  if (lane === 'py2-pyapp') {
+    return { hostRelease: '7.6.3', sourceLabel: 'lane fixed' };
+  }
+  const fallback = py3DefaultHost || '8.6.2';
+  if (hostOverride) {
+    return { hostRelease: hostOverride, sourceLabel: 'manual override' };
+  }
+  if (py3AutoHost && py3AutoHost !== fallback) {
+    return { hostRelease: py3AutoHost, sourceLabel: 'auto from preflight' };
+  }
+  return { hostRelease: fallback, sourceLabel: 'lane default' };
+}
+
 function releaseTriple(value) {
   const match = /^\s*(\d+)\.(\d+)\.(\d+)/.exec(String(value || ''));
   return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;

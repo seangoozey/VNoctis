@@ -41,7 +41,8 @@ test('Build Options dialog shows preflight below SDK status without breaking lay
   assert.match(modal, /max-h-\[90vh\] overflow-y-auto/);
   const panel = source('src/components/WebPreflight.jsx');
   assert.match(panel, /api\.get\(`\/games\/\$\{gameId\}\/preflight\$\{laneQuery\}`/);
-  assert.match(panel, /api\.post\(`\/games\/\$\{gameId\}\/preflight`, laneOverride \? \{ lane: laneOverride \} : \{\}\)/);
+  assert.match(panel, /api\.post\(`\/games\/\$\{gameId\}\/preflight`, body\)/);
+  assert.match(panel, /\.\.\.\(hostRelease \? \{ hostRelease \} : \{\}\)/);
   assert.match(panel, /api\.post\(`\/games\/\$\{gameId\}\/preflight\/lint`/);
   assert.match(panel, /isAdmin && \(/);
   assert.match(panel, /Static heuristics and lint cannot prove/);
@@ -49,9 +50,9 @@ test('Build Options dialog shows preflight below SDK status without breaking lay
 
 test('Target-SDK lint section is hidden when plugin registry mode is active', () => {
   const modal = source('src/components/GameDetailModal.jsx');
-  assert.match(modal, /<WebPreflight gameId=\{gameId\} pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\} laneOverride=\{laneOverride\} onReportChange=\{setBuildPreflightData\} \/>/);
+  assert.match(modal, /<WebPreflight gameId=\{gameId\}[^>]*pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\}[^>]*laneOverride=\{laneOverride\}[^>]*onReportChange=\{setBuildPreflightData\} \/>/);
   const panel = source('src/components/WebPreflight.jsx');
-  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false, laneOverride = '', onReportChange = null \}\)/);
+  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null \}\)/);
   assert.match(panel, /\{!pluginMode && \(\s*<div className="mt-3 border-t border-white\/10 pt-3" data-testid="target-sdk-lint-section">/);
   assert.match(panel, /Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability\./);
 });
@@ -61,7 +62,7 @@ test('Preflight labels lane host scans, lane overrides, and build-route failure 
   assert.match(panel, /host SDK <span className="font-mono text-gray-200">\{report\.targetRelease \|\| '—'\}<\/span>/);
   assert.match(panel, /data-testid="preflight-stale-banner"/);
   assert.match(panel, /currentScanTargetRelease/);
-  assert.match(panel, /\[gameId, isAdmin, laneOverride\]/);
+  assert.match(panel, /\[gameId, isAdmin, laneOverride, hostRelease\]/);
 
   const modal = source('src/components/GameDetailModal.jsx');
   assert.match(modal, /game\.activeWebHostSdkVersion/);

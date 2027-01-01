@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', onReportChange = null }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -19,7 +19,10 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
   const [showIssues, setShowIssues] = useState(false);
   const [showLog, setShowLog] = useState(false);
   const autoScanForGame = useRef(null);
-  const laneQuery = laneOverride ? `?lane=${encodeURIComponent(laneOverride)}` : '';
+  const queryParams = new URLSearchParams();
+  if (laneOverride) queryParams.set('lane', laneOverride);
+  if (hostRelease) queryParams.set('hostRelease', hostRelease);
+  const laneQuery = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
   useEffect(() => {
     const controller = new AbortController();
@@ -44,13 +47,14 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
       });
     return () => { active = false; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, isAdmin, laneOverride]);
+  }, [gameId, isAdmin, laneOverride, hostRelease]);
 
   async function runScan() {
     setScanBusy(true);
     setError('');
     try {
-      const result = await api.post(`/games/${gameId}/preflight`, laneOverride ? { lane: laneOverride } : {});
+      const body = { ...(laneOverride ? { lane: laneOverride } : {}), ...(hostRelease ? { hostRelease } : {}) };
+      const result = await api.post(`/games/${gameId}/preflight`, body);
       setData(result);
     } catch (reason) {
       setError(reason.message || 'Preflight scan failed.');
@@ -105,6 +109,11 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
               : <>Checked for target SDK <span className="font-mono text-gray-200">{report.targetRelease || data?.currentTargetRelease || '—'}</span></>}
             {` · ${report.durationMs < 1000 ? `${report.durationMs} ms` : `${(report.durationMs / 1000).toFixed(1)} s`}`}
           </p>
+          {report.laneResolution?.source === 'preflight-auto' && (
+            <p className="text-[11px] text-sky-300" data-testid="preflight-auto-host-line">
+              Auto host resolution chose SDK {report.laneResolution.hostRelease} (preflight source syntax match; {report.laneResolution.keywordSpeakerCount || 0} keyword speaker line(s)).
+            </p>
+          )}
           {data?.staleTarget && (
             <p className="text-xs text-amber-300" data-testid="preflight-stale-banner">
               {pluginMode || data?.lanePluginMode

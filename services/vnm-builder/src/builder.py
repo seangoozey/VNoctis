@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import time
@@ -32,7 +33,14 @@ from sdk_policy import resolve_sdk_target
 from startup import prepare_startup
 from startup_web import publish_startup_scheduler
 from script_normalizer import normalize_game_overlay, source_profile_for_engine
-from lanes import LANES, assert_coherent_web_flags, lane_host_release, resolve_lane
+from lanes import (
+    FALLBACK_PY3_HOST_RELEASE,
+    LANES,
+    assert_coherent_web_flags,
+    lane_host_release,
+    resolve_lane,
+    resolve_lane_and_host,
+)
 from logger import setup_logger
 
 logger = setup_logger("vnm-builder.builder")
@@ -317,6 +325,130 @@ class RenPyBuilder:
         lane: str | None = None,
         plugin_overrides: dict | None = None,
         candidate_id: str | None = None,
+        host_sdk_version: str | None = None,
+        allow_host_fallback: bool = False,
+    ):
+        """Public build entry point with bounded one-time py3 host fallback.
+
+        In Auto host mode (allow_host_fallback=True), if a py3-modern build on a
+        newer host fails web_build with a source SyntaxError and the game engine
+        is allowed on the legacy-compatible 8.5.2 host, retry once on 8.5.2 with
+        clean staging/overlay state. Explicit host overrides never auto-retry.
+        """
+        try:
+            return await self._build_game_once(
+                job_id=job_id, game_id=game_id, game_path=game_path, log_callback=log_callback,
+                compress_assets=compress_assets, force_recompress=force_recompress,
+                patches=patches, sdk_target=sdk_target, target_subdir=target_subdir,
+                lane=lane, plugin_overrides=plugin_overrides, candidate_id=candidate_id,
+                host_sdk_version=host_sdk_version, defer_failure_notify=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as first_exc:
+            if not self._can_auto_fallback_py3_host(
+                first_exc, game_path, lane, host_sdk_version, allow_host_fallback, job_id,
+            ):
+                failed_extra = getattr(first_exc, "vnm_failed_extra", None) or {}
+                await self._notify_api_status(
+                    job_id, "failed", error=str(first_exc),
+                    stage=getattr(first_exc, "vnm_failure_stage", None),
+                    extra=failed_extra or None,
+                )
+                raise
+
+            initial_host = host_sdk_version or lane_host_release("py3-modern")
+            log_file = self.logs_dir / f"{job_id}.log"
+            fallback_line = (
+                f"[vnm-builder] Host SDK {initial_host} failed script compilation with a Python SyntaxError; "
+                f"retrying once with legacy-compatible host SDK {FALLBACK_PY3_HOST_RELEASE} "
+                "(Auto host fallback — staging directory reset)."
+            )
+            try:
+                with open(log_file, "a", encoding="utf-8") as fh:
+                    fh.write(fallback_line + "\n")
+            except OSError:
+                pass
+            await log_callback(fallback_line)
+            logger.warning("Auto host fallback triggered for job=%s: %s -> %s (%s)", job_id, initial_host, FALLBACK_PY3_HOST_RELEASE, str(first_exc)[:200])
+            try:
+                return await self._build_game_once(
+                    job_id=job_id, game_id=game_id, game_path=game_path, log_callback=log_callback,
+                    compress_assets=compress_assets, force_recompress=force_recompress,
+                    patches=patches, sdk_target=sdk_target, target_subdir=target_subdir,
+                    lane=lane, plugin_overrides=plugin_overrides, candidate_id=candidate_id,
+                    host_sdk_version=FALLBACK_PY3_HOST_RELEASE, defer_failure_notify=False,
+                )
+            except Exception as second_exc:
+                with open(log_file, "a", encoding="utf-8") as fh:
+                    fh.write(f"[vnm-builder] Retry on host SDK {FALLBACK_PY3_HOST_RELEASE} also failed: {str(second_exc)[:300]}\n")
+                raise
+
+    def _can_auto_fallback_py3_host(
+        self,
+        exc: Exception,
+        game_path: str,
+        lane: str | None,
+        host_sdk_version: str | None,
+        allow_host_fallback: bool,
+        job_id: str,
+    ) -> bool:
+        """True only for eligible Auto py3-modern SyntaxError source-compile failures."""
+        try:
+            if not allow_host_fallback or not _env_flag("WEB_PLUGIN_REGISTRY"):
+                return False
+            game_version = detect_renpy_version(game_path)
+            from sdk_manager import release_version
+            initial_host = host_sdk_version or lane_host_release("py3-modern")
+            if release_version(initial_host) == FALLBACK_PY3_HOST_RELEASE:
+                return False
+            eff_lane = resolve_lane(lane, game_version, _env_flag("WEB_LANE_ROUTING"), True)
+            if eff_lane != "py3-modern":
+                return False
+            from rpyc_ast import game_engine_too_new_reason
+            if game_engine_too_new_reason(game_version, FALLBACK_PY3_HOST_RELEASE, "py3-modern"):
+                return False
+            # Fallback host must be cached (versioned cache dir or matching default SDK).
+            cached_fallback = self.sdk_manager.cached(FALLBACK_PY3_HOST_RELEASE)
+            default_root_match = (
+                release_version(getattr(self, "sdk_version", None)) == FALLBACK_PY3_HOST_RELEASE
+                and Path(getattr(self, "sdk_path", "")).is_dir()
+            )
+            if cached_fallback is None and not default_root_match:
+                return False
+            # Only retry source syntax failures from web_build (never SDK/download/network errors).
+            msg = str(exc)
+            if "web_build command failed" not in msg:
+                return False
+            syntax_pat = re.compile(r"SyntaxError|invalid syntax", re.IGNORECASE)
+            if syntax_pat.search(msg):
+                return True
+            log_file = self.logs_dir / f"{job_id}.log"
+            if log_file.is_file():
+                with open(log_file, "rb") as fh:
+                    fh.seek(max(0, log_file.stat().st_size - 65536))
+                    tail = fh.read().decode("utf-8", errors="replace")
+                return bool(syntax_pat.search(tail))
+            return False
+        except Exception:
+            return False
+
+    async def _build_game_once(
+        self,
+        job_id: str,
+        game_id: str,
+        game_path: str,
+        log_callback,
+        compress_assets: bool = True,
+        force_recompress: bool = False,
+        patches: list | None = None,
+        sdk_target: str | None = None,
+        target_subdir: str | None = None,
+        lane: str | None = None,
+        plugin_overrides: dict | None = None,
+        candidate_id: str | None = None,
+        host_sdk_version: str | None = None,
+        defer_failure_notify: bool = False,
     ):
         """Execute the Ren'Py web build for a game.
 
@@ -380,9 +512,20 @@ class RenPyBuilder:
             except ValueError as flag_exc:
                 failure_stage = "config-flags"
                 raise RuntimeError(str(flag_exc)) from flag_exc
+            host_source = None
             try:
                 effective_lane = resolve_lane(lane, game_version, lane_routing, plugin_mode)
-                host_release_pin = lane_host_release(effective_lane) if plugin_mode else None
+                if plugin_mode:
+                    host_info = resolve_lane_and_host(
+                        lane, game_version,
+                        resolved_host=host_sdk_version,
+                        lane_routing_enabled=lane_routing,
+                        plugin_enabled=True,
+                    )
+                    host_release_pin = host_info["hostRelease"]
+                    host_source = host_info["source"]
+                else:
+                    host_release_pin = None
             except ValueError:
                 failure_stage = "lane-routing"
                 raise
@@ -408,7 +551,7 @@ class RenPyBuilder:
             if plugin_mode:
                 await _log(
                     f"[vnm-builder] Web lane: {effective_lane} "
-                    f"(pinned host SDK release {host_release_pin}, building with {sdk_version})"
+                    f"(host SDK release {host_release_pin} [{host_source}], building with {sdk_version})"
                 )
             if plugin_mode and effective_lane == "py2-pyapp":
                 if not (Path(sdk_path) / "web" / "index.js").is_file() or not (Path(sdk_path) / "web" / "index.wasm").is_file():
@@ -799,6 +942,11 @@ class RenPyBuilder:
             failed_extra = dict(callback_extra)
             if exit_code is not None:
                 failed_extra["exitCode"] = exit_code
+            exc.vnm_failure_stage = failure_stage
+            exc.vnm_exit_code = exit_code
+            exc.vnm_failed_extra = failed_extra
+            if defer_failure_notify:
+                raise
             await self._notify_api_status(
                 job_id, "failed", error=error_msg, stage=failure_stage, extra=failed_extra or None,
             )

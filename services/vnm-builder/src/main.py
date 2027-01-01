@@ -132,6 +132,8 @@ class BuildRequest(BaseModel):
     lane: str | None = None
     pluginOverrides: dict | None = None
     candidateId: str | None = None
+    hostSdkVersion: str | None = None
+    allowHostFallback: bool = False
 
 
 class VerifyCandidateRequest(BaseModel):
@@ -282,6 +284,7 @@ class PreflightRequest(BaseModel):
     sdkTarget: str | None = None
     patches: list[dict] = Field(default_factory=list)
     lane: str | None = None
+    hostOverride: str | None = None
 
 
 class LintPreflightRequest(BaseModel):
@@ -309,6 +312,14 @@ async def web_preflight(body: PreflightRequest):
     _validate_preflight_request(body.gamePath, body.sdkTarget)
     if body.lane is not None and body.lane not in ("py3-modern", "py2-pyapp"):
         raise HTTPException(status_code=400, detail="lane must be py3-modern or py2-pyapp")
+    if body.hostOverride is not None:
+        from lanes import validate_py3_host_release
+        try:
+            validate_py3_host_release(body.hostOverride)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if body.lane == "py2-pyapp":
+            raise HTTPException(status_code=400, detail="hostOverride is only supported on py3-modern")
     try:
         return await owned_file_work(
             scan_game_preflight,
@@ -318,6 +329,7 @@ async def web_preflight(body: PreflightRequest):
             body.patches,
             body.gameId,
             body.lane,
+            body.hostOverride,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -410,6 +422,8 @@ async def start_build(body: BuildRequest):
         raise HTTPException(status_code=400, detail="sdkTarget must be an exact major.minor.patch release")
     if body.lane is not None and body.lane not in ("py3-modern", "py2-pyapp"):
         raise HTTPException(status_code=400, detail="lane must be py3-modern or py2-pyapp")
+    if body.hostSdkVersion is not None and release_version(body.hostSdkVersion) != body.hostSdkVersion:
+        raise HTTPException(status_code=400, detail="hostSdkVersion must be an exact major.minor.patch release")
     if body.candidateId is not None and not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", body.candidateId):
         raise HTTPException(status_code=400, detail="candidateId must be a UUID string")
     if body.candidateId and body.targetSubdir and body.targetSubdir != f".vnm-candidates/{body.gameId}/{body.candidateId}":
@@ -428,6 +442,8 @@ async def start_build(body: BuildRequest):
         lane=body.lane,
         plugin_overrides=body.pluginOverrides,
         candidate_id=body.candidateId,
+        host_sdk_version=body.hostSdkVersion,
+        allow_host_fallback=body.allowHostFallback,
     )
 
     return BuildAccepted(jobId=body.jobId)

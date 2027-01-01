@@ -16,9 +16,19 @@ promotions. Feature flags default to `false` (legacy v1.3 behavior).
 - **Pinned lane hosts in plugin mode:**
   - `py2-pyapp` always compiles with pinned host SDK `7.6.3` (pyapp runtime, Python 2.7,
     online play only, `offlineSupported: false`, default save domain `py2`).
-  - `py3-modern` compiles with pinned lane host `8.6.2` by default (`PY3_MODERN_HOST_SDK`
-    can override; **not** the game's target dropdown). Production saves use the
-    legacy `default` save domain once promoted; candidate test builds always use
+  - `py3-modern` compiles with lane default host `8.6.2` (`PY3_MODERN_HOST_SDK` sets the
+    server default; **not** the game's target dropdown). Per-game host is resolved
+    upfront via `resolve_lane_and_host` + API `resolvePy3HostDecision` with precedence:
+    manual Build Options `hostRelease` override (supported hosts `8.5.2`, `8.6.2`)
+    > preflight Auto host (`laneResolution.autoHostRelease`, stored when preflight is
+    rescanned) > `PY3_MODERN_HOST_SDK` default. Preflight Auto picks `8.5.2` when its
+    Python `tokenize` keyword-speaker scan finds `define`/`default` speakers named with
+    Python keywords (e.g. `class`) that 8.6.2 strict expression precompilation rejects.
+    In Auto mode only (`allowHostFallback=true`), a `py3-modern` `web_build` failure
+    caused by a `SyntaxError`/`invalid syntax` retries **once** on cached host `8.5.2`
+    (when the game engine is `<= 8.5.2`) with clean staging/overlay state and a single
+    final API status callback; manual overrides never auto-retry. Production saves use
+    the legacy `default` save domain once promoted; candidate test builds always use
     isolated `cand-<12hex>` sandbox domains so test saves never touch production saves.
 - **Candidate safety:** with `WEB_PLAYWRIGHT_GATE=true`, every build stages into a
   candidate slot first. Existing active web builds are never overwritten by
@@ -212,9 +222,13 @@ How `--build` isolation works:
   first — matrix script does not itself run the API's SDK job queue).
 
 `py3-modern` default host is `8.6.2` (see `docs/web-builder-862-parity.md` §6). Preflight and
-`POST /build` refuse Py3 games whose engine release exceeds the pinned host and `.rpyc`
-games whose `PyExpr`/protocol schema the host cannot unpickle. To roll back host only,
-set `PY3_MODERN_HOST_SDK=8.5.2` and recreate `vnm-api` and `vnm-builder`.
+`POST /build` refuse Py3 games whose engine release exceeds the resolved host (against
+both the lane default and `8.5.2` where applicable) and `.rpyc` games whose `PyExpr`/protocol
+schema the host cannot unpickle. Per-game host override is `hostRelease` on
+`POST /build/:gameId` and `/games/:gameId/preflight` (preflight `hostOverride` in the builder
+`/preflight` payload); `hostRelease` is rejected (`400`) on `py2-pyapp`. To roll back the
+server-wide default host only, set `PY3_MODERN_HOST_SDK=8.5.2` and recreate `vnm-api` and
+`vnm-builder`.
 
 ## 4. Rollback below the database migration (full release rollback)
 

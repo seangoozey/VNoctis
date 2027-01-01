@@ -2,13 +2,59 @@ import { gameSdkStatus } from './sdkJobs.js';
 import { getWebBuilderFlags } from './featureFlags.js';
 
 export const VALID_PREFLIGHT_LANES = ['py3-modern', 'py2-pyapp'];
+export const SUPPORTED_PY3_HOSTS = ['8.5.2', '8.6.2'];
+
+export function isSupportedPy3Host(value) {
+  return SUPPORTED_PY3_HOSTS.includes(value);
+}
+
+function preflightAutoHostFromReport(flags, lane, preflightReport) {
+  if (lane !== 'py3-modern' || !preflightReport) return null;
+  const lr = preflightReport.laneResolution;
+  if (!lr || lr.lane !== 'py3-modern') return null;
+  const currentDefault = flags?.py3ModernHostSdk || '8.6.2';
+  // Only trust stored Auto selection if PY3_MODERN_HOST_SDK default is unchanged.
+  if (lr.defaultPy3HostRelease !== currentDefault) return null;
+  return isSupportedPy3Host(lr.autoHostRelease) ? lr.autoHostRelease : null;
+}
+
+/**
+ * Mirror lanes.py resolve_lane_and_host for py3-modern host decisions.
+ * Precedence: explicit hostOverride > preflight Auto host > PY3_MODERN_HOST_SDK default.
+ */
+export function resolvePy3HostDecision({ lane, hostOverride = null, flags, preflightReport = null }) {
+  const defaultHostRelease = flags?.py3ModernHostSdk || '8.6.2';
+  if (lane === 'py2-pyapp') {
+    if (hostOverride !== null && hostOverride !== '' && hostOverride !== '7.6.3') {
+      throw new Error('hostRelease override is only supported on py3-modern.');
+    }
+    return { hostRelease: '7.6.3', source: 'lane-pin', reason: null, defaultHostRelease };
+  }
+  if (hostOverride !== null && hostOverride !== '') {
+    if (!isSupportedPy3Host(hostOverride)) {
+      throw new Error(`hostRelease must be one of: ${SUPPORTED_PY3_HOSTS.join(', ')}`);
+    }
+    return { hostRelease: hostOverride, source: 'override', reason: null, defaultHostRelease };
+  }
+  const autoHost = preflightAutoHostFromReport(flags, 'py3-modern', preflightReport);
+  if (autoHost && autoHost !== defaultHostRelease) {
+    return {
+      hostRelease: autoHost,
+      source: 'preflight-auto',
+      reason: preflightReport.laneResolution?.autoReason || null,
+      defaultHostRelease,
+    };
+  }
+  return { hostRelease: defaultHostRelease, source: 'lane-default', reason: null, defaultHostRelease };
+}
 
 /**
  * Mirror lanes.py lane_scan_target_override on the API side so preflight/lint
  * staleness compares against the host SDK the scan actually used (lane host in
- * plugin lane mode, legacy game target otherwise).
+ * plugin lane mode, legacy game target otherwise). Return shape intentionally
+ * stays { laneMode, lane, hostRelease } (asserted with deepEqual in tests).
  */
-export function resolveLaneScanTarget(flags, gameVersion, expectedLane = null) {
+export function resolveLaneScanTarget(flags, gameVersion, expectedLane = null, hostOverride = null, preflightReport = null) {
   if (!flags?.pluginRegistry || flags.flagMismatch) {
     return { laneMode: false, lane: null, hostRelease: null };
   }
@@ -21,11 +67,13 @@ export function resolveLaneScanTarget(flags, gameVersion, expectedLane = null) {
   } else {
     lane = 'py3-modern';
   }
-  return {
-    laneMode: true,
-    lane,
-    hostRelease: lane === 'py2-pyapp' ? '7.6.3' : (flags.py3ModernHostSdk || '8.6.2'),
-  };
+  let hostRelease;
+  if (lane === 'py2-pyapp') {
+    hostRelease = '7.6.3';
+  } else {
+    hostRelease = resolvePy3HostDecision({ lane, hostOverride, flags, preflightReport }).hostRelease;
+  }
+  return { laneMode: true, lane, hostRelease };
 }
 
 const builderUrl = () => process.env.BUILDER_URL || 'http://vnm-builder:3002';
@@ -56,7 +104,7 @@ function parseJson(value) {
   try { return JSON.parse(value); } catch { return null; }
 }
 
-export async function preflightPayload(app, game, expectedLane = null) {
+export async function preflightPayload(app, game, expectedLane = null, hostOverride = null) {
   const report = parseJson(game.webPreflightJson);
   const lint = parseJson(game.webLintJson);
   let currentTargetRelease = null;
@@ -67,12 +115,13 @@ export async function preflightPayload(app, game, expectedLane = null) {
     gameVersion = status.gameVersion || null;
   } catch { /* Builder unreachable: report unknown rather than falsely marking stale. */ }
 
-  const scan = resolveLaneScanTarget(getWebBuilderFlags(), gameVersion, expectedLane);
+  const scan = resolveLaneScanTarget(getWebBuilderFlags(), gameVersion, expectedLane, hostOverride, report);
   const currentScanTargetRelease = scan.laneMode ? scan.hostRelease : currentTargetRelease;
   const isStaleAgainstScanHost = item => Boolean(
     item && (
       (currentScanTargetRelease && item.targetRelease !== currentScanTargetRelease)
       || (scan.laneMode ? item.buildLane !== scan.lane : Boolean(item.buildLane))
+      || (scan.laneMode ? (item.hostOverride || null) !== (hostOverride || null) : false)
     ),
   );
   const staleTarget = isStaleAgainstScanHost(report);

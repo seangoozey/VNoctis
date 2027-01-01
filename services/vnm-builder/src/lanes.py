@@ -36,6 +36,11 @@ LANES: dict[str, LaneConfig] = {
 
 DEFAULT_PY3_MODERN_HOST_RELEASE = "8.6.2"
 PY3_MODERN_HOST_ENV = "PY3_MODERN_HOST_SDK"
+PY2_PYAPP_HOST_RELEASE = "7.6.3"
+FALLBACK_PY3_HOST_RELEASE = "8.5.2"
+# py3-modern hosts with verified plugin fingerprints and web build support for
+# per-game selection/fallback. Global PY3_MODERN_HOST_SDK env default still works.
+SUPPORTED_PY3_HOST_RELEASES = ("8.5.2", "8.6.2")
 _RELEASE_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -90,14 +95,15 @@ def assert_coherent_web_flags(environ: dict | None = None) -> bool:
 
 
 def lane_scan_target_override(game_path: str, requested_override: str | None,
-                              explicit_lane: str | None = None) -> tuple[str | None, str | None]:
+                              explicit_lane: str | None = None,
+                              host_override: str | None = None,
+                              auto_host_release: str | None = None) -> tuple[str | None, str | None]:
     """Resolve target SDK override and effective lane for preflight / lint scans.
 
-    In plugin lane mode, preflight and engine lint must inspect the same pinned
-    lane host SDK that a build on that lane will actually compile with
-    (not the game's legacy sdkTargetRelease dropdown). explicit_lane optionally
-    overrides the lane default (matching a Build Options lane override). In
-    legacy mode, requested override is returned untouched.
+    In plugin lane mode, preflight and engine lint must inspect the resolved host
+    SDK that a build on that lane will actually compile with. explicit_lane and
+    optional host_override match Build Options lane/host overrides. In legacy
+    mode, requested override is returned untouched.
     """
     plugin_mode = env_flag("WEB_PLUGIN_REGISTRY", False)
     shell_hooks = env_flag("WEB_TEMPLATE_SHELL_HOOKS", False)
@@ -108,8 +114,14 @@ def lane_scan_target_override(game_path: str, requested_override: str | None,
     assert_coherent_web_flags()
     from sdk_manager import detect_renpy_version
     engine_version = detect_renpy_version(game_path)
-    lane = resolve_lane(explicit_lane, engine_version, env_flag("WEB_LANE_ROUTING", False), True)
-    return lane_host_release(lane), lane
+    resolved = resolve_lane_and_host(
+        explicit_lane, engine_version,
+        host_override=host_override,
+        lane_routing_enabled=env_flag("WEB_LANE_ROUTING", False),
+        plugin_enabled=True,
+        auto_host_release=auto_host_release,
+    )
+    return resolved["hostRelease"], resolved["lane"]
 
 
 def lane_for_engine_version(engine_version: str | None, default: str = "py3-modern") -> str:
@@ -133,3 +145,97 @@ def resolve_lane(explicit_lane: str | None, engine_version: str | None,
     if plugin_enabled and lane_routing_enabled:
         return lane_for_engine_version(engine_version)
     return "py3-modern"
+
+
+def validate_py3_host_release(value: str) -> str:
+    """Validate an explicit py3-modern host release override (X.Y.Z in supported set)."""
+    cleaned = str(value or "").strip()
+    if not _RELEASE_RE.match(cleaned) or cleaned not in SUPPORTED_PY3_HOST_RELEASES:
+        allowed = ", ".join(SUPPORTED_PY3_HOST_RELEASES)
+        raise ValueError(f"py3-modern hostRelease must be one of: {allowed} (got {value!r})")
+    return cleaned
+
+
+def validate_resolved_py3_host_version(value: str, environ: dict | None = None) -> str:
+    """Validate hostSdkVersion from job input (supported set or configured default)."""
+    cleaned = str(value or "").strip()
+    configured = py3_modern_host_release(environ)
+    if cleaned in SUPPORTED_PY3_HOST_RELEASES or cleaned == configured:
+        return cleaned
+    raise ValueError(
+        f"Unsupported py3-modern host SDK release {value!r}; supported per-game hosts: "
+        f"{', '.join(SUPPORTED_PY3_HOST_RELEASES)} (or configured default {configured})"
+    )
+
+
+def resolve_lane_and_host(
+    explicit_lane: str | None,
+    engine_version: str | None,
+    *,
+    host_override: str | None = None,
+    resolved_host: str | None = None,
+    lane_routing_enabled: bool = False,
+    plugin_enabled: bool = True,
+    auto_host_release: str | None = None,
+    environ: dict | None = None,
+) -> dict:
+    """Resolve lane and host SDK together so UI/preflight/build share one answer.
+
+    Precedence for py3-modern: host_override (manual per-game choice) > resolved_host
+    (host already resolved by API job input) > auto_host_release (preflight Auto)
+    > lane-default (PY3_MODERN_HOST_SDK or 8.6.2).
+
+    Returns {lane, hostRelease, source} with source in:
+      lane-pin, override, job-resolved, preflight-auto, lane-default.
+    """
+    lane = resolve_lane(explicit_lane, engine_version, lane_routing_enabled, plugin_enabled)
+    if lane == "py2-pyapp":
+        for cand in (host_override, resolved_host):
+            if cand not in (None, "", PY2_PYAPP_HOST_RELEASE):
+                raise ValueError("py2-pyapp lane host SDK is fixed at 7.6.3 (hostRelease override not allowed)")
+        return {"lane": lane, "hostRelease": PY2_PYAPP_HOST_RELEASE, "source": "lane-pin"}
+
+    if host_override not in (None, ""):
+        return {"lane": lane, "hostRelease": validate_py3_host_release(host_override), "source": "override"}
+    if resolved_host not in (None, ""):
+        return {
+            "lane": lane,
+            "hostRelease": validate_resolved_py3_host_version(resolved_host, environ),
+            "source": "job-resolved",
+        }
+    if auto_host_release not in (None, ""):
+        validated_auto = validate_py3_host_release(auto_host_release)
+        if validated_auto != py3_modern_host_release(environ):
+            return {"lane": lane, "hostRelease": validated_auto, "source": "preflight-auto"}
+    return {
+        "lane": lane,
+        "hostRelease": py3_modern_host_release(environ),
+        "source": "lane-default",
+    }
+
+
+def auto_py3_host_from_keyword_scan(
+    *,
+    default_host: str,
+    keyword_speaker_count: int,
+    game_version: str | None,
+    fallback_host: str = FALLBACK_PY3_HOST_RELEASE,
+) -> tuple[str, str, str | None]:
+    """Compute Auto py3 host from preflight keyword-speaker scan.
+
+    Returns (host_release, source_code, reason). Only switches away from
+    default_host when keyword-speaker say syntax was actually found and the
+    game engine release is allowed on fallback_host.
+    """
+    if keyword_speaker_count <= 0 or default_host == fallback_host:
+        return default_host, "lane-default", None
+    from rpyc_ast import game_engine_too_new_reason
+    blocked = game_engine_too_new_reason(game_version, fallback_host, "py3-modern")
+    if blocked:
+        return default_host, "lane-default", None
+    reason = (
+        f"Found {keyword_speaker_count} .rpy say line(s) using a Python-keyword speaker name "
+        f"(strict {default_host} expression precompile rejects keyword names like 'class'), so Auto "
+        f"selected host SDK {fallback_host}, whose parser accepts them."
+    )
+    return fallback_host, "preflight-auto", reason
