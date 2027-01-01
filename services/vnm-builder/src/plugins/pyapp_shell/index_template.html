@@ -699,6 +699,19 @@
           ov.querySelector('#vnm-exception-traceback').textContent = tb;
           ov.style.display = 'flex';
         }
+        function isEngineQuit() {
+          // RenPyWeb writes Bye! on fatal exit. When Ren'Py's native _exception
+          // screen is shown (with Rollback/Ignore buttons), status is not Bye! —
+          // leave that screen alone so Ignore/Rollback keep working.
+          var s1 = '';
+          var s2 = '';
+          try { var el = document.getElementById('status'); if (el) s1 = String(el.textContent || '').toLowerCase(); } catch (e) {}
+          try {
+            var m = window.Module && Module.setStatus && Module.setStatus.last;
+            if (m && m.text) s2 = String(m.text).toLowerCase();
+          } catch (e) {}
+          return s1.indexOf('bye!') === 0 || s2.indexOf('bye!') === 0;
+        }
         setInterval(function () {
           var tb = window.__vnmLastTraceback || '';
           if (!tb) {
@@ -715,7 +728,7 @@
           }
           if (tb) {
             window.__vnmLastTraceback = tb;
-            if (tb !== dismissed && (tb !== lastShown || !document.getElementById('vnm-exception-overlay'))) show(tb);
+            if (tb !== dismissed && isEngineQuit() && (tb !== lastShown || !document.getElementById('vnm-exception-overlay'))) show(tb);
           }
         }, 1000);
       })();

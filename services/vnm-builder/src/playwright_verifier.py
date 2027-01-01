@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 10
+VERIFIER_VERSION = 11
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -445,16 +445,20 @@ def _exception_summary_line(text: str) -> str:
 def _js_runtime_exit_failure(d: dict) -> str | None:
     """Pure classifier for _FS_RUNTIME_EXIT_JS output: returns summary or None.
 
-    Post-boot only — a healthy post-boot session never has a status of Bye! or a
-    non-empty fatal traceback.txt in Emscripten FS.
+    Flags engine exit (Bye!) only — NOT tracebacks written while the native
+    _exception screen is up, because its Ignore button resumes play and leaves
+    traceback.txt on disk. Post-Ignore games stay in normal running status.
     """
     if not isinstance(d, dict):
         return None
-    tb = str(d.get("traceback") or "").strip()
-    if tb:
-        return _exception_summary_line(tb)
-    st = str(d.get("status") or d.get("modLastStatus") or "").strip().lower()
-    if st.startswith("bye!"):
+    statuses = [
+        str(d.get("status") or "").strip().lower(),
+        str(d.get("modLastStatus") or "").strip().lower(),
+    ]
+    if any(s.startswith("bye!") for s in statuses):
+        tb = str(d.get("traceback") or "").strip()
+        if tb:
+            return _exception_summary_line(tb)
         return "Engine exited with status Bye! (no Python traceback file)"
     return None
 
@@ -721,8 +725,11 @@ def run_web_build_verification(
                                 if fs_tb and not out.get("tracebackText"):
                                     out["tracebackText"] = fs_tb[:6000]
                                     out["tracebackFromFs"] = True
-                                st = str(d.get("status") or d.get("modLastStatus") or "").strip().lower()
-                                if st.startswith("bye!"):
+                                statuses = [
+                                    str(d.get("status") or "").strip().lower(),
+                                    str(d.get("modLastStatus") or "").strip().lower(),
+                                ]
+                                if any(s.startswith("bye!") for s in statuses):
                                     out["engineQuit"] = True
                         except Exception:
                             pass
@@ -1154,7 +1161,11 @@ def run_web_build_verification(
                 failed_checks = []
                 timeout_checks = []
                 late_exc = probe_runtime_exception()
-                if late_exc.get("onExceptionScreen") or late_exc.get("engineQuit") or (late_exc.get("tracebackFromFs") and late_exc.get("tracebackText")):
+                if (
+                    late_exc.get("onExceptionScreen")
+                    or late_exc.get("engineQuit")
+                    or (late_exc.get("tracebackFromFs") and late_exc.get("tracebackText") and late_exc.get("bridgeOk") is False)
+                ):
                     tb_text = late_exc.get("tracebackText") or ""
                     report["metrics"]["runtimeException"] = tb_text[-3000:]
                     if not tb_text and late_exc.get("scopeKeys"):

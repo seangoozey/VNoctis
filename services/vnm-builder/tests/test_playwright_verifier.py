@@ -98,10 +98,12 @@ class ConsoleFilterAndSummaryTests(unittest.TestCase):
         self.assertIsNone(_js_runtime_exit_failure({"status": "", "modLastStatus": "", "traceback": ""}))
         self.assertIsNone(_js_runtime_exit_failure({"status": "Preparing...", "modLastStatus": "Preparing...", "traceback": ""}))
         self.assertIsNone(_js_runtime_exit_failure(None))
-        # Bye! with or without a traceback file is a failure.
+        # Traceback file WITHOUT engine exit (e.g. Ignore clicked or auto-handled exception) is NOT a failure.
+        tb = "While running game code:\n  File \"game/script.rpy\", line 9\nTypeError: 'float' object has no attribute '__getitem__'\nRen'Py 7.6.3\n"
+        self.assertIsNone(_js_runtime_exit_failure({"status": "", "modLastStatus": "", "traceback": tb}))
+        # Bye! with or without a traceback file is a failure (status OR modLastStatus carrying Bye!).
         self.assertIn("Bye!", _js_runtime_exit_failure({"status": "Bye!", "modLastStatus": "Bye!", "traceback": ""}))
         self.assertIn("Bye!", _js_runtime_exit_failure({"status": "", "modLastStatus": "Bye!", "traceback": ""}))
-        tb = "While running game code:\n  File \"game/script.rpy\", line 9\nTypeError: 'float' object has no attribute '__getitem__'\nRen'Py 7.6.3\n"
         self.assertEqual(
             _js_runtime_exit_failure({"status": "Bye!", "traceback": tb}),
             "TypeError: 'float' object has no attribute '__getitem__'",
@@ -234,7 +236,7 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
         import ast
         from playwright_verifier import build_movie_probe_script, VERIFIER_VERSION
 
-        self.assertEqual(VERIFIER_VERSION, 10)
+        self.assertEqual(VERIFIER_VERSION, 11)
         src = build_movie_probe_script("videos/other/my clip.webm", "_vnm_verify_mv")
         self.assertIn("webaudioVideoSupported", src)
         tree = ast.parse(src)
@@ -263,7 +265,7 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
             },
         }
         s = concise_summary(rep)
-        self.assertEqual(s["verifierVersion"], 10)
+        self.assertEqual(s["verifierVersion"], 11)
         self.assertEqual(s["metrics"]["movieError"], "example error")
         self.assertEqual(s["metrics"]["movieProbeDiag"], {"remoteType": None, "loadableAudio": True})
 
