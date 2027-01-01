@@ -680,7 +680,43 @@
             copyBtn.style.cssText = 'padding:5px 10px;cursor:pointer;';
             copyBtn.onclick = function () {
               var t = window.__vnmLastTraceback || '';
-              if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).catch(function () {});
+              function fallbackCopy() {
+                var ta = document.createElement('textarea');
+                ta.value = t;
+                ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                var ok = false;
+                try { ok = document.execCommand('copy'); } catch (e) {}
+                document.body.removeChild(ta);
+                copyBtn.textContent = ok ? 'Copied!' : 'Copy failed — use Download';
+                setTimeout(function () { copyBtn.textContent = 'Copy traceback'; }, 2500);
+              }
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(t).then(function () {
+                  copyBtn.textContent = 'Copied!';
+                  setTimeout(function () { copyBtn.textContent = 'Copy traceback'; }, 2000);
+                }).catch(fallbackCopy);
+              } else {
+                fallbackCopy();
+              }
+            };
+            var dlBtn = document.createElement('button');
+            dlBtn.type = 'button';
+            dlBtn.textContent = 'Download traceback.txt';
+            dlBtn.setAttribute('data-testid', 'pyapp-download-traceback');
+            dlBtn.style.cssText = 'padding:5px 10px;cursor:pointer;';
+            dlBtn.onclick = function () {
+              var blob = new Blob([window.__vnmLastTraceback || ''], { type: 'text/plain;charset=utf-8' });
+              var url = URL.createObjectURL(blob);
+              var a = document.createElement('a');
+              a.href = url;
+              a.download = 'traceback.txt';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
             };
             var closeBtn = document.createElement('button');
             closeBtn.type = 'button';
@@ -688,6 +724,7 @@
             closeBtn.style.cssText = 'padding:5px 10px;cursor:pointer;';
             closeBtn.onclick = function () { dismissed = window.__vnmLastTraceback || ''; ov.style.display = 'none'; };
             bar.appendChild(copyBtn);
+            bar.appendChild(dlBtn);
             bar.appendChild(closeBtn);
             ov.appendChild(head);
             ov.appendChild(sum);
