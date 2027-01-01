@@ -541,6 +541,22 @@ def scan_game_preflight(
             "detail": rpyc_reason,
         })
 
+    setdefault_count = int((rpyc_summary.get("py2LegacySymbols") or {}).get("setdefaultencoding") or 0)
+    if build_lane == "py3-modern" and setdefault_count > 0:
+        legacy_files = rpyc_summary.get("py2LegacySymbolFiles") or []
+        file_note = f" (examples: {', '.join(legacy_files[:3])})" if legacy_files else ""
+        findings.append({
+            "level": "low",
+            "code": "py2-setdefaultencoding-in-rpyc",
+            "title": "Compiled scripts reference sys.setdefaultencoding (Python 2-only stdlib)",
+            "detail": (
+                f"{setdefault_count} .rpyc script reference(s) mention `setdefaultencoding`{file_note}, "
+                "a Python 2-only function removed in Python 3. Text `.rpy` heuristics miss this when only "
+                "compiled scripts are shipped. The `py3_stdlib_compat` plugin automatically installs a no-op "
+                "shim at init -999 on py3-modern (Python 3's default encoding is already fixed to UTF-8)."
+            ),
+        })
+
     # Cross-version source re-parse: when a loose/archive .rpy source file is present and the
     # game engine release differs from the host build release, Ren'Py's .rpyc integrity check
     # (salted with version-specific RPYC_MAGIC) fails and the host recompiles .rpy from source

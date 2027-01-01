@@ -58,12 +58,12 @@ def _build_rpyc2(slots: list[tuple[int, bytes]]) -> bytes:
     return bytes(header + body)
 
 
-def _synthetic_pyexpr_rpyc(py_values: list[int], protocol: int = 5) -> bytes:
+def _synthetic_pyexpr_rpyc(py_values: list[int], protocol: int = 5, sources: list[str] | None = None) -> bytes:
     pkg, mod, cls = _make_pyexpr_class()
     with mock.patch.dict(sys.modules, {"renpy": pkg, "renpy.astsupport": mod}):
         exprs = []
         for idx, py in enumerate(py_values):
-            e = cls(f"expr_{idx}")
+            e = cls(sources[idx] if sources is not None and idx < len(sources) else f"expr_{idx}")
             e.py = py
             exprs.append(e)
         data = pickle.dumps(({"version": 5003000}, exprs), protocol=protocol)
@@ -222,6 +222,28 @@ class PreflightRpycGuardTests(unittest.TestCase):
             self.assertEqual(report["checks"]["rpycAst"]["compiledOnlyCount"], 1)
             self.assertFalse(report["checks"]["rpycAst"]["hostCompatible"])
             self.assertTrue(report["buildBlocked"])
+
+    def test_py2_setdefaultencoding_symbol_detected_in_compiled_only_rpyc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "renpy").mkdir()
+            (root / "renpy" / "__init__.py").write_text('version = "8.3.2.24090902"\n', encoding="utf-8")
+            (root / "game").mkdir()
+            raw = _synthetic_pyexpr_rpyc([3], protocol=2, sources=["sys.setdefaultencoding('utf-8')"])
+            (root / "game" / "dynamicimages.rpyc").write_bytes(raw)
+            builder = _BuilderStub(root, "8.3.2.24090902")
+
+            s = inspect_rpyc_bytes(raw)
+            self.assertEqual(s["py2LegacySymbols"].get("setdefaultencoding"), 1)
+
+            with mock.patch.dict(os.environ, {**PLUGIN_ENV, "PY3_MODERN_HOST_SDK": "8.6.2"}):
+                report = scan_game_preflight(builder, str(root), lane_override="py3-modern")
+            self.assertEqual(report["checks"]["rpycAst"]["py2LegacySymbols"], {"setdefaultencoding": 1})
+            self.assertEqual(report["checks"]["rpycAst"]["py2LegacySymbolFiles"], ["game/dynamicimages.rpyc"])
+            matches = [f for f in report["findings"] if f["code"] == "py2-setdefaultencoding-in-rpyc"]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0]["level"], "low")
+            self.assertFalse(report["buildBlocked"])
 
     def test_assert_host_can_load_rpyc_and_engine_helper(self):
         self.assertIsNone(game_engine_too_new_reason("8.6.2.26112614", "8.6.2", "py3-modern"))

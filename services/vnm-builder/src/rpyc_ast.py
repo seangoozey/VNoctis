@@ -119,8 +119,12 @@ def inspect_slot_opcodes(bindata: bytes, out: dict, max_opcodes: int = MAX_OPCOD
             elif name in ("NEWTRUE", "NEWFALSE", "NONE"):
                 stack.append(_UNKNOWN)
             elif name in _STRING_OPCODES:
+                if isinstance(arg, str) and "setdefaultencoding" in arg:
+                    out["py2LegacySymbols"]["setdefaultencoding"] += 1
                 stack.append(arg if isinstance(arg, str) and len(arg) <= 80 else _UNKNOWN)
             elif name in _BYTES_OPCODES:
+                if isinstance(arg, (bytes, bytearray)) and b"setdefaultencoding" in bytes(arg):
+                    out["py2LegacySymbols"]["setdefaultencoding"] += 1
                 stack.append(_UNKNOWN)
             elif name == "MARK":
                 marks.append(len(stack))
@@ -247,6 +251,7 @@ def _new_slot_stats() -> dict:
         "maxProtocol": 0,
         "pyExprCount": 0,
         "strictPyCount": 0,
+        "py2LegacySymbols": Counter(),
         "error": False,
         "truncated": False,
     }
@@ -378,6 +383,7 @@ def _inspect_rpyc_budgeted(raw: bytes, opcode_cap: int) -> dict:
         "maxProtocol": 0,
         "pyExprCount": 0,
         "strictPyCount": 0,
+        "py2LegacySymbols": Counter(),
         "slotsChecked": 0,
         "slotsFailed": 0,
         "truncated": False,
@@ -414,6 +420,7 @@ def _inspect_rpyc_budgeted(raw: bytes, opcode_cap: int) -> dict:
         combined["argLengths"].update(picked["argLengths"])
         combined["pyExprCount"] += picked["pyExprCount"]
         combined["strictPyCount"] += picked["strictPyCount"]
+        combined["py2LegacySymbols"].update(picked.get("py2LegacySymbols") or {})
         combined["truncated"] = combined["truncated"] or picked["truncated"]
     return combined
 
@@ -426,12 +433,19 @@ def summarize_rpyc_collection(samples: list[tuple[str, dict]], all_rpyc_keys: se
     py_expr_count = 0
     strict_py_count = 0
     truncated_files = 0
+    py2_legacy_symbols: Counter = Counter()
+    py2_legacy_files: list[str] = []
     for _path, s in samples:
         py_values.update(s["pyValues"])
         arg_lengths.update(s["argLengths"])
         max_protocol = max(max_protocol, s["maxProtocol"])
         py_expr_count += s["pyExprCount"]
         strict_py_count += s["strictPyCount"]
+        legacy_syms = s.get("py2LegacySymbols") or {}
+        if legacy_syms:
+            py2_legacy_symbols.update(legacy_syms)
+            if _path and len(py2_legacy_files) < MAX_EXAMPLES:
+                py2_legacy_files.append(_path)
         if s["truncated"]:
             truncated_files += 1
 
@@ -451,6 +465,8 @@ def summarize_rpyc_collection(samples: list[tuple[str, dict]], all_rpyc_keys: se
         "pyValues": {str(k): int(v) for k, v in sorted(py_values.items(), key=lambda kv: str(kv[0]))},
         "strictPyCount": strict_py_count,
         "maxProtocol": max_protocol,
+        "py2LegacySymbols": {k: int(v) for k, v in sorted(py2_legacy_symbols.items()) if v},
+        "py2LegacySymbolFiles": py2_legacy_files,
         "truncatedFileCount": truncated_files,
         "examples": [p for p, _ in samples[:MAX_EXAMPLES] if p],
     }

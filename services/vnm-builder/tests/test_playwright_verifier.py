@@ -215,7 +215,7 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
         import ast
         from playwright_verifier import build_movie_probe_script, VERIFIER_VERSION
 
-        self.assertEqual(VERIFIER_VERSION, 6)
+        self.assertEqual(VERIFIER_VERSION, 8)
         src = build_movie_probe_script("videos/other/my clip.webm", "_vnm_verify_mv")
         self.assertIn("webaudioVideoSupported", src)
         tree = ast.parse(src)
@@ -244,6 +244,165 @@ class MovieProbeScriptV4Tests(unittest.TestCase):
             },
         }
         s = concise_summary(rep)
-        self.assertEqual(s["verifierVersion"], 6)
+        self.assertEqual(s["verifierVersion"], 8)
         self.assertEqual(s["metrics"]["movieError"], "example error")
         self.assertEqual(s["metrics"]["movieProbeDiag"], {"remoteType": None, "loadableAudio": True})
+
+
+
+class BootExitAndFsTracebackTests(unittest.TestCase):
+    """Mocked Playwright loop tests: RenPyWeb 'Bye!' fast-fail and FS traceback capture."""
+
+    def _run_with_fake_page(self, diag_script_handler, boot_timeout_sec=30):
+        import types as _types
+        from unittest import mock
+        from playwright_verifier import run_web_build_verification, _FS_BOOT_DIAG_JS, _REXEC_JS
+
+        tb_sample = (
+            "Full traceback:\n"
+            "  File \"renpy/common/00start.rpy\", line 83, in _init_language\n"
+            "    renpy.change_language(language)\n"
+            "TypeError: 'float' object has no attribute '__getitem__'\n"
+        )
+
+        class _FakePage:
+            def on(self, *a, **kw):
+                return None
+
+            def goto(self, *a, **kw):
+                return None
+
+            def screenshot(self, path=None, timeout=None):
+                if path:
+                    Path(path).write_bytes(b"\x89PNG\r\n\x1a\nfake")
+                return None
+
+            def evaluate(self, script, arg=None):
+                if script == _FS_BOOT_DIAG_JS:
+                    return diag_script_handler(bool((arg or {}).get("wantLog")), tb_sample)
+                if script == _REXEC_JS:
+                    return {"ok": False, "timeout": True, "error": "bridge dead"}
+                return None
+
+        class _FakeBrowser:
+            def new_context(self, **kw):
+                ctx = _FakePage()
+                ctx.new_page = lambda: _FakePage()
+                return ctx
+
+        fake_pw_mod = _types.ModuleType("playwright")
+        fake_pw_sub = _types.ModuleType("playwright.sync_api")
+
+        class _Ctx:
+            def __enter__(self):
+                return _types.SimpleNamespace(chromium=_types.SimpleNamespace(launch=lambda **kw: _FakeBrowser()))
+
+            def __exit__(self, *a):
+                return False
+
+        fake_pw_sub.sync_playwright = lambda: _Ctx()
+        fake_pw_mod.sync_playwright = fake_pw_sub.sync_playwright
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            (out_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+            ev_dir = Path(tmp) / "ev"
+            with mock.patch.dict(sys.modules, {"playwright": fake_pw_mod, "playwright.sync_api": fake_pw_sub}), \
+                    mock.patch.dict("os.environ", {"PLAYWRIGHT_CHROMIUM_EXECUTABLE": "", "PLAYWRIGHT_BOOT_TIMEOUT_SEC": "30"}):
+                report = run_web_build_verification(
+                    out_dir, ev_dir, lane="py2-pyapp", boot_timeout_sec=boot_timeout_sec,
+                )
+            on_disk = json.loads((ev_dir / "report.json").read_text(encoding="utf-8"))
+            return report, on_disk
+
+    def test_bye_status_fails_fast_with_fs_traceback(self):
+        def handler(want_log, tb_sample):
+            return {"status": "Bye!", "traceback": tb_sample}
+
+        report, on_disk = self._run_with_fake_page(handler, boot_timeout_sec=240)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["checks"]["boot"], "failed")
+        self.assertEqual(report["metrics"]["bootExitStatus"], "Bye!")
+        self.assertIn("TypeError", report["metrics"]["runtimeExceptionSummary"])
+        self.assertIn("TypeError", report["fatalError"])
+        self.assertLess(report["metrics"]["bootMs"], 5000)
+        self.assertIn("exception.png", report["screenshots"])
+        self.assertEqual(on_disk["status"], "failed")
+        self.assertTrue(report["tracebacks"])
+
+    def test_boot_timeout_still_timeout_status_but_attaches_fs_traceback(self):
+        calls = {"n": 0}
+
+        def handler(want_log, tb_sample):
+            calls["n"] += 1
+            return {"status": "Loading...", "traceback": tb_sample if want_log else ""}
+
+        report, _on_disk = self._run_with_fake_page(handler, boot_timeout_sec=1)
+        self.assertEqual(report["status"], "timeout")
+        self.assertEqual(report["checks"]["boot"], "timeout")
+        self.assertIn("TypeError", report["metrics"]["runtimeExceptionSummary"])
+        self.assertIn("TypeError", report["fatalError"])
+
+
+
+class ExceptionProbeScopeTests(unittest.TestCase):
+    def _exec_probe(self, scope=None, screen_present=True):
+        import types as _types
+        from playwright_verifier import _EXCEPTION_PROBE_PY
+
+        fake_renpy = _types.ModuleType("renpy")
+        fake_renpy.exports = _types.SimpleNamespace(
+            get_screen=lambda name: (_types.SimpleNamespace(scope=scope) if screen_present else None)
+        )
+        from unittest import mock
+        ns = {"renpy": fake_renpy}
+        with mock.patch.dict(sys.modules, {"renpy": fake_renpy}):
+            exec(compile(_EXCEPTION_PROBE_PY, "_EXCEPTION_PROBE_PY", "exec"), ns)
+        return json.loads(ns["result"])
+
+    def test_862_scope_fmt_full_and_traceback_exception(self):
+        out = self._exec_probe({
+            "traceback_exception": object(),
+            "fmt_full": "Full traceback:\nTypeError: something broke\n",
+            "tt": "tooltip object",
+        })
+        self.assertTrue(out["onExceptionScreen"])
+        self.assertIn("TypeError: something broke", out["tracebackText"])
+        self.assertIn("traceback_exception", out["scopeKeys"])
+        self.assertIn("fmt_full", out["scopeKeys"])
+
+    def test_762_scope_full_key(self):
+        out = self._exec_probe({"full": "Traceback...\nValueError: legacy value\n", "short": "short"})
+        self.assertTrue(out["onExceptionScreen"])
+        self.assertIn("ValueError: legacy value", out["tracebackText"])
+
+    def test_traceback_exception_file_path_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tb_file = Path(tmp) / "traceback.txt"
+            tb_file.write_text("FileNotFoundError: missing asset.png\n", encoding="utf-8")
+
+            class _ExcObj:
+                traceback_fn = str(tb_file)
+
+            out = self._exec_probe({"traceback_exception": _ExcObj()})
+            self.assertIn("FileNotFoundError: missing asset.png", out["tracebackText"])
+
+    def test_no_exception_screen_returns_false(self):
+        out = self._exec_probe(None, screen_present=False)
+        self.assertFalse(out["onExceptionScreen"])
+
+
+class TracebackSummaryMarkupTests(unittest.TestCase):
+    def test_bbcc_code_links_and_ansi_stripped_for_summary(self):
+        from playwright_verifier import _exception_summary_line
+        text = (
+            "Full traceback:\n"
+            "  {a=edit:10:game/x.rpy}File \"game/x.rpy\", line 10{/a}, in f\n"
+            "  \x1b[97mTypeError\x1b[0m: 'float' object cannot be interpreted as an integer\n"
+            "platform footer\n2027-01-01 01:00:00\n"
+        )
+        self.assertEqual(
+            _exception_summary_line(text),
+            "TypeError: 'float' object cannot be interpreted as an integer",
+        )

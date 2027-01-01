@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERIFIER_VERSION = 6
+VERIFIER_VERSION = 8
 VIDEO_EXTENSIONS = (".webm", ".mp4", ".mkv", ".ogv")
 MIN_CONCURRENCY_SEM_GUARD = threading.Lock()
 _CONCURRENCY_SEMAPHORES: dict[int, threading.Semaphore] = {}
@@ -307,28 +307,89 @@ _REXEC_JS = r"""async ({ script, ms }) => {
 # would otherwise pass naive "python bridge responds" boot checks.
 _EXCEPTION_PROBE_PY = (
     "import renpy, json\n"
-    "_out = {'onExceptionScreen': False, 'tracebackText': ''}\n"
+    "_out = {'onExceptionScreen': False, 'tracebackText': '', 'scopeKeys': []}\n"
     "try:\n"
     "    _scr = renpy.exports.get_screen('_exception')\n"
     "    if _scr is not None:\n"
     "        _out['onExceptionScreen'] = True\n"
     "        _scope = getattr(_scr, 'scope', None) or {}\n"
-    "        _txt = _scope.get('full') or _scope.get('short') or ''\n"
-    "        if not _txt and _scope.get('traceback_fn'):\n"
+    "        _out['scopeKeys'] = sorted([str(k) for k in _scope.keys() if not str(k).startswith('_')])[:30]\n"
+    "        _exc_obj = _scope.get('traceback_exception')\n"
+    "        _txt = ''\n"
+    "        _fn = _scope.get('traceback_fn') or getattr(_exc_obj, 'traceback_fn', None)\n"
+    "        for _cand in ([_fn] if _fn else []) + ['/traceback.txt', 'traceback.txt']:\n"
     "            try:\n"
-    "                _fh = open(_scope.get('traceback_fn'), 'r')\n"
-    "                _txt = _fh.read()\n"
+    "                _fh = open(_cand, 'r')\n"
+    "                _t = _fh.read()\n"
     "                _fh.close()\n"
+    "                if _t:\n"
+    "                    _txt = _t\n"
+    "                    break\n"
     "            except Exception:\n"
     "                pass\n"
-    "        _out['tracebackText'] = str(_txt)[:4000]\n"
+    "        if not _txt:\n"
+    "            _txt = _scope.get('fmt_full') or _scope.get('fmt_short') or _scope.get('full') or _scope.get('short') or ''\n"
+    "        if not _txt and isinstance(_exc_obj, BaseException):\n"
+    "            try:\n"
+    "                _txt = str(_exc_obj)\n"
+    "            except Exception:\n"
+    "                _txt = ''\n"
+    "        try:\n"
+    "            _ut = unicode\n"
+    "        except NameError:\n"
+    "            _ut = str\n"
+    "        if not isinstance(_txt, (_ut, bytes)):\n"
+    "            _txt = repr(_txt)\n"
+    "        if isinstance(_txt, bytes) and not isinstance(_txt, _ut):\n"
+    "            _txt = _txt.decode('utf-8', 'replace')\n"
+    "        _out['tracebackText'] = _txt[-6000:]\n"
     "except Exception as _pe:\n"
     "    _out['probeError'] = str(_pe)[:200]\n"
     "result = json.dumps(_out)\n"
 )
 
 
+# Cheap JS-only boot diagnostics (never enters Python bridge). RenPyWeb's
+# Module.quit() calls setStatus("Bye!") when bootstrap aborts before the interaction
+# loop, and Python tracebacks are written to Emscripten MEMFS `/traceback.txt`
+# (plus `/log.txt` `Full traceback:` section) rather than console.error — so without
+# this check a crashed game burned the entire boot timeout and reported empty errors.
+_FS_BOOT_DIAG_JS = r"""({ wantLog }) => {
+  const out = { status: '', traceback: '' };
+  try {
+    const el = document.getElementById('status');
+    if (el) out.status = String(el.textContent || '').slice(0, 200);
+  } catch (e) {}
+  try {
+    const F = window.FS || (window.Module && window.Module.FS);
+    if (F) {
+      for (const p of ['/traceback.txt', 'traceback.txt']) {
+        try { out.traceback = F.readFile(p, {encoding: 'utf8'}) || ''; if (out.traceback) break; } catch (e) {}
+      }
+      if (!out.traceback && wantLog) {
+        let logTxt = '';
+        for (const p of ['/log.txt', 'log.txt']) {
+          try { logTxt = F.readFile(p, {encoding: 'utf8'}) || ''; if (logTxt) break; } catch (e) {}
+        }
+        if (logTxt) {
+          const idx = logTxt.lastIndexOf('Full traceback:');
+          if (idx !== -1) out.traceback = logTxt.slice(idx, idx + 8000);
+        }
+      }
+      if (out.traceback && out.traceback.length > 4000) out.traceback = out.traceback.slice(-4000);
+    }
+  } catch (e) {}
+  return out;
+}"""
+
+
 _EXCEPTION_LINE_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception)\b")
+_RENPY_LINK_TAG_RE = re.compile(r"\{/?a(?:=[^}]*)?\}")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip_traceback_markup(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", _RENPY_LINK_TAG_RE.sub("", text or ""))
 
 
 def _last_nonempty_line(text: str) -> str:
@@ -344,13 +405,15 @@ def _exception_summary_line(text: str) -> str:
 
     Ren'Py's emscripten exception screen appends platform/engine/game/timestamp
     footer lines after the Python traceback, so the last non-empty line is often a
-    timestamp rather than the exception itself.
+    timestamp rather than the exception itself. Screen text may also carry
+    `{a=...}` hyperlink tags or ANSI color escapes — strip them before matching.
     """
-    for line in reversed((text or "").splitlines()):
+    clean = _strip_traceback_markup(text)
+    for line in reversed(clean.splitlines()):
         stripped = line.strip()
         if _EXCEPTION_LINE_RE.match(stripped):
             return stripped[:200]
-    return _last_nonempty_line(text)
+    return _last_nonempty_line(clean)
 
 
 def _utc_now_iso() -> str:
@@ -597,18 +660,69 @@ def run_web_build_verification(
 
                 def probe_runtime_exception():
                     r = rexec(_EXCEPTION_PROBE_PY, 8000)
+                    out = {}
                     if r.get("ok") and isinstance(r.get("value"), str):
                         try:
-                            return json.loads(r["value"])
+                            out = json.loads(r["value"])
                         except Exception:
-                            return {}
-                    return {}
+                            out = {}
+                    if out.get("onExceptionScreen") and not out.get("tracebackText"):
+                        # Screen scope may not expose text directly; read Emscripten FS traceback.txt.
+                        try:
+                            d = page.evaluate(_FS_BOOT_DIAG_JS, {"wantLog": True})
+                            if isinstance(d, dict) and d.get("traceback"):
+                                out["tracebackText"] = str(d["traceback"])[:4000]
+                        except Exception:
+                            pass
+                    return out
+
+                def _record_fs_traceback(tb_text: str) -> str:
+                    tb_text = (tb_text or "").strip()
+                    if not tb_text:
+                        return ""
+                    summary = _exception_summary_line(tb_text)
+                    report["metrics"]["runtimeException"] = tb_text[-3000:]
+                    report["metrics"]["runtimeExceptionSummary"] = summary
+                    if tb_text[-2000:] not in report["tracebacks"]:
+                        report["tracebacks"].append(tb_text[-2000:])
+                    return summary
 
                 page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
                 t_boot = time.monotonic()
                 ready = False
                 boot_status_text = ""
+                last_fs_diag: dict = {}
                 while time.monotonic() - t_boot < limit_timeout:
+                    fs_diag: dict = {}
+                    try:
+                        cand_diag = page.evaluate(_FS_BOOT_DIAG_JS, {"wantLog": False})
+                        if isinstance(cand_diag, dict):
+                            fs_diag = cand_diag
+                            last_fs_diag = cand_diag
+                    except Exception:
+                        pass
+                    st_txt = str(fs_diag.get("status") or "").strip()
+                    if st_txt:
+                        boot_status_text = st_txt[:200]
+                    if st_txt.lower() == "bye!":
+                        # Engine already quit (RenPyWeb Module.quit -> setStatus("Bye!")).
+                        # Fail immediately with the FS traceback instead of burning timeout.
+                        full_diag = page.evaluate(_FS_BOOT_DIAG_JS, {"wantLog": True})
+                        tb_text = (full_diag.get("traceback") if isinstance(full_diag, dict) else "") or fs_diag.get("traceback") or ""
+                        summary = _record_fs_traceback(str(tb_text))
+                        report["metrics"]["bootExitStatus"] = st_txt[:80]
+                        report["metrics"]["bootMs"] = int((time.monotonic() - t_boot) * 1000)
+                        report["checks"]["boot"] = "failed"
+                        try:
+                            page.screenshot(path=str(ev_dir / "exception.png"), timeout=10000)
+                            report["screenshots"].append("exception.png")
+                        except Exception:
+                            pass
+                        return _finish(
+                            "failed",
+                            f"Game exited before reaching interaction loop (engine status: {st_txt}): "
+                            + (summary or "engine quit without a Python traceback file (clean quit or runtime abort)"),
+                        )
                     hb = rexec("result = 6 * 7", 5000)
                     if hb.get("ok") and hb.get("value") == 42:
                         exc_probe = probe_runtime_exception()
@@ -639,12 +753,24 @@ def run_web_build_verification(
                     report["checks"]["boot"] = "timeout"
                     report["metrics"]["bootStatusText"] = boot_status_text
                     try:
+                        final_diag = page.evaluate(_FS_BOOT_DIAG_JS, {"wantLog": True})
+                        if isinstance(final_diag, dict):
+                            last_fs_diag = final_diag
+                            if final_diag.get("status"):
+                                report["metrics"]["bootStatusText"] = str(final_diag.get("status"))[:200]
+                    except Exception:
+                        pass
+                    timeout_summary = _record_fs_traceback(str(last_fs_diag.get("traceback") or ""))
+                    try:
                         before = ev_dir / "boot-timeout.png"
                         page.screenshot(path=str(before), timeout=10000)
                         report["screenshots"].append(before.name)
                     except Exception:
                         pass
-                    return _finish("timeout", f"Game did not reach interaction loop within {limit_timeout}s")
+                    timeout_msg = f"Game did not reach interaction loop within {limit_timeout}s"
+                    if timeout_summary:
+                        timeout_msg += f" — last Python error: {timeout_summary}"
+                    return _finish("timeout", timeout_msg)
 
                 report["checks"]["boot"] = "passed"
                 try:
@@ -942,8 +1068,19 @@ def run_web_build_verification(
                 if late_exc.get("onExceptionScreen"):
                     tb_text = late_exc.get("tracebackText") or ""
                     report["metrics"]["runtimeException"] = tb_text[-3000:]
-                    report["metrics"]["runtimeExceptionSummary"] = _exception_summary_line(tb_text)
+                    if not tb_text and late_exc.get("scopeKeys"):
+                        report["metrics"]["exceptionScopeKeys"] = late_exc.get("scopeKeys")
+                    summary_line = _exception_summary_line(tb_text)
+                    if not tb_text and late_exc.get("scopeKeys"):
+                        summary_line = "exception screen active (scope keys: " + ", ".join(late_exc["scopeKeys"][:15]) + ")"
+                    report["metrics"]["runtimeExceptionSummary"] = summary_line
                     failed_checks.append("runtimeException")
+                    try:
+                        late_shot = ev_dir / "late-exception.png"
+                        page.screenshot(path=str(late_shot), timeout=10000)
+                        report["screenshots"].append(late_shot.name)
+                    except Exception:
+                        pass
                 for key in ("boot", "scriptEntry", "menuSmoke"):
                     if report["checks"][key] == "failed":
                         failed_checks.append(key)

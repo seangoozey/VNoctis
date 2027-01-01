@@ -233,11 +233,11 @@ class BuilderPluginParityTests(unittest.TestCase):
         self.assertEqual(legacy_cb["done_or_failed"]["status"], "done")
         self.assertEqual(plugin_cb["done_or_failed"]["status"], "done")
 
-        # 1. Overlay comparison: identical except documented config shim filename/content.
+        # 1. Overlay comparison: identical except documented config and stdlib shims.
         legacy_tree = self._read_tree(legacy_overlay)
         plugin_tree = self._read_tree(plugin_overlay)
         self.assertEqual(legacy_tree.keys() - plugin_tree.keys(), {"game/_vnm_legacy_search_prefixes.rpy"})
-        self.assertEqual(plugin_tree.keys() - legacy_tree.keys(), {"game/_vnm_config_profile.rpy"})
+        self.assertEqual(plugin_tree.keys() - legacy_tree.keys(), {"game/_vnm_config_profile.rpy", "game/_vnm_stdlib_compat.rpy"})
         for rel in legacy_tree.keys() & plugin_tree.keys():
             self.assertEqual(legacy_tree[rel], plugin_tree[rel], f"Overlay mismatch on {rel}")
         self.assertIn(b"config.search_prefixes = ['', 'images/']", plugin_tree["game/_vnm_config_profile.rpy"])
@@ -290,6 +290,7 @@ class BuilderPluginParityTests(unittest.TestCase):
             "py2_httplib_compat": "skipped",
             "py2_gl2_video": "skipped",
             "pyapp_shell": "skipped",
+            "py3_stdlib_compat": "applied",
         })
         self.assertEqual(plugin_cb["done_or_failed"]["lane"], "py3-modern")
         self.assertEqual(plugin_cb["done_or_failed"]["hostSdkVersion"], "8.5.2.26010301")
