@@ -194,6 +194,35 @@ class StaticPreflightScanTests(unittest.TestCase):
         self.assertEqual(r_cross["checks"]["rpycAst"]["rpySourceCount"], 1)
         self.assertIn(r_cross["riskLevel"], ("moderate", "high"))
 
+    def test_reparse_warning_uses_exact_rpy_cache_salt_when_available(self):
+        (self.game_root / "game" / "script.rpy").write_text('label start:\n    return\n', encoding="utf-8")
+        (self.game_root / "game" / "script.rpyc").write_bytes(b"fake-rpyc")
+        g_renpy = self.game_root / "renpy"
+        g_renpy.mkdir(exist_ok=True)
+        (g_renpy / "script.py").write_text('RPYC_MAGIC = b"_2025-07-06"\n', encoding="utf-8")
+        (g_renpy / "__init__.py").write_text('script_version = 5010000\n', encoding="utf-8")
+
+        host_sdk = self.default_sdk.parent / "host-same-salt-sdk"
+        (host_sdk / "renpy").mkdir(parents=True)
+        (host_sdk / "launcher" / "game").mkdir(parents=True)
+        (host_sdk / "renpy.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (host_sdk / "launcher" / "game" / "web.rpy").write_text('register_command("web_build")', encoding="utf-8")
+        (host_sdk / "renpy" / "script.py").write_text('RPYC_MAGIC = b"_2025-07-06"\n', encoding="utf-8")
+        (host_sdk / "renpy" / "__init__.py").write_text('script_version = 5010000\n', encoding="utf-8")
+
+        # Host release differs from game release, but cache salt + script_version match -> no reparse warning.
+        same_salt_builder = make_builder(self.game_root, host_sdk, self.web_builds, target="8.5.2")
+        r_same = scan_game_preflight(same_salt_builder, str(self.game_root))
+        self.assertEqual(r_same["checks"]["rpycAst"]["reparseSaltMatch"], True)
+        self.assertNotIn("cross-version-rpy-source-reparse", {f["code"] for f in r_same["findings"]})
+
+        # Host salt changes (8.6.2 style) -> exact reparse condition triggers warning, non-blocking.
+        (host_sdk / "renpy" / "script.py").write_text('RPYC_MAGIC = b"_2026-08-05"\n', encoding="utf-8")
+        r_diff = scan_game_preflight(same_salt_builder, str(self.game_root))
+        self.assertEqual(r_diff["checks"]["rpycAst"]["reparseSaltMatch"], False)
+        self.assertIn("cross-version-rpy-source-reparse", {f["code"] for f in r_diff["findings"]})
+        self.assertFalse(r_diff["buildBlocked"])
+
     def test_keyword_speaker_preflight_auto_host_and_manual_override(self):
         import os
         from unittest.mock import patch

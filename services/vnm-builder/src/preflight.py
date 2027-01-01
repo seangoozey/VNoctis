@@ -128,6 +128,38 @@ def _read_rpa_script_entries(rpa_path: Path, wanted: dict[str, str]) -> dict[str
 _WEB_VIDEO_EXTERNALIZATION = re.compile(r"remote_files\[.*?\]\s*=\s*['\"]video\s+-['\"]")
 
 
+def _read_rpy_cache_signature(renpy_dir: Path | None) -> tuple[str | None, int | None]:
+    """Statically read Ren'Py's .rpyc cache salt and script_version (never executes SDK code).
+
+    Mirrors script.py `md5(rpy_bytes + RPYC_MAGIC)` trailing-digest comparison and
+    `data["version"] != script_version` AST check. Returns (magic_str, script_ver)
+    with None for any component not found in plain text files.
+    """
+    if renpy_dir is None:
+        return None, None
+    magic: str | None = None
+    script_ver: int | None = None
+    script_py = renpy_dir / "script.py"
+    try:
+        if script_py.is_file() and script_py.stat().st_size < 2_000_000:
+            m = re.search(r"RPYC_MAGIC\s*=\s*b?(['\"])([^'\"]+)\1", script_py.read_text(encoding="utf-8", errors="ignore"))
+            if m:
+                magic = m.group(2)
+    except OSError:
+        pass
+    for rel in ("__init__.py", "versions.py"):
+        f = renpy_dir / rel
+        try:
+            if f.is_file() and f.stat().st_size < 2_000_000:
+                m = re.search(r"\bscript_version\s*=\s*(\d+)", f.read_text(encoding="utf-8", errors="ignore"))
+                if m:
+                    script_ver = int(m.group(1))
+                    break
+        except OSError:
+            continue
+    return magic, script_ver
+
+
 def web_packaging_externalizes_videos(sdk_path: Path | None, target_release: str | None) -> bool:
     """Return True when this SDK's web packager externalizes videos instead of stripping them.
 
@@ -557,23 +589,43 @@ def scan_game_preflight(
             ),
         })
 
-    # Cross-version source re-parse: when a loose/archive .rpy source file is present and the
-    # game engine release differs from the host build release, Ren'Py's .rpyc integrity check
-    # (salted with version-specific RPYC_MAGIC) fails and the host recompiles .rpy from source
-    # under its own parser/lexer rules rather than loading the existing .rpyc AST.
+    # Cross-version source re-parse: Ren'Py only skips parsing .rpy when the host's
+    # RPYC_MAGIC + script_version still match the existing .rpyc digest and AST version.
+    # Salt stays unchanged across some releases (e.g. 8.4.2 and 8.5.2 both use
+    # "_2025-07-06"), so compare the actual salts statically when available and fall
+    # back to release-string comparison when the game's bundled salt is unreadable.
     game_release = release_version(game_version) if game_version else None
     rpy_source_count = sum(1 for key in files if _extension(key) == ".rpy")
     paired_rpyc_count = int(rpyc_summary.get("rpycCount") or 0) - int(rpyc_summary.get("compiledOnlyCount") or 0)
     rpyc_summary["rpySourceCount"] = rpy_source_count
-    if game_release and target_release and game_release != target_release and rpy_source_count > 0:
+    game_magic, game_script_ver = _read_rpy_cache_signature(root / "renpy")
+    host_magic, host_script_ver = _read_rpy_cache_signature(
+        (target_sdk_path / "renpy") if target_sdk_path is not None else None
+    )
+    salt_known = game_magic is not None and host_magic is not None
+    if salt_known:
+        salt_differs = (game_magic != host_magic) or (
+            game_script_ver is not None
+            and host_script_ver is not None
+            and game_script_ver != host_script_ver
+        )
+    else:
+        salt_differs = bool(game_release and target_release and game_release != target_release)
+    rpyc_summary["reparseSaltMatch"] = (not salt_differs) if salt_known else None
+    if salt_differs and rpy_source_count > 0:
         raise_risk("moderate")
+        reason_phrase = (
+            f"the build host's .rpyc cache salt (RPYC_MAGIC / script_version) differs from the game's"
+            if salt_known
+            else "the target release differs from the game's engine release"
+        )
         findings.append({
             "level": "moderate",
             "code": "cross-version-rpy-source-reparse",
             "title": f"Scripts will be recompiled from .rpy source by SDK {target_release} (game engine {game_version})",
             "detail": (
-                f"{rpy_source_count} .rpy source file(s) ({paired_rpyc_count} paired with .rpyc) will be compiled "
-                f"with build host SDK {target_release}'s parser rules instead of reusing existing .rpyc files. "
+                f"{rpy_source_count} .rpy source file(s) ({paired_rpyc_count} paired with .rpyc) will be parsed "
+                f"with build host SDK {target_release}'s parser rules instead of reusing existing .rpyc files, because {reason_phrase}. "
                 "Many cross-version recompiles succeed, but stricter host expression/syntax rules can reject "
                 "legacy .rpy constructs that the game's original engine accepted. Non-blocking."
             ),
