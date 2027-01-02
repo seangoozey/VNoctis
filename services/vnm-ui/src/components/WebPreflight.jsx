@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -18,16 +18,27 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
   const [lintBusy, setLintBusy] = useState(false);
   const [showIssues, setShowIssues] = useState(false);
   const [showLog, setShowLog] = useState(false);
+  const [findingsOpen, setFindingsOpen] = useState(null);
   const autoScanForGame = useRef(null);
+  const prevGameIdRef = useRef(gameId);
   const queryParams = new URLSearchParams();
   if (laneOverride) queryParams.set('lane', laneOverride);
   if (hostRelease) queryParams.set('hostRelease', hostRelease);
+  queryParams.set('usePatches', String(usePatches !== false));
+  queryParams.set('compressAssets', String(compressAssets !== false));
   const laneQuery = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
-    setData(null);
+    // Keep the previous report on screen while revalidating the same game's draft
+    // options so badges and host-block guards never flicker to an unguarded state.
+    if (prevGameIdRef.current !== gameId) {
+      prevGameIdRef.current = gameId;
+      setData(null);
+      setFindingsOpen(null);
+      autoScanForGame.current = null;
+    }
     setError('');
     setLintError('');
     setShowIssues(false);
@@ -47,15 +58,21 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
       });
     return () => { active = false; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, isAdmin, laneOverride, hostRelease]);
+  }, [gameId, isAdmin, laneOverride, hostRelease, usePatches, compressAssets]);
 
   async function runScan() {
     setScanBusy(true);
     setError('');
     try {
-      const body = { ...(laneOverride ? { lane: laneOverride } : {}), ...(hostRelease ? { hostRelease } : {}) };
+      const body = {
+        ...(laneOverride ? { lane: laneOverride } : {}),
+        ...(hostRelease ? { hostRelease } : {}),
+        usePatches: usePatches !== false,
+        compressAssets: compressAssets !== false,
+      };
       const result = await api.post(`/games/${gameId}/preflight`, body);
       setData(result);
+      setFindingsOpen(null);
     } catch (reason) {
       setError(reason.message || 'Preflight scan failed.');
     } finally {
@@ -86,69 +103,105 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
   const lint = data?.lint;
   const badge = riskBadge(report?.riskLevel);
   const lintStatus = lintStatusLabel(lint);
+  const defaultFindingsOpen = Boolean(report?.buildBlocked || report?.riskLevel === 'high' || report?.riskLevel === 'incompatible');
+  const effectiveFindingsOpen = findingsOpen !== null ? findingsOpen : defaultFindingsOpen;
+  const findingsCount = Array.isArray(report?.findings) ? report.findings.length : 0;
 
   return (
-    <section className="mb-5 rounded-lg border border-white/10 bg-gray-900/40 p-3 text-left" aria-label="Web preflight">
-      <div className="flex items-center justify-between gap-3">
-        <h3 className="text-sm font-medium text-white">Web preflight</h3>
-        <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${badge.classes}`}>
-          {scanBusy && !report ? 'Scanning…' : badge.label}
-        </span>
+    <section className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3.5 space-y-3 text-left" aria-label="Web preflight">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <h4 className="m-0 text-xs font-semibold uppercase tracking-wide text-gray-600 dark:text-gray-300">Web preflight</h4>
+          <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${badge.classes}`}>
+            {scanBusy && !report ? 'Scanning…' : badge.label}
+          </span>
+        </div>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={runScan}
+            disabled={scanBusy}
+            className="px-2.5 py-1 rounded-md bg-blue-600/15 hover:bg-blue-600/25 text-xs font-medium text-blue-700 dark:text-blue-300 focus-visible:underline disabled:opacity-50"
+          >
+            {scanBusy ? 'Scanning…' : report ? 'Rescan files' : 'Run preflight scan'}
+          </button>
+        )}
       </div>
 
       {!report && !scanBusy && (
-        <p className="mt-2 text-xs text-gray-400">No static preflight report saved yet.</p>
+        <p className="m-0 text-xs text-gray-600 dark:text-gray-400">No static preflight report saved yet.</p>
       )}
-      {scanBusy && report && <p className="mt-2 text-xs text-blue-300">Scanning game files and patches…</p>}
+      {scanBusy && report && <p className="m-0 text-xs text-blue-700 dark:text-blue-300">Scanning game files and patches…</p>}
 
       {report && (
-        <div className="mt-2 space-y-2">
-          <p className="text-[11px] text-gray-400">
+        <div className="space-y-2">
+          <p className="m-0 text-[11px] text-gray-600 dark:text-gray-400">
             {pluginMode || report.buildLane
-              ? <>Checked against {report.buildLane || data?.currentScanLane || 'lane'} host SDK <span className="font-mono text-gray-200">{report.targetRelease || '—'}</span></>
-              : <>Checked for target SDK <span className="font-mono text-gray-200">{report.targetRelease || data?.currentTargetRelease || '—'}</span></>}
+              ? <>Checked against {report.buildLane || data?.currentScanLane || 'lane'} host SDK <span className="font-mono text-gray-800 dark:text-gray-200">{report.targetRelease || '—'}</span></>
+              : <>Checked for target SDK <span className="font-mono text-gray-800 dark:text-gray-200">{report.targetRelease || data?.currentTargetRelease || '—'}</span></>}
             {` · ${report.durationMs < 1000 ? `${report.durationMs} ms` : `${(report.durationMs / 1000).toFixed(1)} s`}`}
           </p>
           {report.laneResolution?.source === 'preflight-auto' && (
-            <p className="text-[11px] text-sky-300" data-testid="preflight-auto-host-line">
+            <p className="m-0 text-[11px] text-sky-700 dark:text-sky-300" data-testid="preflight-auto-host-line">
               Auto host resolution chose SDK {report.laneResolution.hostRelease} (preflight source syntax match; {report.laneResolution.keywordSpeakerCount || 0} keyword speaker line(s)).
             </p>
           )}
           {data?.staleTarget && (
-            <p className="text-xs text-amber-300" data-testid="preflight-stale-banner">
-              {pluginMode || data?.lanePluginMode
-                ? `Preflight scan lane/host is now ${data.currentScanLane || 'py3-modern'} host SDK ${data.currentScanTargetRelease || '—'}; rescan for current results.`
-                : `SDK target is now ${data.currentTargetRelease}; rescan for current results.`}
+            <p className="m-0 text-xs text-amber-700 dark:text-amber-300" data-testid="preflight-stale-banner">
+              {Array.isArray(data.staleReasons) && data.staleReasons.length > 0
+                ? `Preflight no longer matches current build settings (changed: ${data.staleReasons.join(', ')}); rescan for current results.`
+                : (pluginMode || data?.lanePluginMode
+                  ? `Preflight scan lane/host is now ${data.currentScanLane || 'py3-modern'} host SDK ${data.currentScanTargetRelease || '—'}; rescan for current results.`
+                  : `SDK target is now ${data.currentTargetRelease}; rescan for current results.`)}
             </p>
           )}
-          <ul className="space-y-2">
-            {report.findings?.map((item, index) => (
-              <li key={`${item.code}-${index}`} className="text-xs">
-                <p className={`font-medium ${findingColorClass(item.level)}`}>{item.title}</p>
-                <p className="mt-0.5 text-[11px] leading-snug text-gray-400">{item.detail}</p>
-              </li>
-            ))}
-          </ul>
-          <p className="text-[11px] text-gray-400">{preflightSummaryLine(report)}</p>
+          {report.buildBlocked && !data?.staleTarget && Array.isArray(report.buildBlockReasons) && report.buildBlockReasons.length > 0 && (
+            <div className="rounded px-2.5 py-1.5 bg-red-500/10 text-xs text-red-700 dark:text-red-200" data-testid="preflight-build-blocked-summary">
+              {report.buildBlockReasons.join(' ')}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="m-0 text-[11px] text-gray-600 dark:text-gray-400">{preflightSummaryLine(report)}</p>
+            {findingsCount > 0 && (
+              <button
+                type="button"
+                data-testid="preflight-toggle-findings"
+                onClick={() => setFindingsOpen(!effectiveFindingsOpen)}
+                className="text-[11px] font-medium text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 focus-visible:underline"
+              >
+                {effectiveFindingsOpen ? `Hide findings (${findingsCount})` : `Show findings (${findingsCount})`}
+              </button>
+            )}
+          </div>
+          {effectiveFindingsOpen && (
+            <ul className="space-y-2 max-h-64 overflow-y-auto pr-1">
+              {report.findings?.map((item, index) => (
+                <li key={`${item.code}-${index}`} className="text-xs">
+                  <p className={`font-medium ${findingColorClass(item.level)}`}>{item.title}</p>
+                  <p className="mt-0.5 text-[11px] leading-snug text-gray-600 dark:text-gray-400">{item.detail}</p>
+                </li>
+              ))}
+            </ul>
+          )}
           {report.checks?.rpycAst?.rpycCount > 0 && (
-            <p className="text-[11px] text-gray-500" data-testid="preflight-rpyc-ast-line">
+            <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400" data-testid="preflight-rpyc-ast-line">
               .rpyc files: {report.checks.rpycAst.rpycCount.toLocaleString()} ({Number(report.checks.rpycAst.compiledOnlyCount || 0).toLocaleString()} without .rpy source)
               {' · '}PyExpr py values: {Object.keys(report.checks.rpycAst.pyValues || {}).join(', ') || '—'}
               {' · '}pickle protocol {report.checks.rpycAst.maxProtocol || 0}
             </p>
           )}
           {report.checks?.video?.count > 0 && (
-            <p className="text-[11px] text-gray-500">
+            <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
               Videos total {formatBytes(report.checks.video.videoBytes)}
             </p>
           )}
           {report.nativeStream?.suitableForNativeStream && (
-            <p className="text-[11px] text-sky-300/80">
+            <p className="m-0 text-[11px] text-sky-700/90 dark:text-sky-300/80">
               Ships a Linux runtime{report.nativeStream.launchScript ? ` (${report.nativeStream.launchScript})` : ''} — a candidate for future native container streaming (vnm-native).
             </p>
           )}
           {report.monkeypatchScreen && report.monkeypatchScreen.level !== 'none' && (
-            <div className={`rounded px-2.5 py-2 text-xs space-y-1 ${report.monkeypatchScreen.level === 'review' ? 'bg-indigo-500/10 text-indigo-200' : 'bg-amber-500/10 text-amber-200'}`} data-testid="preflight-monkeypatch-summary">
+            <div className={`rounded px-2.5 py-2 text-xs space-y-1 ${report.monkeypatchScreen.level === 'review' ? 'bg-indigo-500/10 text-indigo-800 dark:text-indigo-200' : 'bg-amber-500/10 text-amber-800 dark:text-amber-200'}`} data-testid="preflight-monkeypatch-summary">
               <p className="m-0 font-medium">
                 Monkeypatch / OS screening: {report.monkeypatchScreen.level === 'native-only' ? 'Native-only indicators detected' : report.monkeypatchScreen.level === 'high-risk' ? 'Engine monkeypatch detected (blocks auto-promotion)' : 'Review-level hooks found'}
               </p>
@@ -160,7 +213,7 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
               )}
             </div>
           )}
-          <p className="text-[10px] italic text-gray-500">
+          <p className="m-0 text-[10px] italic text-gray-500 dark:text-gray-400">
             {pluginMode
               ? 'Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability.'
               : 'Static heuristics and lint cannot prove a game works in a browser.'}
@@ -168,55 +221,43 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
         </div>
       )}
 
-      {error && <p role="alert" className="mt-2 text-xs text-red-400 break-words">{error}</p>}
-      {isAdmin && (
-        <div className="mt-2 flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={runScan}
-            disabled={scanBusy}
-            className="text-xs font-medium text-blue-400 hover:text-blue-300 focus-visible:underline disabled:opacity-50"
-          >
-            {scanBusy ? 'Scanning…' : report ? 'Rescan files' : 'Run preflight scan'}
-          </button>
-        </div>
-      )}
+      {error && <p role="alert" className="m-0 text-xs text-red-600 dark:text-red-400 break-words">{error}</p>}
 
       {!pluginMode && (
-      <div className="mt-3 border-t border-white/10 pt-3" data-testid="target-sdk-lint-section">
+      <div className="border-t border-gray-200 dark:border-white/10 pt-3" data-testid="target-sdk-lint-section">
         <div className="flex items-center justify-between gap-3">
-          <h4 className="text-xs font-medium text-gray-200">Target-SDK lint</h4>
+          <h4 className="m-0 text-xs font-medium text-gray-700 dark:text-gray-200">Target-SDK lint</h4>
           <span className={`text-[11px] font-medium ${lintStatus.colorClass}`}>{lintStatus.label}</span>
         </div>
         {!lint && (
-          <p className="mt-1 text-[11px] text-gray-400">
+          <p className="m-0 mt-1 text-[11px] text-gray-600 dark:text-gray-400">
             Runs the target Ren’Py SDK’s own lint engine in an isolated overlay. Large games can take 2–3 minutes.
           </p>
         )}
         {lint && (
-          <div className="mt-1 space-y-1 text-[11px] text-gray-400">
+          <div className="mt-1 space-y-1 text-[11px] text-gray-600 dark:text-gray-400">
             <p>
-              SDK <span className="font-mono text-gray-300">{lint.sdkVersion || lint.targetRelease}</span>
+              SDK <span className="font-mono text-gray-700 dark:text-gray-300">{lint.sdkVersion || lint.targetRelease}</span>
               {Number.isFinite(lint.durationMs) && ` · ${Math.round(lint.durationMs / 1000)}s`}
             </p>
             {data?.lintTargetStale && (
-              <p className="text-amber-300">Lint ran against an older SDK target ({lint.targetRelease}); current target is {data.currentTargetRelease}.</p>
+              <p className="m-0 text-amber-700 dark:text-amber-300">Lint ran against an older SDK target ({lint.targetRelease}); current target is {data.currentTargetRelease}.</p>
             )}
-            {lint.message && <p className="text-red-300 break-words">{lint.message}</p>}
+            {lint.message && <p className="m-0 text-red-600 dark:text-red-300 break-words">{lint.message}</p>}
             {lint.statistics && (
-              <p className="whitespace-pre-line text-gray-400">{lint.statistics}</p>
+              <p className="m-0 whitespace-pre-line text-gray-600 dark:text-gray-400">{lint.statistics}</p>
             )}
             {lint.issues?.length > 0 && (
               <div>
                 <button
                   type="button"
                   onClick={() => setShowIssues(value => !value)}
-                  className="text-blue-400 hover:text-blue-300 focus-visible:underline"
+                  className="text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 focus-visible:underline"
                 >
                   {showIssues ? 'Hide lint notes' : `Show lint notes (${lint.issues.length}${lint.issuesTruncated ? ' of many' : ''})`}
                 </button>
                 {showIssues && (
-                  <ul className="mt-1 max-h-40 space-y-1 overflow-y-auto rounded bg-black/30 p-2 font-mono text-[10px] text-gray-300">
+                  <ul className="mt-1 max-h-40 space-y-1 overflow-y-auto rounded bg-black/5 dark:bg-black/30 p-2 font-mono text-[10px] text-gray-800 dark:text-gray-300">
                     {lint.issues.map((issue, idx) => <li key={idx} className="break-words">{issue}</li>)}
                   </ul>
                 )}
@@ -227,24 +268,24 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
                 <button
                   type="button"
                   onClick={() => setShowLog(value => !value)}
-                  className="text-blue-400 hover:text-blue-300 focus-visible:underline"
+                  className="text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 focus-visible:underline"
                 >
                   {showLog ? 'Hide engine log' : 'Show engine log'}
                 </button>
                 {showLog && (
-                  <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-black/30 p-2 text-[10px] text-gray-300">{lint.logTail}</pre>
+                  <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-black/5 dark:bg-black/30 p-2 text-[10px] text-gray-800 dark:text-gray-300">{lint.logTail}</pre>
                 )}
               </div>
             )}
           </div>
         )}
-        {lintError && <p role="alert" className="mt-2 text-xs text-red-400 break-words">{lintError}</p>}
+        {lintError && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400 break-words">{lintError}</p>}
         {isAdmin && (
           <button
             type="button"
             onClick={runLint}
             disabled={lintBusy}
-            className="mt-2 text-xs font-medium text-blue-400 hover:text-blue-300 focus-visible:underline disabled:opacity-50"
+            className="mt-1 text-xs font-medium text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 focus-visible:underline disabled:opacity-50"
           >
             {lintBusy ? 'Running Ren’Py lint (this can take minutes)…' : lint ? 'Run Ren’Py lint again' : 'Run Ren’Py lint'}
           </button>

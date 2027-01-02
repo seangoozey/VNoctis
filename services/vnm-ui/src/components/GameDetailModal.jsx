@@ -72,6 +72,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showBuildOptions, setShowBuildOptions] = useState(false);
   const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, slot: 'auto', usePatches: true, ready: false });
+  const confirmActiveRecipeRef = useRef(false);
   const [lanePreviewSdk, setLanePreviewSdk] = useState(null);
   const [buildPreflightData, setBuildPreflightData] = useState(null);
   const [laneOverride, setLaneOverride] = useState('');
@@ -177,7 +178,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
 
   // Focus trap & Escape key — only (re)initializes on mount or submodal changes.
   useEffect(() => {
-    if (showSaveHistory || showPatches || showNativeLaunch) return;
+    if (showSaveHistory || showPatches || showNativeLaunch || showBuildOptions) return;
     previousFocusRef.current = document.activeElement;
     if (modalRef.current && !modalRef.current.contains(document.activeElement)) {
       modalRef.current.focus();
@@ -212,7 +213,18 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       const prev = previousFocusRef.current;
       if (prev && prev.isConnected) prev.focus();
     };
-  }, [showSaveHistory, showPatches, showNativeLaunch]);
+  }, [showSaveHistory, showPatches, showNativeLaunch, showBuildOptions]);
+
+  useEffect(() => {
+    if (!showBuildOptions) return undefined;
+    const handleKey = (e) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      setBuildError(null); setShowBuildOptions(false);
+    };
+    window.addEventListener('keydown', handleKey, true);
+    return () => window.removeEventListener('keydown', handleKey, true);
+  }, [showBuildOptions]);
 
   // Action handlers
   const handlePlay = useCallback(() => {
@@ -265,6 +277,8 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
 
   const handleBuild = useCallback(() => {
     if (buildTriggered) return;
+    setBuildError(null);
+    setBuildLabel('');
     setShowBuildOptions(true);
     setLaneOverride('');
     setPy3HostOverride('');
@@ -300,7 +314,8 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const buildPfReport = buildPreflightData?.report || null;
   const buildPfMatchesHost = !buildPfReport?.targetRelease || buildPfReport.targetRelease === buildEffectiveHost;
   const preflightBlocksForBuild = Boolean(
-    buildPfReport?.buildBlocked && buildPfMatchesHost && !buildPreflightData?.staleTarget
+    buildPfReport?.buildBlocked && buildPfMatchesHost
+    && !(buildPreflightData?.scanTargetStale ?? buildPreflightData?.staleTarget)
   );
   const startBuildBlockedByHost = hostTooOldForBuild || preflightBlocksForBuild;
   const hostBlockMessages = [...new Set([
@@ -325,11 +340,14 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       ? promoteOnPassDraft
       : defaultPromoteOnPass(slot, laneOverride, pwGateEnabled, mpBlocked, hasPresentWebArtifact(game)));
     try {
+        const confirmRecipeChange = confirmActiveRecipeRef.current === true;
+        confirmActiveRecipeRef.current = false;
         const result = await api.post(`/build/${gameId}`, {
           compressAssets: buildOptions.compressAssets,
           forceRecompress: buildOptions.forceRecompress,
           slot,
           usePatches: buildOptions.usePatches !== false,
+          ...(confirmRecipeChange ? { confirmActiveRecipeChange: true } : {}),
           ...(buildLabel.trim() ? { buildLabel: buildLabel.trim() } : {}),
           ...(laneOverride ? { lane: laneOverride } : {}),
           ...(py3HostOverride ? { hostRelease: py3HostOverride } : {}),
@@ -356,6 +374,12 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
         setBuildSubmitting(false);
     }
   }, [gameId, buildTriggered, buildOptions, buildLabel, laneOverride, py3HostOverride, lanePreviewSdk, promoteOnPassDraft, promoteOnPassTouched, game?.monkeypatchScreen, refetchGame]);
+
+  const closeBuildOptionsModal = useCallback(() => {
+    if (buildSubmitting) return;
+    setBuildError(null);
+    setShowBuildOptions(false);
+  }, [buildSubmitting]);
 
   const handleModeArtifactChoice = useCallback(async (choice) => {
     if (artifactActionBusy) return;
@@ -1045,233 +1069,287 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       {showBuildOptions && (
         <div
           className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm"
-          onClick={() => setShowBuildOptions(false)}
+          onClick={closeBuildOptionsModal}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Build Options"
         >
           <div
-            className="bg-white dark:bg-gray-800 rounded-xl p-6 max-w-lg max-h-[90vh] overflow-y-auto mx-4 shadow-2xl border border-gray-200 dark:border-gray-700"
+            className="bg-white dark:bg-gray-800 rounded-xl p-0 w-full max-w-4xl max-h-[90vh] overflow-y-auto mx-4 shadow-2xl border border-gray-200 dark:border-gray-700 flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-lg font-bold text-gray-900 dark:text-white mb-2">
-              Build Options
-            </h3>
-            <p className="text-sm text-gray-600 dark:text-gray-300 mb-4">
-              Choose how to build <strong>{title}</strong> for the web.
-            </p>
-            <CompressionOptions gameId={gameId} onChange={handleCompressionChange} />
-            {lanePreviewSdk && !lanePreviewSdk.lanePreview?.flags?.pluginRegistry && (
-              <GameSdkStatus gameId={gameId} />
-            )}
-            <div className="mb-4 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3 space-y-2 text-left" data-testid="build-slot-options">
-              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-200" htmlFor="build-slot-select">Build destination</label>
-              <select
-                id="build-slot-select"
-                data-testid="build-slot-select"
-                value={buildOptions.slot || 'auto'}
-                onChange={(e) => setBuildOptions(prev => ({ ...prev, slot: e.target.value }))}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
-              >
-                <option value="auto">{lanePreviewSdk?.lanePreview?.flags?.playwrightGate
-                  ? 'Auto (always stages as candidate while browser verification gate is on)'
-                  : 'Auto (candidate when SDK target or patch choice differs from active)'}</option>
-                <option value="active">Active web build (replaces current published web build)</option>
-                <option value="candidate">Candidate slot (test alongside active without replacing it)</option>
-              </select>
-              <label className="block pt-1 text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-label-input">Build label <span className="font-normal text-gray-500">(optional — kept with build record)</span></label>
-              <input
-                id="build-label-input"
-                type="text"
-                maxLength={120}
-                value={buildLabel}
-                onChange={(e) => setBuildLabel(e.target.value)}
-                placeholder="e.g. 8.5.2 baseline, no patches"
-                data-testid="build-label-input"
-                className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white placeholder-gray-400"
-              />
-              {Array.isArray(game?.failedBuilds) && game.failedBuilds.length > 0 && (
-                <div data-testid="build-options-failed-history" className="mt-2 rounded-md bg-amber-500/10 border border-amber-500/25 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200 space-y-1">
-                  <p className="m-0 font-semibold">This game has {game.failedBuilds.length} failed build attempt{game.failedBuilds.length === 1 ? '' : 's'} — check what already failed before repeating the same build route:</p>
-                  <ul className="m-0 p-0 list-none space-y-0.5">
-                    {game.failedBuilds.slice(0, 3).map(f => (
-                      <li key={f.id} className="flex flex-wrap items-center gap-2">
-                        <span>{failedBuildRouteLabel(f)}{f.label ? ` (${f.label})` : ''}</span>
-                        <Link to={`/build-log/${f.jobId}`} className="underline hover:text-amber-600 dark:hover:text-amber-100">View log</Link>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              <label className="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={buildOptions.usePatches !== false}
-                  onChange={(e) => setBuildOptions(prev => ({ ...prev, usePatches: e.target.checked }))}
-                  className="w-3.5 h-3.5 rounded border-gray-400 text-blue-600"
-                />
-                Apply enabled patches to this build
-              </label>
-              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
-                Active web build: {hasPresentWebArtifact(game) ? `present (${game.builtSdkTarget || (game.activeWebHostSdkVersion ? `${game.activeWebHostSdkVersion} host` : 'SDK unknown')})` : `not present (${game?.webArtifactState || 'none'})`}. Candidate builds are promoted reversibly from Build Status.
-              </p>
+            <div className="sticky top-0 z-10 bg-white dark:bg-gray-800 px-6 pt-5 pb-3 border-b border-gray-200 dark:border-gray-700 text-left">
+              <h3 className="text-lg font-bold text-gray-900 dark:text-white">Build Options</h3>
+              <p className="m-0 text-xs text-gray-600 dark:text-gray-300">Choose how to build <strong>{title}</strong> for the web.</p>
             </div>
-            <WebPreflight gameId={gameId} pluginMode={Boolean(lanePreviewSdk?.lanePreview?.flags?.pluginRegistry)} laneOverride={laneOverride} hostRelease={py3HostOverride || null} onReportChange={setBuildPreflightData} />
-            {(() => {
-              const laneFlags = lanePreviewSdk?.lanePreview?.flags || null;
-              const laneRoutingOn = Boolean(laneFlags?.laneRouting && laneFlags?.pluginRegistry);
-              const pwGateOn = laneFlags?.playwrightGate === true;
-              const defaultLane = laneDefaultForEngineVersion(lanePreviewSdk?.gameVersion, laneRoutingOn);
-              const effectiveLane = laneOverride || defaultLane;
-              const py3LaneInfo = lanePreviewSdk?.lanePreview?.lanes?.['py3-modern'] || {};
-              const py3HostConfigured = py3LaneInfo.hostRelease || lanePreviewSdk?.lanePreview?.flags?.py3ModernHostSdk || '8.6.2';
-              const py3AutoHost = py3LaneInfo.autoHostRelease || py3HostConfigured;
-              const hostPreview = py3HostPreview(effectiveLane, py3HostOverride, py3HostConfigured, py3AutoHost);
-              const effectiveHostRelease = hostPreview.hostRelease;
-              const supportedPy3Hosts = Array.isArray(py3LaneInfo.supportedHosts) && py3LaneInfo.supportedHosts.length
-                ? py3LaneInfo.supportedHosts : ['8.5.2', '8.6.2'];
-              const mpBlocked = monkeypatchBlocksAuto(game?.monkeypatchScreen);
-              const effectivePromote = !mpBlocked && (promoteOnPassTouched ? promoteOnPassDraft : defaultPromoteOnPass(buildOptions.slot || 'auto', laneOverride, pwGateOn, mpBlocked, hasPresentWebArtifact(game)));
-              const hostCached = laneHostCache.some(item => item.release === effectiveHostRelease);
-              const laneBadge = laneBadgeInfo(effectiveLane);
-              return (
-                <div className="mb-3 rounded-lg border border-indigo-500/25 bg-indigo-500/5 p-3 space-y-2 text-left text-xs" data-testid="build-lane-preview">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-gray-800 dark:text-gray-100">Web lane preview</span>
-                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneBadge.className}`} data-testid="build-lane-badge">{laneBadge.label}</span>
+
+            <div className="px-6 py-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-300 text-left">
+                <span>
+                  Active web build: <strong>{hasPresentWebArtifact(game) ? `present (${game.builtSdkTarget || (game.activeWebHostSdkVersion ? `${game.activeWebHostSdkVersion} host` : 'SDK unknown')})` : `not present (${game?.webArtifactState || 'none'})`}</strong>
+                </span>
+                {Array.isArray(game?.failedBuilds) && game.failedBuilds.length > 0 && (
+                  <details data-testid="build-options-failed-history">
+                    <summary className="cursor-pointer text-amber-700 dark:text-amber-300 font-medium">
+                      {game.failedBuilds.length} failed attempt{game.failedBuilds.length === 1 ? '' : 's'} — view recent routes
+                    </summary>
+                    <ul className="mt-1 p-2 rounded bg-amber-500/10 list-none space-y-1">
+                      {game.failedBuilds.slice(0, 3).map(f => (
+                        <li key={f.id} className="flex flex-wrap items-center gap-2">
+                          <span>{failedBuildRouteLabel(f)}{f.label ? ` (${f.label})` : ''}</span>
+                          <Link to={`/build-log/${f.jobId}`} className="underline">Log</Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-left">
+                {/* Primary build inputs */}
+                <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3.5 space-y-3 text-left" data-testid="build-slot-options">
+                  <h4 className="m-0 text-xs font-semibold uppercase tracking-wide text-gray-600 dark:text-gray-300">Build settings</h4>
+                  <div>
+                    <label className="block mb-1 text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-slot-select">Build destination</label>
+                    <select
+                      id="build-slot-select"
+                      data-testid="build-slot-select"
+                      value={buildOptions.slot || 'auto'}
+                      onChange={(e) => setBuildOptions(prev => ({ ...prev, slot: e.target.value }))}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
+                    >
+                      <option value="auto">Auto — pick safe destination</option>
+                      <option value="active">Active web build</option>
+                      <option value="candidate">Candidate slot</option>
+                    </select>
+                    <p className="m-0 mt-1 text-[11px] text-gray-500 dark:text-gray-400">
+                      {lanePreviewSdk?.lanePreview?.flags?.playwrightGate
+                        ? 'Browser verification gate is on: every build stages as candidate first.'
+                        : 'Browser verification gate is off: Auto picks candidate when SDK or patches differ from active.'}
+                    </p>
                   </div>
-                  <p className="m-0 text-gray-600 dark:text-gray-300">
-                    Game engine: <strong>Ren'Py {lanePreviewSdk?.gameVersion || 'unknown'}</strong>
-                    {' · '}Lane: <span className="font-mono">{effectiveLane}</span>
-                    {laneOverride ? ' (admin override)' : ' (lane default)'}
-                    {' · '}Build host SDK: <strong data-testid="build-py3-host-release">{effectiveHostRelease}</strong>{effectiveLane === 'py3-modern' ? ` (${hostPreview.sourceLabel})` : ''}
-                  </p>
-                  <p className={`m-0 ${hostCached ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`} data-testid="build-lane-host-cache">
-                    {hostCached ? `✓ Host SDK ${effectiveHostRelease} is cached on this server.` : `Host SDK ${effectiveHostRelease} is not cached yet — Start Build queues a dedicated SDK download Job first.`}
-                  </p>
-                  {effectiveLane === 'py3-modern' && laneFlags?.pluginRegistry && (
-                    <div className="pt-1 space-y-1" data-testid="build-py3-host-section">
-                      <label className="block text-xs font-medium text-gray-800 dark:text-gray-100" htmlFor="build-py3-host-select">Host SDK override</label>
-                      <select
-                        id="build-py3-host-select"
-                        data-testid="build-py3-host-select"
-                        value={py3HostOverride}
-                        onChange={(e) => setPy3HostOverride(e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
-                      >
-                        <option value="">Auto (currently {py3AutoHost} — {py3AutoHost !== py3HostConfigured ? 'preflight source match' : 'lane default'})</option>
-                        {supportedPy3Hosts.map(rel => {
-                          const cached = laneHostCache.some(item => item.release === rel);
-                          return <option key={rel} value={rel}>{rel} {cached ? '(cached)' : '(SDK download Job runs first)'}</option>;
-                        })}
-                      </select>
-                      {hostPreview.sourceLabel === 'auto from preflight' && (
-                        <p className="m-0 text-[11px] text-indigo-700 dark:text-indigo-300" data-testid="build-py3-host-auto-reason">
-                          {py3LaneInfo.autoHostReason || `Preflight source check selected host SDK ${py3AutoHost} for legacy .rpy syntax compatibility.`}
-                        </p>
+                  <div>
+                    <label className="block mb-1 text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-label-input">Build label <span className="font-normal text-gray-500">(optional)</span></label>
+                    <input
+                      id="build-label-input"
+                      type="text"
+                      maxLength={120}
+                      value={buildLabel}
+                      onChange={(e) => setBuildLabel(e.target.value)}
+                      placeholder="e.g. 8.5.2 baseline, no patches"
+                      data-testid="build-label-input"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white placeholder-gray-400"
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={buildOptions.usePatches !== false}
+                      onChange={(e) => setBuildOptions(prev => ({ ...prev, usePatches: e.target.checked }))}
+                      className="w-3.5 h-3.5 rounded border-gray-400 text-blue-600"
+                    />
+                    Apply enabled patches
+                  </label>
+                  <div className="pt-1 border-t border-gray-200 dark:border-gray-700">
+                    <CompressionOptions gameId={gameId} onChange={handleCompressionChange} />
+                    {lanePreviewSdk && !lanePreviewSdk.lanePreview?.flags?.pluginRegistry && (
+                      <GameSdkStatus gameId={gameId} />
+                    )}
+                  </div>
+                </div>
+
+                {/* Build route: lane and host SDK sit above preflight because preflight scans with them */}
+                {(() => {
+                  const laneFlags = lanePreviewSdk?.lanePreview?.flags || null;
+                  const laneRoutingOn = Boolean(laneFlags?.laneRouting && laneFlags?.pluginRegistry);
+                  const pwGateOn = laneFlags?.playwrightGate === true;
+                  const defaultLane = laneDefaultForEngineVersion(lanePreviewSdk?.gameVersion, laneRoutingOn);
+                  const effectiveLane = laneOverride || defaultLane;
+                  const py3LaneInfo = lanePreviewSdk?.lanePreview?.lanes?.['py3-modern'] || {};
+                  const py3HostConfigured = py3LaneInfo.hostRelease || lanePreviewSdk?.lanePreview?.flags?.py3ModernHostSdk || '8.6.2';
+                  const py3AutoHost = py3LaneInfo.autoHostRelease || py3HostConfigured;
+                  const hostPreview = py3HostPreview(effectiveLane, py3HostOverride, py3HostConfigured, py3AutoHost);
+                  const effectiveHostRelease = hostPreview.hostRelease;
+                  const supportedPy3Hosts = Array.isArray(py3LaneInfo.supportedHosts) && py3LaneInfo.supportedHosts.length
+                    ? py3LaneInfo.supportedHosts : ['8.5.2', '8.6.2'];
+                  const mpBlocked = monkeypatchBlocksAuto(game?.monkeypatchScreen);
+                  const effectivePromote = !mpBlocked && (promoteOnPassTouched ? promoteOnPassDraft : defaultPromoteOnPass(buildOptions.slot || 'auto', laneOverride, pwGateOn, mpBlocked, hasPresentWebArtifact(game)));
+                  const hostCached = laneHostCache.some(item => item.release === effectiveHostRelease);
+                  const laneBadge = laneBadgeInfo(effectiveLane);
+                  return (
+                    <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3.5 space-y-3 text-left text-xs" data-testid="build-lane-preview">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="m-0 text-xs font-semibold uppercase tracking-wide text-gray-600 dark:text-gray-300">Build route (lane &amp; host)</h4>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneBadge.className}`} data-testid="build-lane-badge">{laneBadge.label}</span>
+                      </div>
+                      <p className="m-0 text-gray-700 dark:text-gray-200">
+                        Ren'Py <strong>{lanePreviewSdk?.gameVersion || 'unknown'}</strong> → host SDK <strong data-testid="build-py3-host-release">{effectiveHostRelease}</strong>
+                        {effectiveLane === 'py3-modern' ? ` (${hostPreview.sourceLabel})` : ' (lane pin)'}
+                        <span className="text-gray-500 dark:text-gray-400">{laneOverride ? ' · lane override' : ''}</span>
+                      </p>
+                      <p className={`m-0 text-[11px] font-medium ${hostCached ? 'text-green-700 dark:text-green-300' : 'text-amber-700 dark:text-amber-300'}`} data-testid="build-lane-host-cache">
+                        {hostCached ? `✓ Host SDK ${effectiveHostRelease} cached on server` : `Host SDK ${effectiveHostRelease} not cached — download Job queued first`}
+                      </p>
+                      {effectiveLane === 'py3-modern' && laneFlags?.pluginRegistry && (
+                        <div className="space-y-1" data-testid="build-py3-host-section">
+                          <label className="block text-xs font-medium text-gray-800 dark:text-gray-100" htmlFor="build-py3-host-select">Host SDK override</label>
+                          <select
+                            id="build-py3-host-select"
+                            data-testid="build-py3-host-select"
+                            value={py3HostOverride}
+                            onChange={(e) => setPy3HostOverride(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
+                          >
+                            <option value="">Auto (currently {py3AutoHost})</option>
+                            {supportedPy3Hosts.map(rel => {
+                              const cached = laneHostCache.some(item => item.release === rel);
+                              return <option key={rel} value={rel}>{rel} {cached ? '(cached)' : '(downloads first)'}</option>;
+                            })}
+                          </select>
+                          {hostPreview.sourceLabel === 'auto from preflight' && (
+                            <p className="m-0 text-[11px] text-indigo-700 dark:text-indigo-300" data-testid="build-py3-host-auto-reason">
+                              {py3LaneInfo.autoHostReason || `Preflight source check selected host SDK ${py3AutoHost} for legacy .rpy syntax compatibility.`}
+                            </p>
+                          )}
+                          {py3HostOverride && py3HostOverride !== py3AutoHost && (
+                            <p className="m-0 text-[11px] text-amber-700 dark:text-amber-300">Manual host override: automatic host fallback disabled for this build.</p>
+                          )}
+                        </div>
                       )}
-                      {py3HostOverride && py3HostOverride !== py3AutoHost && (
-                        <p className="m-0 text-[11px] text-amber-700 dark:text-amber-300">Manual host override is fixed for this build; automatic host fallback is disabled while an override is selected.</p>
+                      {effectiveLane === 'py2-pyapp' && (
+                        <p className="m-0 text-[11px] text-purple-700 dark:text-purple-300">Py2 lane: host fixed at 7.6.3 · online play only (no offline cache) · isolated py2 saves.</p>
                       )}
-                    </div>
-                  )}
-                  {effectiveLane === 'py2-pyapp' && (
-                    <p className="m-0 text-purple-700 dark:text-purple-300">Py2 lane notes: online play only in v1 (no offline cache); saves use an isolated py2 save domain; host SDK is always 7.6.3 regardless of target dropdown.</p>
-                  )}
-                  {effectiveLane === 'py3-modern' && laneRoutingOn && (
-                    <p className="m-0 text-indigo-700 dark:text-indigo-300">Modern lane notes: compiles against host SDK {effectiveHostRelease} with compatibility profile (not the game target dropdown); saves use the default production save domain once promoted.</p>
-                  )}
-                  {hostBlockMessages.length > 0 && (
-                    <div role="alert" className="m-0 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-xs text-red-700 dark:text-red-300 space-y-1" data-testid="build-host-block-banner">
-                      <p className="m-0 font-semibold">Build refused for this host SDK — Start Build disabled</p>
-                      {hostBlockMessages.map((msg, idx) => <p key={idx} className="m-0">{msg}</p>)}
-                    </div>
-                  )}
-                  {laneFlags?.pluginRegistry && (
-                    <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">Lane builds use a lane-specific host SDK (py2-pyapp fixed at 7.6.3; py3-modern selectable above), so the per-game target SDK dropdown is hidden here. Manage cached SDKs in Admin Dashboard → SDK section.</p>
-                  )}
-                  <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
-                    {pwGateOn
-                      ? (effectivePromote
-                        ? 'Browser smoke verification is enabled: this build stages as a candidate and auto-promotes to active only if browser verification passes.'
-                        : 'Browser smoke verification is enabled: this build stages as a candidate and is verified in a browser, then stays staged until you Promote it manually.')
-                      : 'Browser verification gate is off (WEB_PLAYWRIGHT_GATE=false on server) — selected build destination applies directly.'}
-                  </p>
-                  <details className="pt-1" data-testid="build-lane-advanced">
-                    <summary className="cursor-pointer text-gray-600 dark:text-gray-300 select-none font-medium">Advanced lane override &amp; auto-promotion</summary>
-                    <div className="mt-2 space-y-2">
-                      <label className="block text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-lane-select">Lane override</label>
-                      <select
-                        id="build-lane-select"
-                        data-testid="build-lane-select"
-                        value={laneOverride}
-                        onChange={(e) => setLaneOverride(e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
-                      >
-                        <option value="">{laneRoutingOn ? 'Auto (lane default from engine version)' : 'Auto (py3-modern — lane routing off)'}</option>
-                        <option value="py3-modern">Modern Py3 (py3-modern — host SDK {py3HostConfigured || '8.6.2'})</option>
-                        <option value="py2-pyapp">Py2 Native Runtime (py2-pyapp — pinned host SDK 7.6.3)</option>
-                      </select>
-                      {pwGateOn && (
-                        <>
-                          <label className={`flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 ${mpBlocked ? 'opacity-60' : 'cursor-pointer'}`}>
-                            <input
-                              type="checkbox"
-                              checked={effectivePromote}
-                              disabled={mpBlocked}
-                              onChange={(e) => { setPromoteOnPassTouched(true); setPromoteOnPassDraft(e.target.checked); }}
-                              data-testid="build-promote-on-pass"
-                              className="w-3.5 h-3.5 rounded border-gray-400 text-blue-600"
-                            />
-                            Auto-promote if build and browser verification pass
-                          </label>
+                      <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                        {pwGateOn
+                          ? (effectivePromote ? 'Stages candidate and auto-promotes on pass.' : 'Stages candidate for manual Test Play & Promote.')
+                          : 'Selected destination applies directly (gate off).'}
+                      </p>
+                      <details className="pt-1 border-t border-indigo-500/15" data-testid="build-lane-advanced">
+                        <summary className="cursor-pointer text-gray-600 dark:text-gray-300 select-none font-medium text-xs">Advanced lane override &amp; auto-promotion</summary>
+                        <div className="mt-2 space-y-2">
+                          <label className="block text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-lane-select">Lane override</label>
+                          <select
+                            id="build-lane-select"
+                            data-testid="build-lane-select"
+                            value={laneOverride}
+                            onChange={(e) => setLaneOverride(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
+                          >
+                            <option value="">{laneRoutingOn ? 'Auto (lane default)' : 'Auto (py3-modern)'}</option>
+                            <option value="py3-modern">Modern Py3 (host {py3HostConfigured})</option>
+                            <option value="py2-pyapp">Py2 Native Runtime (host 7.6.3)</option>
+                          </select>
+                          {pwGateOn && (
+                            <label className={`flex items-center gap-2 text-xs text-gray-700 dark:text-gray-200 ${mpBlocked ? 'opacity-60' : 'cursor-pointer'}`}>
+                              <input
+                                type="checkbox"
+                                checked={effectivePromote}
+                                disabled={mpBlocked}
+                                onChange={(e) => { setPromoteOnPassTouched(true); setPromoteOnPassDraft(e.target.checked); }}
+                                data-testid="build-promote-on-pass"
+                                className="w-3.5 h-3.5 rounded border-gray-400 text-blue-600"
+                              />
+                              Auto-promote if build and browser verification pass
+                            </label>
+                          )}
                           {pwGateOn && hasPresentWebArtifact(game) && !mpBlocked && !promoteOnPassTouched && (
-                            <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">Active web build present — auto-promote is off by default so your current build is only replaced if you check this.</p>
+                            <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">Active build present — auto-promote off by default.</p>
                           )}
                           {mpBlocked && (
                             <p className="m-0 text-[11px] text-amber-700 dark:text-amber-300" data-testid="build-monkeypatch-warning">
-                              Auto-promotion disabled by static monkeypatch/native-only screening. Build candidates to test, inspect verification evidence, then Promote manually if compatible.
+                              Auto-promotion disabled by monkeypatch screening; manual Promote still available after review.
                             </p>
                           )}
-                        </>
-                      )}
+                        </div>
+                      </details>
                     </div>
-                  </details>
-                </div>
-              );
-            })()}
-            {buildError && (
-              <div role="alert" data-testid="build-options-error" className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 space-y-2">
-                <p className="m-0 font-semibold">Could not start build</p>
-                <p className="m-0 whitespace-pre-wrap break-words">{buildError.message}</p>
-                {buildError.code?.startsWith('PATCH_') && buildOptions.usePatches !== false && (
-                  <button
-                    type="button"
-                    data-testid="build-error-disable-patches"
-                    onClick={() => {
-                      setBuildOptions(prev => ({ ...prev, usePatches: false }));
-                      setBuildError(null);
-                    }}
-                    className="px-2.5 py-1 rounded bg-red-600/20 hover:bg-red-600/30 font-medium text-red-800 dark:text-red-200"
-                  >
-                    Build without patches (uncheck Apply enabled patches)
-                  </button>
-                )}
+                  );
+                })()}
               </div>
-            )}
-            <div className="flex justify-end gap-3">
-              <button
-                onClick={() => { if (!buildSubmitting) { setBuildError(null); setShowBuildOptions(false); } }}
-                disabled={buildSubmitting}
-                className="px-4 py-2 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleConfirmBuild}
-                disabled={!buildOptions.ready || buildSubmitting || buildTriggered || startBuildBlockedByHost}
-                data-testid="start-build-button"
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-semibold transition-colors disabled:opacity-50"
-              >
-                {buildSubmitting ? 'Queueing…' : '🔨 Start Build'}
-              </button>
+
+              <WebPreflight
+                gameId={gameId}
+                pluginMode={Boolean(lanePreviewSdk?.lanePreview?.flags?.pluginRegistry)}
+                laneOverride={laneOverride}
+                hostRelease={py3HostOverride || null}
+                usePatches={buildOptions.usePatches !== false}
+                compressAssets={buildOptions.compressAssets !== false}
+                onReportChange={setBuildPreflightData}
+              />
+            </div>
+
+            <div className="sticky bottom-0 z-10 bg-white dark:bg-gray-800 px-6 py-3.5 border-t border-gray-200 dark:border-gray-700 space-y-2.5 text-left">
+              {hostBlockMessages.length > 0 && (
+                <div role="alert" className="rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-xs text-red-700 dark:text-red-300 space-y-1" data-testid="build-host-block-banner">
+                  <p className="m-0 font-semibold">Build refused for this host SDK — Start Build disabled</p>
+                  {hostBlockMessages.map((msg, idx) => <p key={idx} className="m-0">{msg}</p>)}
+                </div>
+              )}
+              {buildPreflightData?.activeRecipeDiffers && hasPresentWebArtifact(game) && (
+                <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2" data-testid="build-recipe-diff-summary">
+                  <span>
+                    Differs from active build: <strong>{(buildPreflightData.activeRecipeDiffFields || []).join(', ') || 'build settings'}</strong>
+                  </span>
+                  {(buildOptions.slot || 'auto') !== 'candidate' && (
+                    <button
+                      type="button"
+                      onClick={() => setBuildOptions(prev => ({ ...prev, slot: 'candidate' }))}
+                      className="px-2 py-1 rounded bg-amber-600/20 hover:bg-amber-600/30 font-medium"
+                    >
+                      Use Candidate slot
+                    </button>
+                  )}
+                </div>
+              )}
+              {buildError && (
+                <div role="alert" data-testid="build-options-error" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300 space-y-1.5">
+                  <p className="m-0 font-semibold">Could not start build</p>
+                  <p className="m-0 whitespace-pre-wrap break-words">{buildError.message}</p>
+                  <div className="flex flex-wrap gap-2">
+                    {buildError.code === 'ACTIVE_RECIPE_DIFFERS' && (
+                      <button
+                        type="button"
+                        data-testid="build-confirm-active-recipe"
+                        onClick={() => { confirmActiveRecipeRef.current = true; handleConfirmBuild(); }}
+                        disabled={buildSubmitting || buildTriggered}
+                        className="px-2.5 py-1 rounded bg-amber-600/30 hover:bg-amber-600/40 font-medium text-amber-900 dark:text-amber-100 disabled:opacity-50"
+                      >
+                        Confirm overwrite of active build with this recipe
+                      </button>
+                    )}
+                    {buildError.code?.startsWith('PATCH_') && buildOptions.usePatches !== false && (
+                      <button
+                        type="button"
+                        data-testid="build-error-disable-patches"
+                        onClick={() => {
+                          setBuildOptions(prev => ({ ...prev, usePatches: false }));
+                          setBuildError(null);
+                        }}
+                        className="px-2.5 py-1 rounded bg-red-600/20 hover:bg-red-600/30 font-medium text-red-800 dark:text-red-200"
+                      >
+                        Build without patches (uncheck Apply enabled patches)
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              <div className="flex justify-end gap-3">
+                <button
+                  onClick={closeBuildOptionsModal}
+                  disabled={buildSubmitting}
+                  className="px-4 py-2 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleConfirmBuild}
+                  disabled={!buildOptions.ready || buildSubmitting || buildTriggered || startBuildBlockedByHost}
+                  data-testid="start-build-button"
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-semibold transition-colors disabled:opacity-50"
+                >
+                  {buildSubmitting ? 'Queueing…' : '🔨 Start Build'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

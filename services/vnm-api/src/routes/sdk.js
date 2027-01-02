@@ -33,6 +33,7 @@ async function sdkStatusPayload(app, game) {
     && SUPPORTED_PY3_HOSTS.includes(lr.autoHostRelease);
   return {
     ...status,
+    legacyImageLookup: game.legacyImageLookup || 'auto',
     ...(active ? { status: 'preparing', jobId: active.job.id, jobStatus: active.job.status } : {}),
     lanePreview: {
       defaultLane,

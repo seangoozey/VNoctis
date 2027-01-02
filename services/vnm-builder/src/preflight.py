@@ -189,7 +189,14 @@ def scan_game_preflight(
     game_id: str | None = None,
     lane_override: str | None = None,
     host_override: str | None = None,
+    *,
+    legacy_image_lookup: str | None = None,
+    compress_assets: bool = True,
+    build_recipe: dict | None = None,
+    recipe_hash: str | None = None,
 ) -> dict:
+    from config_profile import normalize_image_lookup_mode
+    lookup_mode = normalize_image_lookup_mode(legacy_image_lookup)
     started = time.monotonic()
     root = Path(game_path).resolve()
     game_dir = root / "game"
@@ -733,6 +740,123 @@ def scan_game_preflight(
                 "detail": "Videos are externalized rather than bundled in game.zip; browser video codec support varies, so verify video scenes in a browser after building.",
             })
 
+    # In-memory overlay parity modeling: apply the same pre-parse normalizer used
+    # by plugin-mode builds to .rpy text for the static lookups below, and model the
+    # `search_prefixes` config-profile decision (with build's exact collision guard).
+    from script_normalizer import discover_speakers_from_texts, normalize_script_text
+    from static_lookup import (
+        analyze_movie_literals,
+        build_host_symbol_index,
+        cross_check_renpy_symbols,
+        extract_movie_play_literals,
+        extract_script_search_prefixes,
+    )
+    from config_profile import evaluate_search_prefixes
+
+    analysis_rpy: dict[str, str] = dict(monkeypatch_rpy)
+    norm_rewrite_count = 0
+    norm_file_count = 0
+    if plugin_lane_mode:
+        speakers = discover_speakers_from_texts(monkeypatch_rpy)
+        for rel_path, text in monkeypatch_rpy.items():
+            res = normalize_script_text(text, speakers)
+            analysis_rpy[rel_path] = res.text
+            if res.rewrites:
+                norm_rewrite_count += len(res.rewrites)
+                norm_file_count += 1
+
+    movie_literals = extract_movie_play_literals(analysis_rpy)
+    sp_decision = evaluate_search_prefixes(
+        root / "renpy" / "config.py",
+        (target_sdk_path / "renpy" / "config.py") if target_sdk_path is not None else None,
+        mode=lookup_mode,
+        game_files=set(files.keys()),
+        referenced_rel_paths=[m["value"] for m in movie_literals],
+    )
+    script_sp = extract_script_search_prefixes(analysis_rpy)
+    modeled_prefixes = script_sp["prefixes"] if script_sp["prefixes"] is not None else sp_decision["effectivePrefixes"]
+    search_prefixes_check = dict(sp_decision)
+    search_prefixes_check["scriptOverrides"] = script_sp
+    search_prefixes_check["modeledEffectivePrefixes"] = modeled_prefixes
+
+    movie_path_check = analyze_movie_literals(movie_literals, modeled_prefixes, set(files.keys()))
+    symbol_index = (
+        build_host_symbol_index(target_sdk_path / "renpy")
+        if target_sdk_path is not None and (target_sdk_path / "renpy").is_dir()
+        else None
+    )
+    symbol_check = cross_check_renpy_symbols(analysis_rpy, symbol_index)
+
+    if sp_decision["reason"] == "collision-skipped":
+        raise_risk("moderate")
+        examples = "; ".join(
+            f"{c['rel']} ({c['hostMatch'] or 'none'} vs {c['candidateMatch'] or 'none'})"
+            for c in sp_decision["collisions"][:3]
+        )
+        findings.append({
+            "level": "moderate",
+            "code": "search-prefixes-collision-skip",
+            "title": f"Legacy image lookup fallback skipped: {sp_decision['collisionCount']} asset path collision(s)",
+            "detail": (
+                f"Applying the bundled engine's search_prefixes {sp_decision['candidatePrefixes']} instead of host "
+                f"{sp_decision['hostPrefixes']} would shadow or hide existing files ({examples}). Auto mode left the host "
+                "lookup prefixes unchanged to avoid loading the wrong asset. This fallback is automatic; forcing or "
+                "disabling it requires an admin API override (legacyImageLookup = on or off). Non-blocking."
+            ),
+        })
+    elif lookup_mode == "on" and sp_decision["collisionCount"] > 0:
+        raise_risk("moderate")
+        findings.append({
+            "level": "moderate",
+            "code": "search-prefixes-forced-collisions",
+            "title": f"Image lookup override forced despite {sp_decision['collisionCount']} asset collision(s)",
+            "detail": (
+                "Image lookup override is On, so native search_prefixes were applied even though some asset names "
+                f"resolve to different files under native prefixes ({sp_decision['collisionCount']} collision(s)). "
+                "Verify asset resolution in Test Play."
+            ),
+        })
+    if script_sp["prefixes"] is not None and script_sp["prefixes"] != sp_decision["effectivePrefixes"]:
+        findings.append({
+            "level": "low",
+            "code": "search-prefixes-script-override",
+            "title": "Game scripts explicitly assign config.search_prefixes",
+            "detail": (
+                f"Found literal config.search_prefixes assignment at {script_sp['origin']} ({script_sp['assignmentCount']} total). "
+                f"Preflight modeled {modeled_prefixes} for Movie path resolution (script assignments at normal init run after "
+                "the early compatibility shim). Dynamic/non-literal assignments are not simulated."
+            ),
+        })
+    if movie_path_check["unresolvedCount"] > 0:
+        raise_risk("moderate")
+        ex = movie_path_check["unresolvedExamples"][:3]
+        ex_text = "; ".join(f"{e['value']} ({e['file']}:{e['line']})" for e in ex)
+        findings.append({
+            "level": "moderate",
+            "code": "unresolved-movie-literals",
+            "title": f"{movie_path_check['unresolvedCount']} literal Movie path(s) did not resolve under modeled prefixes",
+            "detail": (
+                f"Of {movie_path_check['literalCount']} literal Movie/movie_cutscene path argument(s), "
+                f"{movie_path_check['unresolvedCount']} could not be found under effective search_prefixes "
+                f"{modeled_prefixes} in loose or .rpa files (examples: {ex_text}). Paths built dynamically at runtime "
+                "or supplied by later plugins are outside static simulation; Playwright probes playback after build. Non-blocking."
+            ),
+        })
+    if symbol_check["status"] == "checked" and symbol_check["missingSymbolCount"] > 0:
+        sym_examples = ", ".join(
+            f"{e['missingPrefix']} ({e['file']}:{e['line']})" for e in symbol_check["examples"][:4]
+        )
+        findings.append({
+            "level": "low",
+            "code": "renpy-host-symbol-missing",
+            "title": f"{symbol_check['missingSymbolCount']} referenced renpy.* module symbol(s) not found in host SDK {target_release or ''}",
+            "detail": (
+                f"High-confidence static references that do not appear in build host SDK {target_release}'s parsed modules: "
+                f"{sym_examples}. These often come from engine API moves between game and host releases and may fail at "
+                "runtime only if that code path executes (or be bridged by compatibility plugins). Advisory, non-blocking."
+            ),
+        })
+
     if externalized_images >= 3000 and len(hook_files) >= 5:
         raise_risk("high")
         findings.append({
@@ -871,6 +995,10 @@ def scan_game_preflight(
         "targetRelease": target_release,
         "policy": policy,
         "engineVersion": game_version,
+        "legacyImageLookup": lookup_mode,
+        "compressAssets": bool(compress_assets),
+        "buildRecipe": build_recipe,
+        "recipeHash": recipe_hash,
         "legacyWebPackaging": legacy_web_packaging,
         "targetSdkCached": target_sdk_path is not None,
         "riskLevel": risk_level,
@@ -893,6 +1021,22 @@ def scan_game_preflight(
             },
             "rpycAst": rpyc_summary,
             "keywordSpeakerSource": kw_scan,
+            "searchPrefixes": search_prefixes_check,
+            "moviePaths": movie_path_check,
+            "renpySymbols": symbol_check,
+            "overlayParity": {
+                "mode": "modeled-in-memory" if plugin_lane_mode else "source-scripts-unpatched-normalizer",
+                "normalizerAppliedInBuild": plugin_lane_mode,
+                "normalizerRewrites": norm_rewrite_count,
+                "normalizerFilesRewritten": norm_file_count,
+                "compressAssets": bool(compress_assets),
+                "legacyImageLookup": lookup_mode,
+                "note": (
+                    "Script text for Movie/symbol lookups is modeled with the same pre-parse normalizer as builds, and "
+                    "search_prefixes decision uses the same collision guard as config_profile/build. Runtime-only plugin "
+                    "overlays and compression encoding are not executed during static preflight."
+                ),
+            },
             "video": {
                 "count": len(videos),
                 "videoBytes": video_bytes,

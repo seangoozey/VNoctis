@@ -26,6 +26,8 @@ from builder import RenPyBuilder, owned_file_work
 from build_queue import BuildQueue
 from logger import setup_logger
 from sdk_manager import SDKInUseError, SDKNotCachedError, SDKPreparationCancelled, release_version
+from functools import partial
+
 from preflight import scan_game_preflight
 from lint_check import run_target_sdk_lint, kill_process_group
 
@@ -134,6 +136,9 @@ class BuildRequest(BaseModel):
     candidateId: str | None = None
     hostSdkVersion: str | None = None
     allowHostFallback: bool = False
+    legacyImageLookup: str | None = None
+    buildRecipe: dict | None = None
+    recipeHash: str | None = None
 
 
 class VerifyCandidateRequest(BaseModel):
@@ -285,6 +290,10 @@ class PreflightRequest(BaseModel):
     patches: list[dict] = Field(default_factory=list)
     lane: str | None = None
     hostOverride: str | None = None
+    legacyImageLookup: str | None = None
+    compressAssets: bool = True
+    buildRecipe: dict | None = None
+    recipeHash: str | None = None
 
 
 class LintPreflightRequest(BaseModel):
@@ -320,8 +329,12 @@ async def web_preflight(body: PreflightRequest):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if body.lane == "py2-pyapp":
             raise HTTPException(status_code=400, detail="hostOverride is only supported on py3-modern")
+    if body.legacyImageLookup is not None and body.legacyImageLookup not in ("auto", "on", "off"):
+        raise HTTPException(status_code=400, detail="legacyImageLookup must be one of: auto, on, off")
+    if body.recipeHash is not None and not re.fullmatch(r"[0-9a-f]{64}", body.recipeHash):
+        raise HTTPException(status_code=400, detail="recipeHash must be a 64-character hex sha256 digest")
     try:
-        return await owned_file_work(
+        return await owned_file_work(partial(
             scan_game_preflight,
             builder,
             body.gamePath,
@@ -330,7 +343,11 @@ async def web_preflight(body: PreflightRequest):
             body.gameId,
             body.lane,
             body.hostOverride,
-        )
+            legacy_image_lookup=body.legacyImageLookup,
+            compress_assets=body.compressAssets,
+            build_recipe=body.buildRecipe,
+            recipe_hash=body.recipeHash,
+        ))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -428,6 +445,10 @@ async def start_build(body: BuildRequest):
         raise HTTPException(status_code=400, detail="candidateId must be a UUID string")
     if body.candidateId and body.targetSubdir and body.targetSubdir != f".vnm-candidates/{body.gameId}/{body.candidateId}":
         raise HTTPException(status_code=400, detail="targetSubdir does not match candidateId")
+    if body.legacyImageLookup is not None and body.legacyImageLookup not in ("auto", "on", "off"):
+        raise HTTPException(status_code=400, detail="legacyImageLookup must be one of: auto, on, off")
+    if body.recipeHash is not None and not re.fullmatch(r"[0-9a-f]{64}", body.recipeHash):
+        raise HTTPException(status_code=400, detail="recipeHash must be a 64-character hex sha256 digest")
 
     # Enqueue
     await build_queue.add(
@@ -444,6 +465,8 @@ async def start_build(body: BuildRequest):
         candidate_id=body.candidateId,
         host_sdk_version=body.hostSdkVersion,
         allow_host_fallback=body.allowHostFallback,
+        **({"legacy_image_lookup": body.legacyImageLookup} if body.legacyImageLookup else {}),
+        **({"build_recipe": body.buildRecipe, "recipe_hash": body.recipeHash} if body.recipeHash else {}),
     )
 
     return BuildAccepted(jobId=body.jobId)

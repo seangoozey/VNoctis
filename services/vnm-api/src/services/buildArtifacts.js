@@ -315,6 +315,9 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       hostSdkVersion: displacedHostSdk,
       lane: displacedLane,
       source: game.buildSource || 'builder',
+      recipeHash: prevActiveMarker.recipeHash || null,
+      buildRecipe: prevActiveMarker.buildRecipe || null,
+      legacyImageLookup: prevActiveMarker.legacyImageLookup || null,
     }).catch(() => {});
   } else if (!oldActiveExisted && !skipFileSwap) {
     // Keep the promoted build's record (notes, label, verdict, verification summary)
@@ -350,6 +353,9 @@ export async function promoteCandidateBuild(fastify, game, candidate, actorUserI
       pluginSummary: safeJson(candidate.pluginSummary),
       normalizerSummary: safeJson(candidate.normalizerSummary),
       patches: promotedPatches,
+      recipeHash: existingMarker.recipeHash || workInput?.recipeHash || null,
+      buildRecipe: existingMarker.buildRecipe || workInput?.buildRecipe || null,
+      legacyImageLookup: existingMarker.legacyImageLookup || workInput?.legacyImageLookup || 'auto',
       playwrightStatus: candidate.playwrightStatus || 'not-run',
       playwrightSummary: safeJson(candidate.playwrightSummary),
       videoExternalizedCount: candidate.videoExternalizedCount != null ? Number(candidate.videoExternalizedCount) : null,

@@ -1,5 +1,12 @@
 import { gameSdkStatus } from './sdkJobs.js';
 import { getWebBuilderFlags } from './featureFlags.js';
+import {
+  buildBuildRecipe,
+  diffBuildRecipes,
+  hashBuildRecipe,
+  normalizeImageLookupMode,
+  readActiveBuildRecipeWithFallback,
+} from './buildRecipe.js';
 
 export const VALID_PREFLIGHT_LANES = ['py3-modern', 'py2-pyapp'];
 export const SUPPORTED_PY3_HOSTS = ['8.5.2', '8.6.2'];
@@ -104,9 +111,15 @@ function parseJson(value) {
   try { return JSON.parse(value); } catch { return null; }
 }
 
-export async function preflightPayload(app, game, expectedLane = null, hostOverride = null) {
-  const report = parseJson(game.webPreflightJson);
+export async function preflightPayload(app, game, expectedLane = null, hostOverride = null, opts = {}) {
+  let report = parseJson(game.webPreflightJson);
   const lint = parseJson(game.webLintJson);
+  const flags = getWebBuilderFlags();
+  const usePatches = opts.usePatches !== false;
+  const compressAssets = opts.compressAssets !== false;
+  let lookupMode = 'auto';
+  try { lookupMode = normalizeImageLookupMode(opts.legacyImageLookup ?? game.legacyImageLookup); } catch { lookupMode = 'auto'; }
+
   let currentTargetRelease = null;
   let gameVersion = null;
   try {
@@ -115,7 +128,7 @@ export async function preflightPayload(app, game, expectedLane = null, hostOverr
     gameVersion = status.gameVersion || null;
   } catch { /* Builder unreachable: report unknown rather than falsely marking stale. */ }
 
-  const scan = resolveLaneScanTarget(getWebBuilderFlags(), gameVersion, expectedLane, hostOverride, report);
+  const scan = resolveLaneScanTarget(flags, gameVersion, expectedLane, hostOverride, report);
   const currentScanTargetRelease = scan.laneMode ? scan.hostRelease : currentTargetRelease;
   const isStaleAgainstScanHost = item => Boolean(
     item && (
@@ -124,8 +137,60 @@ export async function preflightPayload(app, game, expectedLane = null, hostOverr
       || (scan.laneMode ? (item.hostOverride || null) !== (hostOverride || null) : false)
     ),
   );
-  const staleTarget = isStaleAgainstScanHost(report);
+
+  let patchIds = [];
+  if (usePatches) {
+    const enabledPatches = Array.isArray(opts.enabledPatches)
+      ? opts.enabledPatches
+      : (typeof app.prisma?.gamePatch?.findMany === 'function'
+        ? await loadEnabledPatches(app.prisma, game.id).catch(() => [])
+        : []);
+    patchIds = enabledPatches.map(p => String(p.id));
+  }
+  const currentRecipe = buildBuildRecipe({
+    lane: scan.laneMode ? scan.lane : (expectedLane || null),
+    hostRelease: scan.laneMode ? scan.hostRelease : null,
+    sdkTargetRelease: game.sdkTargetRelease || null,
+    compressAssets,
+    usePatches,
+    patchIds,
+    patchRevision: Number(game.patchRevision || 0),
+    legacyImageLookup: lookupMode,
+    pluginRegistry: Boolean(flags.pluginRegistry),
+  });
+  const currentRecipeHash = hashBuildRecipe(currentRecipe);
+
+  // POST /preflight stamps the freshly computed scan report with the exact recipe
+  // hash it scanned under so immediate and subsequent GET comparisons match 1:1.
+  if (report && opts.stampReportRecipe) {
+    report = { ...report, recipeHash: currentRecipeHash, buildRecipe: currentRecipe };
+  }
+
+  const hostTargetStale = isStaleAgainstScanHost(report);
+  const recipeTracked = Boolean(report && typeof report.recipeHash === 'string' && report.recipeHash);
+  const recipeMismatch = Boolean(recipeTracked && report.recipeHash !== currentRecipeHash);
+  const staleTarget = hostTargetStale || recipeMismatch;
+  let recipeDiffFields = recipeMismatch ? diffBuildRecipes(report.buildRecipe, currentRecipe) : [];
+  if (recipeMismatch && recipeDiffFields.length === 0) recipeDiffFields = ['build settings'];
+
+  const staleReasons = [];
+  if (hostTargetStale) {
+    staleReasons.push(scan.laneMode
+      ? `scan lane/host changed to ${scan.lane} host SDK ${currentScanTargetRelease || '—'}`
+      : `SDK target changed to ${currentTargetRelease || '—'}`);
+  }
+  for (const label of recipeDiffFields) if (!staleReasons.includes(label)) staleReasons.push(label);
+
   const lintTargetStale = isStaleAgainstScanHost(lint);
+
+  const activeRecipe = await readActiveBuildRecipeWithFallback(
+    app.prisma, process.env.WEB_BUILDS_PATH || '/web-builds', game,
+  );
+  const activePresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
+  const activeRecipeDiffers = Boolean(activePresent && activeRecipe.recipeHash && activeRecipe.recipeHash !== currentRecipeHash);
+  let activeRecipeDiffFields = activeRecipeDiffers ? diffBuildRecipes(activeRecipe.buildRecipe, currentRecipe) : [];
+  if (activeRecipeDiffers && activeRecipeDiffFields.length === 0) activeRecipeDiffFields = ['build settings'];
+
   return {
     report,
     lint,
@@ -136,7 +201,21 @@ export async function preflightPayload(app, game, expectedLane = null, hostOverr
     currentScanLane: scan.lane,
     lanePluginMode: scan.laneMode,
     staleTarget,
+    scanTargetStale: hostTargetStale,
     lintTargetStale,
+    recipeTracked,
+    currentRecipeHash,
+    currentBuildRecipe: currentRecipe,
+    recipeDiffFields,
+    staleReasons,
+    usePatches,
+    compressAssets,
+    legacyImageLookup: lookupMode,
+    activeRecipeHash: activeRecipe.recipeHash,
+    activeRecipeKnown: Boolean(activeRecipe.recipeHash),
+    activeRecipeDiffers,
+    activeRecipeDiffFields,
+    activeRecipeUnknown: Boolean(activePresent && !activeRecipe.recipeHash),
   };
 }
 

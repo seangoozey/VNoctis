@@ -41,6 +41,7 @@ model Game {
   patchRevision     Int            @default(0)
   builtPatchRevision Int           @default(0)
   sdkTargetRelease  String?                               // Optional per-game exact SDK target override
+  legacyImageLookup String         @default("auto")       // auto|on|off — legacy images/ search_prefixes lookup policy
   launchMode        String         @default("auto")       // auto|web|native|unplayable|untested
   builtSdkTarget    String?                               // SDK release used by the most recent successful build
   buildSource       String?                               // builder | prebuilt-zip — origin of the active web artifact
