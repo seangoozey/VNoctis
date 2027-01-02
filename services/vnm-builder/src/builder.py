@@ -513,7 +513,7 @@ class RenPyBuilder:
         try:
             await _log(f"[vnm-builder] Build started for job={job_id} game={game_id}")
             await _log(f"[vnm-builder] Game path: {game_path}")
-            await _log(f"[vnm-builder] Configured SDK version: {self.sdk_version}")
+            await _log(f"[vnm-builder] Base default SDK version (non-lane builds only): {self.sdk_version}")
             logger.info("Build started job=%s game=%s path=%s", job_id, game_id, game_path)
 
             # Notify API: building

@@ -281,7 +281,8 @@ permission/resource overrides in both invocations.
 | Variable | Default | Description |
 |---|---|---|
 | `BUILD_CONCURRENCY` | `1` | Maximum concurrent Ren'Py web builds |
-| `RENPY_SDK_VERSION` | `8.5.2` | Ren'Py SDK version — the builder auto-downloads the SDK + web platform on first start if they are not present in `RENPY_SDK_PATH` |
+| `RENPY_SDK_VERSION` | `8.5.2` | **First-boot seed only** for the base `/renpy-sdk` root SDK (and legacy non-lane fallback builds). Accepts `X.Y.Z` or `X.Y.Z.B` (download URLs always normalize to the 3-part `X.Y.Z` release, which Ren'Py hosts). Once `/renpy-sdk/renpy.sh` exists on the persistent volume, changing this variable and recreating containers **never upgrades the root SDK**. Cached lane/target SDKs live separately under `/renpy-sdk/.vnm-sdk-versions/<X.Y.Z>` |
+| `PY3_MODERN_HOST_SDK` | `8.6.2` | Pinned host SDK release for `py3-modern` lane builds (3-part `major.minor.patch`, downloaded via SDK jobs into `.vnm-sdk-versions/`). Py3 games newer than this host are refused; `py2-pyapp` lane pins `7.6.3`. Neither lane uses `RENPY_SDK_VERSION` once the pin differs from the base root |
 | `VNM_AUTO_DISCOVER_SOURCE_FOLDERS` | `true` | When `true`, scanner auto-adopts Ren'Py folders manually placed in `/games`. Set `false` so only **Import Game** registers new games (existing games' `sourceMissing` status still updates) |
 
 ### Native Streaming (optional)

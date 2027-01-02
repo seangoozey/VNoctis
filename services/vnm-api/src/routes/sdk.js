@@ -1,6 +1,7 @@
 import { gameSdkStatus, prepareGameSdk } from '../services/sdkJobs.js';
 import { getWebBuilderFlags } from '../services/featureFlags.js';
 import { SUPPORTED_PY3_HOSTS, resolvePy3HostDecision } from '../services/preflight.js';
+import { annotateSdkReferences } from '../services/sdkReferences.js';
 
 const builderUrl = () => process.env.BUILDER_URL || 'http://vnm-builder:3002';
 const validGameId = id => /^[a-f0-9]{32}$/.test(id);
@@ -93,7 +94,18 @@ export default async function sdkRoutes(app) {
     if (!response.ok) return reply.code(response.status).send(await response.text());
     const result = await response.json();
     const active = await activeJobs(app);
-    result.items = result.items.map(item => {
+    const games = await app.prisma.game.findMany({
+      select: { id: true, vndbTitle: true, extractedTitle: true, sdkTargetRelease: true, builtSdkTarget: true },
+    });
+    let candidates = [];
+    try {
+      candidates = await app.prisma.webBuildCandidate.findMany({
+        where: { removedAt: null },
+        select: { gameId: true, sdkTarget: true, hostSdkVersion: true },
+      });
+    } catch { candidates = []; }
+    const annotated = annotateSdkReferences(result.items, games, candidates);
+    result.items = annotated.map(item => {
       const job = active.find(candidate => candidate.release === item.release)?.job;
       return { ...item, ...(job ? { jobId: job.id, jobStatus: job.status, removable: false } : {}) };
     });
