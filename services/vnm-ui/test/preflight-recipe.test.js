@@ -4,18 +4,23 @@ import { readFileSync } from 'node:fs';
 
 const source = rel => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
 
-test('Image lookup selector lives in WebPreflight and edits draft via confirmation modal', () => {
+test('Image lookup selector lives in Build Options settings and edits draft via confirmation modal', () => {
   const modal = source('src/components/GameDetailModal.jsx');
   const panel = source('src/components/WebPreflight.jsx');
 
-  // Dropdown + options render inside WebPreflight, which receives the draft value.
-  for (const value of ['value="auto"', 'value="on"', 'value="off"']) assert.ok(panel.includes(value));
-  assert.ok(panel.includes('data-testid="legacy-image-lookup-section"'));
-  assert.ok(panel.includes('data-testid="legacy-image-lookup-select"'));
-  assert.ok(panel.includes('onLegacyImageLookupChange?.(e.target.value)'));
+  // Dropdown + options render in Build Options (not inside WebPreflight), which receives the draft value.
+  for (const value of ['value="auto"', 'value="on"', 'value="off"']) assert.ok(modal.includes(value));
+  assert.ok(modal.includes('data-testid="legacy-image-lookup-section"'));
+  assert.ok(modal.includes('data-testid="legacy-image-lookup-select"'));
+  assert.ok(!panel.includes('legacy-image-lookup-section'));
+  assert.ok(modal.includes('setLookupModalTarget(e.target.value)'));
   assert.ok(modal.includes('legacyImageLookup={legacyImageLookupMode}'));
-  assert.ok(modal.includes('onLegacyImageLookupChange={mode => setLookupModalTarget(mode)}'));
   assert.ok(modal.includes('lookupScanTick={lookupScanTick}'));
+
+  // Explanation and concrete per-game facts (bundled vs host prefixes + decision) are shown.
+  assert.ok(modal.includes('config.search_prefixes'));
+  assert.ok(modal.includes('buildPfReport?.checks?.searchPrefixes'));
+  assert.ok(modal.includes('data-testid="lookup-prefixes-facts"'));
   assert.ok(modal.includes('usePatches={buildOptions.usePatches !== false}'));
   assert.ok(modal.includes('compressAssets={buildOptions.compressAssets !== false}'));
 

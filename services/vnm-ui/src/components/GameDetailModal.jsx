@@ -333,6 +333,29 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       : []),
   ])];
 
+  const lookupPrefixes = buildPfReport?.checks?.searchPrefixes || null;
+  const lookupDecisionText = (() => {
+    if (!lookupPrefixes) return null;
+    if (lookupPrefixes.mode !== legacyImageLookupMode) return 'Updating preview for the selected mode…';
+    switch (lookupPrefixes.reason) {
+      case 'disabled-by-mode':
+        return `Uses host default folders ${JSON.stringify(lookupPrefixes.hostPrefixes)} only.`;
+      case 'collision-skipped':
+        return `Skipped: applying ${JSON.stringify(lookupPrefixes.candidatePrefixes)} would shadow or hide ${lookupPrefixes.collisionCount} existing asset path(s). Choose On to force anyway.`;
+      case 'applied':
+      case 'mode-on-applied':
+        return `Will set folders to ${JSON.stringify(lookupPrefixes.valueToApply)} early in startup (unless the game sets its own later).`;
+      case 'not-needed':
+        return lookupPrefixes.bundledPrefixes
+          ? `No change needed — bundled folders ${JSON.stringify(lookupPrefixes.bundledPrefixes)} already match host defaults.`
+          : `No change — host default folders ${JSON.stringify(lookupPrefixes.hostPrefixes)} are used.`;
+      case 'bundled-not-literal':
+        return `Game's bundled search_prefixes isn't a fixed list we can read — leaving host defaults ${JSON.stringify(lookupPrefixes.hostPrefixes)}.`;
+      default:
+        return null;
+    }
+  })();
+
   const handleConfirmBuild = useCallback(async () => {
     if (buildTriggered || buildSubmittingRef.current) return;
     buildSubmittingRef.current = true;
@@ -1173,6 +1196,40 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                     />
                     Apply enabled patches
                   </label>
+                  <div className="pt-2 border-t border-gray-200 dark:border-gray-700 space-y-1.5" data-testid="legacy-image-lookup-section">
+                    <label className="block text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="legacy-image-lookup-select">
+                      Image lookup folders <span className="font-mono font-normal text-gray-500 dark:text-gray-400">(config.search_prefixes)</span>
+                    </label>
+                    <p className="m-0 text-[11px] leading-relaxed text-gray-600 dark:text-gray-300">
+                      Controls where Ren'Py looks when a script asks for a file by short name (like <code className="font-mono">"bg room.png"</code> instead of <code className="font-mono">"images/bg room.png"</code>). Games built on older Ren'Py often expect <code className="font-mono">["", "images/"]</code> (check <code className="font-mono">game/</code>, then <code className="font-mono">game/images/</code>), while the build host SDK may only search <code className="font-mono">[""]</code>. Without that fallback, images inside <code className="font-mono">game/images/</code> referenced by bare filename won't be found.
+                    </p>
+                    <select
+                      id="legacy-image-lookup-select"
+                      data-testid="legacy-image-lookup-select"
+                      value={legacyImageLookupMode}
+                      disabled={buildSubmitting}
+                      onChange={(e) => { if (e.target.value !== legacyImageLookupMode) setLookupModalTarget(e.target.value); }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
+                    >
+                      <option value="auto">Auto — use bundled folders unless assets collide</option>
+                      <option value="on">On — force bundled folders (or ["", "images/"])</option>
+                      <option value="off">Off — use host SDK default folders only</option>
+                    </select>
+                    {lookupPrefixes && (
+                      <div className="rounded-md bg-gray-100 dark:bg-gray-900/60 px-2 py-1.5 text-[11px] text-gray-600 dark:text-gray-300 space-y-0.5" data-testid="lookup-prefixes-facts">
+                        <p className="m-0 font-mono text-[10px] break-all">
+                          Bundled: {JSON.stringify(lookupPrefixes.bundledPrefixes)} · Host: {JSON.stringify(lookupPrefixes.hostPrefixes)}
+                        </p>
+                        {lookupDecisionText && <p className="m-0">{lookupDecisionText}</p>}
+                        {Array.isArray(lookupPrefixes.scriptOverrides?.prefixes) && (
+                          <p className="m-0 text-gray-500 dark:text-gray-400">Note: game scripts also set search_prefixes themselves; normal script assignments run after the early fallback.</p>
+                        )}
+                      </div>
+                    )}
+                    <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                      Adds an early-init fallback script only — never edits the game on disk. Preflight checks image/video paths under the same folders, so changing it offers a rescan.
+                    </p>
+                  </div>
                   <div className="pt-1 border-t border-gray-200 dark:border-gray-700">
                     <CompressionOptions gameId={gameId} onChange={handleCompressionChange} />
                     {lanePreviewSdk && !lanePreviewSdk.lanePreview?.flags?.pluginRegistry && (
@@ -1298,7 +1355,6 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 usePatches={buildOptions.usePatches !== false}
                 compressAssets={buildOptions.compressAssets !== false}
                 legacyImageLookup={legacyImageLookupMode}
-                onLegacyImageLookupChange={mode => setLookupModalTarget(mode)}
                 lookupScanTick={lookupScanTick}
                 onReportChange={setBuildPreflightData}
               />
@@ -1395,12 +1451,12 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
             className="w-full max-w-md rounded-xl bg-white dark:bg-gray-800 p-5 shadow-2xl border border-gray-200 dark:border-gray-700 text-left space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
-            <h4 className="m-0 text-base font-bold text-gray-900 dark:text-white">Image lookup mode changed</h4>
+            <h4 className="m-0 text-base font-bold text-gray-900 dark:text-white">Change image lookup folders?</h4>
             <p className="m-0 text-xs text-gray-700 dark:text-gray-200">
-              Change image lookup from <strong>{legacyImageLookupMode}</strong> to <strong>{lookupModalTarget}</strong>? Preflight findings were computed with <strong>{legacyImageLookupMode}</strong>.
+              Switch from <strong>{legacyImageLookupMode}</strong> to <strong>{lookupModalTarget}</strong>. This changes the <code className="font-mono">search_prefixes</code> folders used by the build and the folder prefixes preflight uses to resolve image and video paths (current preflight used <strong>{legacyImageLookupMode}</strong>).
             </p>
             <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
-              Rescanning updates preflight and saves this mode for the game. Applying without rescanning keeps current findings until Start Build (which also saves the mode). Cancel discards this change.
+              <strong>Rescan &amp; apply</strong> saves this mode for the game and refreshes preflight immediately. <strong>Apply without rescanning</strong> uses it as a draft here (Start Build also saves it) without rescanning. <strong>Cancel</strong> keeps the current mode.
             </p>
             <div className="flex flex-wrap justify-end gap-2 pt-1">
               <button

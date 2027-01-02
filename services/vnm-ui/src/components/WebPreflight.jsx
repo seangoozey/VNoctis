@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true, legacyImageLookup = null, onLegacyImageLookupChange = null, lookupScanTick = 0 }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true, legacyImageLookup = null, lookupScanTick = 0 }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -138,25 +138,6 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
           </button>
         )}
       </div>
-
-      {legacyImageLookup !== null && (
-        <div className="mt-2.5 flex flex-col sm:flex-row sm:items-center gap-2 rounded-md bg-white/5 px-2.5 py-2" data-testid="legacy-image-lookup-section">
-          <label className="shrink-0 text-xs font-medium text-gray-200" htmlFor="legacy-image-lookup-select">Image lookup compatibility</label>
-          <select
-            id="legacy-image-lookup-select"
-            data-testid="legacy-image-lookup-select"
-            value={legacyImageLookup}
-            disabled={!onLegacyImageLookupChange || scanBusy}
-            onChange={(e) => { if (e.target.value !== legacyImageLookup) onLegacyImageLookupChange?.(e.target.value); }}
-            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-gray-900 border border-white/15 text-xs text-gray-100"
-          >
-            <option value="auto">Auto — native lookup when safe</option>
-            <option value="on">On — force native lookup</option>
-            <option value="off">Off — host defaults only</option>
-          </select>
-          <p className="m-0 text-[11px] text-gray-400 sm:max-w-[230px]">Applies to preflight and the build overlay; Auto skips asset collisions.</p>
-        </div>
-      )}
 
       {!report && !scanBusy && (
         <p className="mt-2 text-xs text-gray-400">No static preflight report saved yet.</p>

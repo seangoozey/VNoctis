@@ -52,7 +52,7 @@ test('Target-SDK lint section is hidden when plugin registry mode is active', ()
   const modal = source('src/components/GameDetailModal.jsx');
   assert.match(modal, /<WebPreflight\s+gameId=\{gameId\}[\s\S]*?pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\}[\s\S]*?laneOverride=\{laneOverride\}[\s\S]*?onReportChange=\{setBuildPreflightData\}\s*\/>/);
   const panel = source('src/components/WebPreflight.jsx');
-  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true, legacyImageLookup = null, onLegacyImageLookupChange = null, lookupScanTick = 0 \}\)/);
+  assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true, legacyImageLookup = null, lookupScanTick = 0 \}\)/);
   assert.match(panel, /\{!pluginMode && \(\s*<div className="mt-3 border-t border-white\/10 pt-3" data-testid="target-sdk-lint-section">/);
   assert.match(panel, /Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability\./);
 });
