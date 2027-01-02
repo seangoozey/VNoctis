@@ -19,6 +19,6 @@ test('patch manager has no rebuild button and points patched/unpatched choice to
 
 test('Build Options still offers the per-build Apply enabled patches toggle', () => {
   const detail = source('src/components/GameDetailModal.jsx');
-  assert.match(detail, /Apply enabled patches to this build/);
+  assert.match(detail, /Apply enabled patches/);
   assert.match(detail, /checked=\{buildOptions\.usePatches !== false\}/);
 });

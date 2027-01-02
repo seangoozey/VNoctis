@@ -201,6 +201,7 @@ export async function preflightPayload(app, game, expectedLane = null, hostOverr
     currentScanLane: scan.lane,
     lanePluginMode: scan.laneMode,
     staleTarget,
+    scanTargetStale: hostTargetStale,
     lintTargetStale,
     recipeTracked,
     currentRecipeHash,

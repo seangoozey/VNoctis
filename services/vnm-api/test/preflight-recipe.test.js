@@ -193,6 +193,14 @@ test('preflight recipe freshness flags patch, compression, and lookup mode chang
   assert.equal((await send('GET', `${base}?${laneQ}&usePatches=false`)).json().staleTarget, false);
   assert.equal((await send('GET', `${base}?${laneQ}`)).json().staleTarget, true);
 
+  // Draft lookup mode via GET query marks recipe-stale without writing game row and without scanTargetStale.
+  const draftLookup = await send('GET', `${base}?${laneQ}&usePatches=false&legacyImageLookup=on`);
+  assert.equal(draftLookup.json().staleTarget, true);
+  assert.equal(draftLookup.json().scanTargetStale, false, 'recipe-only staleness must not be reported as host target staleness');
+  assert.ok(draftLookup.json().recipeDiffFields.includes('image lookup mode'));
+  assert.equal((await prisma.game.findUnique({ where: { id: gameId } })).legacyImageLookup, 'auto', 'draft query must not persist lookup mode');
+  assert.equal((await send('GET', `${base}?legacyImageLookup=bogus`)).statusCode, 400);
+
   // Change image lookup policy on game -> stale with specific label until rescanned.
   await send('PUT', `/api/v1/games/${gameId}/legacy-image-lookup`, { mode: 'on' });
   const afterLookup = await send('GET', `${base}?${laneQ}&usePatches=false`);

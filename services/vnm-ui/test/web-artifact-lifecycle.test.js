@@ -87,7 +87,7 @@ test('modal focus stability, Build… replacement of Build & Play, and log polli
   assert.match(modal, /🔨 Build…/);
   assert.match(modal, /onClick=\{!isBuilt && isAdmin \? handleBuild : handlePlay\}/);
   assert.match(modal, /onCloseRef\.current\?\.\(\)/);
-  assert.match(modal, /\}, \[showSaveHistory, showPatches, showNativeLaunch\]\);/);
+  assert.match(modal, /\}, \[showSaveHistory, showPatches, showNativeLaunch, showBuildOptions\]\);/);
   assert.doesNotMatch(modal, /\[onClose, showSaveHistory/);
 
   const library = source('src/pages/Library.jsx');

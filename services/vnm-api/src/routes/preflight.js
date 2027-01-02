@@ -46,9 +46,15 @@ export default async function preflightRoutes(app) {
     const usePatches = parseBoolOption(request.query?.usePatches, true);
     const compressAssets = parseBoolOption(request.query?.compressAssets, true);
     if (usePatches === null || compressAssets === null) return reply.code(400).send({ message: 'usePatches and compressAssets must be true or false.' });
+    const rawLookupQuery = request.query?.legacyImageLookup;
+    if (rawLookupQuery !== undefined && !VALID_IMAGE_LOOKUP_MODES.includes(rawLookupQuery)) {
+      return reply.code(400).send({ message: `legacyImageLookup must be one of: ${VALID_IMAGE_LOOKUP_MODES.join(', ')}.` });
+    }
     const game = await app.prisma.game.findUnique({ where: { id: gameId } });
     if (!game) return reply.code(404).send({ message: 'Game not found.' });
-    return preflightPayload(app, game, expectedLane, hostRelease, { usePatches, compressAssets });
+    return preflightPayload(app, game, expectedLane, hostRelease, {
+      usePatches, compressAssets, ...(rawLookupQuery ? { legacyImageLookup: rawLookupQuery } : {}),
+    });
   });
 
   app.post('/games/:gameId/preflight', adminOnly, async (request, reply) => {

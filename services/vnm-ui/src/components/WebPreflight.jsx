@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true, legacyImageLookup = null, refreshTick = 0 }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true, legacyImageLookup = null, onLegacyImageLookupChange = null, lookupScanTick = 0 }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -18,18 +18,29 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
   const [lintBusy, setLintBusy] = useState(false);
   const [showIssues, setShowIssues] = useState(false);
   const [showLog, setShowLog] = useState(false);
+  const [findingsOpen, setFindingsOpen] = useState(null);
   const autoScanForGame = useRef(null);
+  const prevGameIdRef = useRef(gameId);
+  const lastLookupScanTick = useRef(lookupScanTick);
   const queryParams = new URLSearchParams();
   if (laneOverride) queryParams.set('lane', laneOverride);
   if (hostRelease) queryParams.set('hostRelease', hostRelease);
   queryParams.set('usePatches', String(usePatches !== false));
   queryParams.set('compressAssets', String(compressAssets !== false));
+  if (legacyImageLookup) queryParams.set('legacyImageLookup', legacyImageLookup);
   const laneQuery = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
-    setData(null);
+    // Keep the previous report on screen while revalidating the same game's draft
+    // options so badges and host-block guards never flicker to an unguarded state.
+    if (prevGameIdRef.current !== gameId) {
+      prevGameIdRef.current = gameId;
+      setData(null);
+      setFindingsOpen(null);
+      autoScanForGame.current = null;
+    }
     setError('');
     setLintError('');
     setShowIssues(false);
@@ -49,7 +60,15 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
       });
     return () => { active = false; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, isAdmin, laneOverride, hostRelease, usePatches, compressAssets, refreshTick]);
+  }, [gameId, isAdmin, laneOverride, hostRelease, usePatches, compressAssets, legacyImageLookup]);
+
+  // Triggered by parent after confirming "Rescan & apply" in the lookup modal.
+  useEffect(() => {
+    if (lookupScanTick === lastLookupScanTick.current) return;
+    lastLookupScanTick.current = lookupScanTick;
+    runScan();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lookupScanTick]);
 
   async function runScan() {
     setScanBusy(true);
@@ -64,6 +83,7 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
       };
       const result = await api.post(`/games/${gameId}/preflight`, body);
       setData(result);
+      setFindingsOpen(null);
     } catch (reason) {
       setError(reason.message || 'Preflight scan failed.');
     } finally {
@@ -94,15 +114,49 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
   const lint = data?.lint;
   const badge = riskBadge(report?.riskLevel);
   const lintStatus = lintStatusLabel(lint);
+  const defaultFindingsOpen = Boolean(report?.buildBlocked || report?.riskLevel === 'high' || report?.riskLevel === 'incompatible');
+  const effectiveFindingsOpen = findingsOpen !== null ? findingsOpen : defaultFindingsOpen;
+  const findingsCount = Array.isArray(report?.findings) ? report.findings.length : 0;
 
   return (
-    <section className="mb-5 rounded-lg border border-white/10 bg-gray-900/40 p-3 text-left" aria-label="Web preflight">
-      <div className="flex items-center justify-between gap-3">
-        <h3 className="text-sm font-medium text-white">Web preflight</h3>
-        <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${badge.classes}`}>
-          {scanBusy && !report ? 'Scanning…' : badge.label}
-        </span>
+    <section className="mb-0 rounded-lg border border-white/10 bg-gray-900/40 p-3 text-left" aria-label="Web preflight">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <h3 className="text-sm font-medium text-white">Web preflight</h3>
+          <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${badge.classes}`}>
+            {scanBusy && !report ? 'Scanning…' : badge.label}
+          </span>
+        </div>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={runScan}
+            disabled={scanBusy}
+            className="px-2.5 py-1 rounded-md bg-blue-600/20 hover:bg-blue-600/30 text-xs font-medium text-blue-300 focus-visible:underline disabled:opacity-50"
+          >
+            {scanBusy ? 'Scanning…' : report ? 'Rescan files' : 'Run preflight scan'}
+          </button>
+        )}
       </div>
+
+      {legacyImageLookup !== null && (
+        <div className="mt-2.5 flex flex-col sm:flex-row sm:items-center gap-2 rounded-md bg-white/5 px-2.5 py-2" data-testid="legacy-image-lookup-section">
+          <label className="shrink-0 text-xs font-medium text-gray-200" htmlFor="legacy-image-lookup-select">Image lookup compatibility</label>
+          <select
+            id="legacy-image-lookup-select"
+            data-testid="legacy-image-lookup-select"
+            value={legacyImageLookup}
+            disabled={!onLegacyImageLookupChange || scanBusy}
+            onChange={(e) => { if (e.target.value !== legacyImageLookup) onLegacyImageLookupChange?.(e.target.value); }}
+            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-gray-900 border border-white/15 text-xs text-gray-100"
+          >
+            <option value="auto">Auto — native lookup when safe</option>
+            <option value="on">On — force native lookup</option>
+            <option value="off">Off — host defaults only</option>
+          </select>
+          <p className="m-0 text-[11px] text-gray-400 sm:max-w-[230px]">Applies to preflight and the build overlay; Auto skips asset collisions.</p>
+        </div>
+      )}
 
       {!report && !scanBusy && (
         <p className="mt-2 text-xs text-gray-400">No static preflight report saved yet.</p>
@@ -131,15 +185,34 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
                   : `SDK target is now ${data.currentTargetRelease}; rescan for current results.`)}
             </p>
           )}
-          <ul className="space-y-2">
-            {report.findings?.map((item, index) => (
-              <li key={`${item.code}-${index}`} className="text-xs">
-                <p className={`font-medium ${findingColorClass(item.level)}`}>{item.title}</p>
-                <p className="mt-0.5 text-[11px] leading-snug text-gray-400">{item.detail}</p>
-              </li>
-            ))}
-          </ul>
-          <p className="text-[11px] text-gray-400">{preflightSummaryLine(report)}</p>
+          {report.buildBlocked && !data?.staleTarget && Array.isArray(report.buildBlockReasons) && report.buildBlockReasons.length > 0 && (
+            <div className="rounded px-2.5 py-1.5 bg-red-500/15 text-xs text-red-200" data-testid="preflight-build-blocked-summary">
+              {report.buildBlockReasons.join(' ')}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="m-0 text-[11px] text-gray-400">{preflightSummaryLine(report)}</p>
+            {findingsCount > 0 && (
+              <button
+                type="button"
+                data-testid="preflight-toggle-findings"
+                onClick={() => setFindingsOpen(!effectiveFindingsOpen)}
+                className="text-[11px] font-medium text-blue-400 hover:text-blue-300 focus-visible:underline"
+              >
+                {effectiveFindingsOpen ? `Hide findings (${findingsCount})` : `Show findings (${findingsCount})`}
+              </button>
+            )}
+          </div>
+          {effectiveFindingsOpen && (
+            <ul className="space-y-2 max-h-64 overflow-y-auto pr-1">
+              {report.findings?.map((item, index) => (
+                <li key={`${item.code}-${index}`} className="text-xs">
+                  <p className={`font-medium ${findingColorClass(item.level)}`}>{item.title}</p>
+                  <p className="mt-0.5 text-[11px] leading-snug text-gray-400">{item.detail}</p>
+                </li>
+              ))}
+            </ul>
+          )}
           {report.checks?.rpycAst?.rpycCount > 0 && (
             <p className="text-[11px] text-gray-500" data-testid="preflight-rpyc-ast-line">
               .rpyc files: {report.checks.rpycAst.rpycCount.toLocaleString()} ({Number(report.checks.rpycAst.compiledOnlyCount || 0).toLocaleString()} without .rpy source)
@@ -179,18 +252,6 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
       )}
 
       {error && <p role="alert" className="mt-2 text-xs text-red-400 break-words">{error}</p>}
-      {isAdmin && (
-        <div className="mt-2 flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={runScan}
-            disabled={scanBusy}
-            className="text-xs font-medium text-blue-400 hover:text-blue-300 focus-visible:underline disabled:opacity-50"
-          >
-            {scanBusy ? 'Scanning…' : report ? 'Rescan files' : 'Run preflight scan'}
-          </button>
-        </div>
-      )}
 
       {!pluginMode && (
       <div className="mt-3 border-t border-white/10 pt-3" data-testid="target-sdk-lint-section">
