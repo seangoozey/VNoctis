@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true, legacyImageLookup = null, lookupScanTick = 0 }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -21,13 +21,11 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
   const [findingsOpen, setFindingsOpen] = useState(null);
   const autoScanForGame = useRef(null);
   const prevGameIdRef = useRef(gameId);
-  const lastLookupScanTick = useRef(lookupScanTick);
   const queryParams = new URLSearchParams();
   if (laneOverride) queryParams.set('lane', laneOverride);
   if (hostRelease) queryParams.set('hostRelease', hostRelease);
   queryParams.set('usePatches', String(usePatches !== false));
   queryParams.set('compressAssets', String(compressAssets !== false));
-  if (legacyImageLookup) queryParams.set('legacyImageLookup', legacyImageLookup);
   const laneQuery = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
   useEffect(() => {
@@ -60,15 +58,7 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
       });
     return () => { active = false; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, isAdmin, laneOverride, hostRelease, usePatches, compressAssets, legacyImageLookup]);
-
-  // Triggered by parent after confirming "Rescan & apply" in the lookup modal.
-  useEffect(() => {
-    if (lookupScanTick === lastLookupScanTick.current) return;
-    lastLookupScanTick.current = lookupScanTick;
-    runScan();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lookupScanTick]);
+  }, [gameId, isAdmin, laneOverride, hostRelease, usePatches, compressAssets]);
 
   async function runScan() {
     setScanBusy(true);
@@ -79,7 +69,6 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
         ...(hostRelease ? { hostRelease } : {}),
         usePatches: usePatches !== false,
         compressAssets: compressAssets !== false,
-        ...(legacyImageLookup ? { legacyImageLookup } : {}),
       };
       const result = await api.post(`/games/${gameId}/preflight`, body);
       setData(result);

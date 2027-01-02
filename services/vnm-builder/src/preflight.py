@@ -800,8 +800,8 @@ def scan_game_preflight(
             "detail": (
                 f"Applying the bundled engine's search_prefixes {sp_decision['candidatePrefixes']} instead of host "
                 f"{sp_decision['hostPrefixes']} would shadow or hide existing files ({examples}). Auto mode left the host "
-                "lookup prefixes unchanged to avoid loading the wrong asset. Use Image lookup override = On in Build "
-                "Options to force native prefixes, or Off to always use host defaults. Non-blocking."
+                "lookup prefixes unchanged to avoid loading the wrong asset. This fallback is automatic; forcing or "
+                "disabling it requires an admin API override (legacyImageLookup = on or off). Non-blocking."
             ),
         })
     elif lookup_mode == "on" and sp_decision["collisionCount"] > 0:
