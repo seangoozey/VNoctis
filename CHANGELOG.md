@@ -4,6 +4,216 @@ All notable changes to VNoctis are documented in this file. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and release versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2027-01-01
+
+Adds an opt-in lane-based web builder with a Python 2 runtime lane and modern
+Python 3 lane, versioned per-release SDK caching with dedicated download jobs
+and an admin SDK dashboard, a plugin-based shell/overlay pipeline, optional
+Playwright browser verification staging for candidate builds, and stronger
+build-preflight and candidate/evidence/notes lifecycle handling. New builder
+feature flags default to `false`, so default configuration preserves legacy
+`1.3.0` builder behavior until flags are enabled.
+
+### Added
+
+- **Build lanes and per-game host SDKs (plugin mode):**
+  - `py2-pyapp` lane compiles Python 2 generation games (bundled engine `< 8.0`
+    when `WEB_LANE_ROUTING=true`) using pinned host SDK `7.6.3` and its pyapp
+    web runtime. Builds are online-only (no offline service-worker cache) and
+    use an isolated `py2` save domain on promotion.
+  - `py3-modern` lane uses host SDK `PY3_MODERN_HOST_SDK` (default `8.6.2`,
+    exact `major.minor.patch` release string) with per-game `hostRelease`
+    overrides of `8.5.2` or `8.6.2` in Build Options. Explicit lane overrides
+    (`py3-modern`, `py2-pyapp`) take precedence over automatic lane routing.
+  - Preflight Auto host selection on `py3-modern` scans source scripts for
+    Python keyword character names (`define`/`default` speakers named with
+    reserved keywords) and selects host `8.5.2` when present. In Auto mode only,
+    a `py3-modern` syntax failure retries once on `8.5.2` (when game engine is
+    `<= 8.5.2`) with clean staging; manual host overrides never auto-retry.
+  - Build Options shows game engine version, effective lane, host SDK version
+    and whether that host SDK is already cached on the server. Lane builds pin
+    their lane host SDK; cached per-game target dropdown is hidden or adapted
+    per lane mode. Games with host SDK below game engine version are refused
+    before queuing SDK download jobs.
+- **Versioned SDK manager and SDK dashboard:**
+  - Per-release SDK cache under `/renpy-sdk/.vnm-sdk-versions` with pristine
+    per-release SDK copies so builds do not cross-contaminate shared SDK web
+    templates or launcher scripts across games.
+  - SDK downloads run as dedicated Jobs visible on the Jobs page. Admin
+    Dashboard gains an **SDK** section listing cached SDK versions, their disk
+    usage size, and an abandon/remove action to free cached versions.
+- **Plugin-based shell and overlay pipeline:**
+  - `WEB_PLUGIN_REGISTRY` and `WEB_TEMPLATE_SHELL_HOOKS` (must always match)
+    enable a manifest-driven plugin registry with lane compatibility checks,
+    plugin summaries on build cards, and ownership-tracked overlay files.
+  - Built-in plugins include base shells (`modern_shell`, `pyapp_shell`) plus
+    `config_profile`, `progressive_policy`, `lazy_saves`, `modern_offline_manifest`,
+    `save_metadata`, `py2_gl2_video`, `py2_httplib_compat`, `py3_stdlib_compat`,
+    `legacy_urlopen`, and `modern_startup_scheduler`.
+  - Both base shells serialize Emscripten `FS.syncfs` calls to prevent overlapping
+    IDBFS flushes during engine saves and page unloads.
+  - `pyapp_shell` fatal exception overlay surfaces the real Python traceback
+    when a build exits (`Bye!`) instead of showing a bare `Bye!` screen. It
+    automatically exits browser fullscreen so the panel is not hidden under a
+    fullscreen canvas, offers **Copy traceback** (with non-HTTPS clipboard
+    fallback) and **Download traceback.txt**, and leaves Ren'Py's native
+    `_exception` screen (with Ignore/Rollback) untouched when that screen is
+    shown instead of exiting.
+- **Playwright smoke verification and candidate staging gate:**
+  - With `WEB_PLAYWRIGHT_GATE=true`, builds stage into a candidate slot first
+    and run headless Chromium verification before any active build is replaced.
+    Active web builds are never overwritten by unverified output.
+  - Verifier checks boot to interaction loop, Python bridge `scriptEntry`,
+    renderer/`videoSupported`, externalized/local `movieProbe`, and an isolated
+    local save/load roundtrip (`menuSmoke`) flushed to IDBFS; detects Ren'Py
+    `_exception` screens and reads `traceback.txt` from Emscripten `FS` (works
+    even after engine `Module.quit` kills the Python bridge), extracting concise
+    Python exception summary lines. Captures `before.png`, `movie.png`,
+    post-menu `menu.png`, and exception/timeout screenshots plus a JSON
+    `report.json` bundle stored outside nginx-served build directories.
+  - Candidate test builds and Test Play use isolated `cand-<12hex>` save
+    domains (`SaveDomainSnapshot` sidecar storage); test saves never touch
+    production saves and do not carry over on promotion. Non-default `py2`
+    saves also live in `SaveDomainSnapshot`, leaving `default` save tables
+    untouched.
+  - Candidate cards show verification badges, metrics summaries, **Re-run
+    verify**, **Test Play**, **View evidence report & screenshots**, and manual
+    or automatic **Use for Web play** promotion. `promoteOnPass` defaults on
+    only when no active build is present. Auto-promotion also requires
+    `WEB_AUTO_PROMOTE_REQUIRES_PASS` (default `true`) when gate mode applies,
+    and preflight `monkeypatchScreen` results of `high-risk` or `native-only`
+    never auto-promote even if opted in (manual promote still allowed).
+- **Candidate history and build metadata lifecycle:**
+  - First-time promotion keeps the promoted build's record marked `promotedAt`
+    rather than deleting it. Build history now includes **Promoted build
+    records** with label, notes, log link, and **View evidence** link.
+  - Clicking **Use for Web play** auto-saves any unsaved open label/notes draft
+    first (and stops before opening confirmation if saving fails).
+  - Evidence endpoints authorize evidence bundle IDs for a game via its
+    candidate row, active `.vnm-build.json` `candidateId` marker, or producing
+    `WorkJob` input snapshot, so evidence links on promoted active builds keep
+    working even if the original candidate row was removed by older versions.
+    The evidence modal reads the full screenshot list from `report.json`.
+  - Web build cards display game patch status (patched count/names or not
+    patched) just above the plugins applied list.
+- **Lane-aware and script-level preflight screening:**
+  - Preflight reports the SDK host/lane it actually checked against (e.g.
+    `py2-pyapp` host SDK `7.6.3`) and separates legacy video stripping from
+    browser-streamed/externalized video findings and counts.
+  - Non-blocking cross-version `.rpy` re-parse warning fires only when source
+    and build host cache salt (`RPYC_MAGIC` and `script_version`) do not match,
+    including bundled `renpy/script.py` cache salt comparison when available.
+  - `.rpyc` non-executing AST/string-pool checks, monkeypatch/native-only static
+    screening with UI indicators, and per-build plugin/normalizer/rewrite and
+    externalized-video summaries persisted on candidate markers.
+
+### Changed
+
+- With **Build** clicked in the patch window, navigation goes to **Build
+  Options** rather than building immediately. Patch package paths and storage
+  permissions hardening avoid EACCES/`files` path failures on toggling and build.
+- Stale build detection (`checkStaleBuilds`) now skips Ren'Py runtime log files
+  `log.txt`, `traceback.txt`, and `errors.txt` alongside `saves`, `cache`, and
+  `__pycache__`, so running a native desktop build no longer falsely marks a
+  web build `stale`.
+- Builder logs distinguish configured `RENPY_SDK_VERSION`, game engine version,
+  resolved lane host SDK, and final build SDK version instead of printing a
+  single misleading "SDK version" line.
+
+### Fixed
+
+- **Candidate slot swap integrity:** promotion is idempotent per candidate/job
+  under a per-candidate lock, preventing double swaps on duplicate callbacks or
+  double-clicks. When replacing an existing active build, the candidate row and
+  its `.vnm-build.json` marker are rewritten to describe the displaced files
+  (never keeping promoted Playwright/lane/host metadata on displaced build
+  files). Startup reconciliation restores interrupted staging swaps, syncs
+  active pointers from on-disk markers, and repairs legacy mixed candidate rows.
+- **Evidence and notes loss on promotion:** fixed 404 `CANDIDATE_NOT_FOUND` on
+  View evidence after promotion deleted or repurposed candidate rows; fixed
+  candidate notes being discarded by promotion (unsaved drafts now flush first,
+  and promoted records are kept rather than deleted). Fixed candidate DELETE
+  on promoted records removing active files (now returns `409` with guidance).
+- **Evidence screenshot list and UTF-8 report writes:** evidence modal now uses
+  `report.json`'s `screenshots` array (showing `menu.png`, `exception.png`,
+  `late-exception.png`, etc.) and `evidence ENOENT` errors include the expected
+  `.vnm-evidence/<id>/report.json` path. Playwright report writing sanitizes
+  lone surrogate characters from binary `.rpyc` traceback dumps so JSON writes
+  never fail with `surrogates not allowed`. Verifier console filtering ignores
+  the benign Emscripten `FS.syncfs operations in flight` overlap warning only
+  (real IDBFS/IndexedDB errors are still reported).
+- **Stability and permissions:** permission-denied and `EPERM` retries on
+  cross-user candidate renames with explicit `409` guidance; legacy ZIP64
+  archive extraction compatibility; targeted SDK download URL and version
+  parsing checks; stale queued `buildStatus` flag repair before queuing new jobs.
+- **Runtime compatibility:** `py2-pyapp` WebGL2/GL2 enablement for games whose
+  `00compat` disables GL2 (`py2_gl2_video`), `py3_stdlib_compat` for removed
+  stdlib modules on 8.6.x hosts, `py2_httplib_compat`, legacy URL-open hooks,
+  and non-fatal keyword-speaker host preflight checks (with fallback retry only
+  in Auto mode).
+
+### Migration notes
+
+- **Additive database migrations and code-only rollback support:** Prisma
+  `migrate deploy` runs automatically on API startup and applies two additive
+  migrations (`lane_candidates_and_save_domains`, `game_active_web_lane`):
+  defaulted/nullable columns on `WebBuildCandidate` and `Game` plus the new
+  sidecar `SaveDomainSnapshot` table. Legacy save tables and `default` save
+  namespaces are unchanged. Code-only rollback to `1.3.0` images without a
+  database downgrade is supported (older API ignores the added columns and
+  sidecar table), though standard pre-upgrade backup of `${VNM_ROOT}/data` is
+  still strongly recommended before deploying or rolling back.
+- **Feature flags default to `false` (legacy v1.3.0 builder behavior):**
+  after updating images and `compose.yml`, no `.env` changes are needed for
+  legacy behavior. To opt into the new lanes, set flags in `.env` and recreate
+  `vnm-api` and `vnm-builder` (see `docs/web-builder-rollout.md`):
+  - `WEB_PLUGIN_REGISTRY=true` and `WEB_TEMPLATE_SHELL_HOOKS=true` **must be set
+    to the same value** (mismatch fails builder startup and returns
+    `409 FLAG_MISMATCH` on API build requests). Enable both together.
+  - Add `WEB_LANE_ROUTING=true` to auto-route bundled engine `< 8.0` games to
+    `py2-pyapp` (leave `false` to run all new plugin builds on `py3-modern` for
+    an initial soak). Add `WEB_PLAYWRIGHT_GATE=true` to stage builds as
+    verified candidates; `PY3_MODERN_HOST_SDK=8.6.2` is the default py3 host
+    (set an exact `major.minor.patch` version).
+  - **Instant global rollback to legacy builder:** set those flags back to
+    `false` and run `docker compose up -d` for `vnm-api` and `vnm-builder` —
+    builder startup restores the legacy SDK web template when
+    `WEB_TEMPLATE_SHELL_HOOKS=false`. Existing active web builds are not rebuilt.
+- **Compose updates and volumes:** `compose.yml` adds the new environment
+  variables and defaults; pull the updated `compose.yml` (and carry the new env
+  entries into any local compose overrides). Preserve named/bind volumes for
+  `/data`, `/web-builds`, `/renpy-sdk` cache, and `/patches-store` — never run
+  `docker compose down -v`. For full rollback to `1.3.0`, stop the stack and
+  restore `${VNM_ROOT}/data` (and `/web-builds` if restoring pre-upgrade active
+  pointers) from backup before starting `1.3.0` images.
+- **Host SDK downloads on first lane use:** lane host SDKs (`7.6.3` for
+  `py2-pyapp`, `8.6.2` for `py3-modern` default, and `8.5.2` for Auto fallback or
+  manual `hostRelease` overrides) are downloaded and cached on demand. Pre-cache
+  them from Admin → SDK Jobs before running large candidate batches so builds
+  do not wait on multi-hundred-megabyte SDK downloads mid-build. Per-release
+  cached SDKs and build artifacts add disk usage under `/renpy-sdk` and
+  `/web-builds`; unused SDK releases can be abandoned from Admin → SDK.
+- **Known limitations in `1.4.0`:**
+  - Playwright smoke verification is a smoke gate, not proof of playability: it
+    runs at the first interactive Python context (which may be a pre-menu
+    content-warning screen) and does not click New Game into gameplay, exercise
+    custom load buttons, or measure idle CPU usage. Use Test Play and build
+    notes for final judgment; Playwright badges and stored summaries reflect the
+    verifier version at build time unless re-run.
+  - New shell features (`FS.syncfs` serializer and pyapp exception overlay
+    1.0.5) apply to **newly built** web bundles; existing promoted builds gain
+    verifier v11 checks on **Re-run verify** but need a rebuild for shell changes.
+  - `py2-pyapp` v1 is online-only (no offline cache) and uses its own `py2` save
+    domain. Cross-version py2 bytecode/style drift on some older games (e.g.
+    legacy style `align` values or custom loaders calling pre-7.6
+    `FileLocation.load`) is surfaced in evidence/traceback overlays rather than
+    patched by global builder shims.
+  - Previously lost candidate notes from promotions performed before `1.4.0`
+    are not retroactively recoverable from the database.
+- Recommended deployment is immutable tags (`v1.4.0`) or pinned image digests
+  rather than `:latest`. Keep existing Compose overlays (including any local
+  image-tag overrides) in every `docker compose` invocation.
+
 ## [1.3.0] - 2026-12-27
 
 Adds per-game production launch modes (`auto`, `web`, `native`, `unplayable`,
