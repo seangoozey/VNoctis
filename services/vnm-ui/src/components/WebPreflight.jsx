@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true, legacyImageLookup = null, refreshTick = 0 }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -22,6 +22,8 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
   const queryParams = new URLSearchParams();
   if (laneOverride) queryParams.set('lane', laneOverride);
   if (hostRelease) queryParams.set('hostRelease', hostRelease);
+  queryParams.set('usePatches', String(usePatches !== false));
+  queryParams.set('compressAssets', String(compressAssets !== false));
   const laneQuery = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
   useEffect(() => {
@@ -47,13 +49,19 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
       });
     return () => { active = false; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, isAdmin, laneOverride, hostRelease]);
+  }, [gameId, isAdmin, laneOverride, hostRelease, usePatches, compressAssets, refreshTick]);
 
   async function runScan() {
     setScanBusy(true);
     setError('');
     try {
-      const body = { ...(laneOverride ? { lane: laneOverride } : {}), ...(hostRelease ? { hostRelease } : {}) };
+      const body = {
+        ...(laneOverride ? { lane: laneOverride } : {}),
+        ...(hostRelease ? { hostRelease } : {}),
+        usePatches: usePatches !== false,
+        compressAssets: compressAssets !== false,
+        ...(legacyImageLookup ? { legacyImageLookup } : {}),
+      };
       const result = await api.post(`/games/${gameId}/preflight`, body);
       setData(result);
     } catch (reason) {
@@ -116,9 +124,11 @@ export default function WebPreflight({ gameId, pluginMode = false, laneOverride 
           )}
           {data?.staleTarget && (
             <p className="text-xs text-amber-300" data-testid="preflight-stale-banner">
-              {pluginMode || data?.lanePluginMode
-                ? `Preflight scan lane/host is now ${data.currentScanLane || 'py3-modern'} host SDK ${data.currentScanTargetRelease || '—'}; rescan for current results.`
-                : `SDK target is now ${data.currentTargetRelease}; rescan for current results.`}
+              {Array.isArray(data.staleReasons) && data.staleReasons.length > 0
+                ? `Preflight no longer matches current build settings (changed: ${data.staleReasons.join(', ')}); rescan for current results.`
+                : (pluginMode || data?.lanePluginMode
+                  ? `Preflight scan lane/host is now ${data.currentScanLane || 'py3-modern'} host SDK ${data.currentScanTargetRelease || '—'}; rescan for current results.`
+                  : `SDK target is now ${data.currentTargetRelease}; rescan for current results.`)}
             </p>
           )}
           <ul className="space-y-2">

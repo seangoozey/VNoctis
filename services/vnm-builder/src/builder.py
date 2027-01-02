@@ -16,7 +16,7 @@ from functools import partial
 
 from compressor import create_compressed_overlay, cleanup_overlay
 from compatibility import (
-    needs_legacy_image_lookup, prepare_build_overlay, detach_overlay_script_links,
+    prepare_build_overlay, detach_overlay_script_links,
     adapt_legacy_urlopen_imports, supports_web_build_command, prepare_legacy_web_launcher,
 )
 from save_metadata import prepare_save_metadata, read_save_metadata
@@ -327,6 +327,9 @@ class RenPyBuilder:
         candidate_id: str | None = None,
         host_sdk_version: str | None = None,
         allow_host_fallback: bool = False,
+        legacy_image_lookup: str | None = None,
+        build_recipe: dict | None = None,
+        recipe_hash: str | None = None,
     ):
         """Public build entry point with bounded one-time py3 host fallback.
 
@@ -342,6 +345,7 @@ class RenPyBuilder:
                 patches=patches, sdk_target=sdk_target, target_subdir=target_subdir,
                 lane=lane, plugin_overrides=plugin_overrides, candidate_id=candidate_id,
                 host_sdk_version=host_sdk_version, defer_failure_notify=True,
+                legacy_image_lookup=legacy_image_lookup, build_recipe=build_recipe, recipe_hash=recipe_hash,
             )
         except asyncio.CancelledError:
             raise
@@ -378,6 +382,7 @@ class RenPyBuilder:
                     patches=patches, sdk_target=sdk_target, target_subdir=target_subdir,
                     lane=lane, plugin_overrides=plugin_overrides, candidate_id=candidate_id,
                     host_sdk_version=FALLBACK_PY3_HOST_RELEASE, defer_failure_notify=False,
+                    legacy_image_lookup=legacy_image_lookup, build_recipe=build_recipe, recipe_hash=recipe_hash,
                 )
             except Exception as second_exc:
                 with open(log_file, "a", encoding="utf-8") as fh:
@@ -449,6 +454,9 @@ class RenPyBuilder:
         candidate_id: str | None = None,
         host_sdk_version: str | None = None,
         defer_failure_notify: bool = False,
+        legacy_image_lookup: str | None = None,
+        build_recipe: dict | None = None,
+        recipe_hash: str | None = None,
     ):
         """Execute the Ren'Py web build for a game.
 
@@ -492,6 +500,9 @@ class RenPyBuilder:
         failure_stage: str | None = None
         exit_code: int | None = None
         callback_extra: dict = {}
+        from config_profile import evaluate_search_prefixes, list_overlay_game_files, normalize_image_lookup_mode
+        lookup_mode = normalize_image_lookup_mode(legacy_image_lookup)
+        search_prefix_summary: dict | None = None
 
         async def _log(line: str):
             """Write to log file and notify subscribers."""
@@ -631,11 +642,26 @@ class RenPyBuilder:
             # overlay in every build mode; neither writes to imported sources.
             await owned_file_work(materialize_mutable_files, overlay_dir)
             if not plugin_mode:
-                legacy_image_lookup = await owned_file_work(needs_legacy_image_lookup, game_path)
-                await owned_file_work(prepare_build_overlay, build_source, legacy_image_lookup)
-                if legacy_image_lookup:
+                overlay_files = await owned_file_work(list_overlay_game_files, build_source)
+                sp_decision = await owned_file_work(partial(
+                    evaluate_search_prefixes,
+                    Path(game_path) / "renpy" / "config.py",
+                    Path(sdk_path) / "renpy" / "config.py",
+                    mode=lookup_mode,
+                    game_files=overlay_files,
+                ))
+                await owned_file_work(prepare_build_overlay, build_source, bool(sp_decision["shouldApply"]))
+                search_prefix_summary = {
+                    k: sp_decision[k] for k in ("mode", "reason", "shouldApply", "collisionCount", "effectivePrefixes")
+                }
+                if sp_decision["shouldApply"]:
                     await _log(
-                        "[vnm-builder] Compatibility: preserving native images/ asset lookup fallback"
+                        f"[vnm-builder] Compatibility: preserving native search_prefixes lookup fallback ({lookup_mode})"
+                    )
+                elif sp_decision["reason"] == "collision-skipped":
+                    await _log(
+                        f"[vnm-builder] Compatibility: skipped legacy search_prefixes fallback due to "
+                        f"{sp_decision['collisionCount']} asset collision(s) (mode=auto)"
                     )
 
                 adapted_imports = await owned_file_work(adapt_legacy_urlopen_imports, build_source, sdk_version)
@@ -691,7 +717,8 @@ class RenPyBuilder:
                         overlay_dir=build_source,
                         source_game_path=game_path,
                         game_facts={"engineVersion": detect_renpy_version(game_path),
-                                    "gameId": game_id, "offlineSupported": offline_supported},
+                                    "gameId": game_id, "offlineSupported": offline_supported,
+                                    "legacyImageLookup": lookup_mode},
                         source_profile=source_profile,
                         enabled_overrides=plugin_overrides,
                     )
@@ -701,7 +728,8 @@ class RenPyBuilder:
                         execute_phase, plan, "overlay",
                         overlay_dir=build_source, host_sdk_path=sdk_path,
                         source_game_path=game_path,
-                        game_facts={"gameId": game_id, "offlineSupported": offline_supported},
+                        game_facts={"gameId": game_id, "offlineSupported": offline_supported,
+                                    "legacyImageLookup": lookup_mode},
                         source_profile=source_profile,
                     ))
                     for line in plan.drain_logs():
@@ -718,11 +746,20 @@ class RenPyBuilder:
                     raise
                 metadata_file = Path(build_source) / "vnm-save-directory.json"
                 env["VNM_SAVE_METADATA"] = str(metadata_file)
+                sp_meta = (
+                    (plan.entries.get("config_profile") or {}).get("shared", {}).get("config_meta", {}).get("searchPrefixes")
+                    if plan else None
+                )
+                if isinstance(sp_meta, dict):
+                    search_prefix_summary = {
+                        k: sp_meta[k] for k in ("mode", "reason", "shouldApply", "collisionCount", "effectivePrefixes") if k in sp_meta
+                    }
                 callback_extra.update({
                     "lane": effective_lane,
                     "hostSdkVersion": sdk_version,
                     "sourceProfile": source_profile,
                     "normalizerSummary": normalizer_summary,
+                    "legacyImageLookup": lookup_mode,
                 })
 
             # Backstop .rpyc AST/protocol guard on the fully prepared overlay
@@ -844,13 +881,31 @@ class RenPyBuilder:
                 callback_extra["videoExternalizedCount"] = video_externalized_count
                 callback_extra.setdefault("lane", effective_lane)
                 callback_extra.setdefault("hostSdkVersion", sdk_version)
+            if search_prefix_summary is not None:
+                callback_extra.setdefault("searchPrefixesProfile", search_prefix_summary)
+            callback_extra.setdefault("legacyImageLookup", lookup_mode)
+            if recipe_hash:
+                callback_extra["recipeHash"] = recipe_hash
+            if build_recipe is not None:
+                callback_extra["buildRecipe"] = build_recipe
+            marker_extra: dict = {
+                "legacyImageLookup": lookup_mode,
+                "searchPrefixesProfile": search_prefix_summary,
+            }
+            if recipe_hash:
+                marker_extra["recipeHash"] = recipe_hash
+            if build_recipe is not None:
+                marker_extra["buildRecipe"] = build_recipe
+            if plugin_mode:
+                marker_extra.update({
+                    "lane": effective_lane, "hostSdkVersion": sdk_version, "manifestVersion": 1,
+                    "pluginSummary": plugin_summary_data,
+                    "normalizerSummary": normalizer_summary,
+                    "videoExternalizedCount": video_externalized_count,
+                })
             write_build_marker(
                 output_dir, game_id, job_id, sdk_version, "builder",
-                extra=({"lane": effective_lane, "hostSdkVersion": sdk_version, "manifestVersion": 1,
-                        "pluginSummary": plugin_summary_data,
-                        "normalizerSummary": normalizer_summary,
-                        "videoExternalizedCount": video_externalized_count}
-                       if plugin_mode else None),
+                extra=marker_extra,
             )
             self.publishing_jobs.add(job_id)
             await self._notify_api_status(job_id, "building", stage="publishing")

@@ -228,7 +228,17 @@ test('compression status reflects published metadata and force choice survives a
   assert.equal(response.statusCode, 400);
   response = await app.inject({ method: 'POST', url: '/api/v1/build/' + gameId, headers: admin, payload: { compressAssets: true, forceRecompress: true } });
   const work = await prisma.workJob.findUnique({ where: { id: response.json().jobId } });
-  assert.deepEqual(JSON.parse(work.input), { compressAssets: true, forceRecompress: true, patches: [], patchRevision: 0, sdkTarget: '8.5.2' });
+  const jobInput = JSON.parse(work.input);
+  assert.equal(jobInput.compressAssets, true);
+  assert.equal(jobInput.forceRecompress, true);
+  assert.deepEqual(jobInput.patches, []);
+  assert.equal(jobInput.patchRevision, 0);
+  assert.equal(jobInput.sdkTarget, '8.5.2');
+  assert.equal(jobInput.legacyImageLookup, 'auto');
+  assert.match(jobInput.recipeHash, /^[0-9a-f]{64}$/);
+  assert.equal(jobInput.buildRecipe.forceRecompress, undefined);
+  assert.equal(jobInput.buildRecipe.compressAssets, true);
+  assert.equal(jobInput.buildRecipe.legacyImageLookup, 'auto');
 });
 
 

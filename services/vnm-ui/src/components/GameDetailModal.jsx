@@ -72,6 +72,9 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showBuildOptions, setShowBuildOptions] = useState(false);
   const [buildOptions, setBuildOptions] = useState({ compressAssets: true, forceRecompress: false, slot: 'auto', usePatches: true, ready: false });
+  const [legacyImageLookupMode, setLegacyImageLookupMode] = useState('auto');
+  const [lookupRefreshTick, setLookupRefreshTick] = useState(0);
+  const confirmActiveRecipeRef = useRef(false);
   const [lanePreviewSdk, setLanePreviewSdk] = useState(null);
   const [buildPreflightData, setBuildPreflightData] = useState(null);
   const [laneOverride, setLaneOverride] = useState('');
@@ -325,11 +328,15 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
       ? promoteOnPassDraft
       : defaultPromoteOnPass(slot, laneOverride, pwGateEnabled, mpBlocked, hasPresentWebArtifact(game)));
     try {
+        const confirmRecipeChange = confirmActiveRecipeRef.current === true;
+        confirmActiveRecipeRef.current = false;
         const result = await api.post(`/build/${gameId}`, {
           compressAssets: buildOptions.compressAssets,
           forceRecompress: buildOptions.forceRecompress,
           slot,
           usePatches: buildOptions.usePatches !== false,
+          legacyImageLookup: legacyImageLookupMode,
+          ...(confirmRecipeChange ? { confirmActiveRecipeChange: true } : {}),
           ...(buildLabel.trim() ? { buildLabel: buildLabel.trim() } : {}),
           ...(laneOverride ? { lane: laneOverride } : {}),
           ...(py3HostOverride ? { hostRelease: py3HostOverride } : {}),
@@ -356,6 +363,21 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
         setBuildSubmitting(false);
     }
   }, [gameId, buildTriggered, buildOptions, buildLabel, laneOverride, py3HostOverride, lanePreviewSdk, promoteOnPassDraft, promoteOnPassTouched, game?.monkeypatchScreen, refetchGame]);
+
+  useEffect(() => {
+    const mode = game?.legacyImageLookup || lanePreviewSdk?.legacyImageLookup || 'auto';
+    if (['auto', 'on', 'off'].includes(mode)) setLegacyImageLookupMode(mode);
+  }, [gameId, game?.legacyImageLookup, lanePreviewSdk?.legacyImageLookup]);
+
+  const handleLegacyImageLookupChange = useCallback(async (mode) => {
+    setLegacyImageLookupMode(mode);
+    try {
+      await api.put(`/games/${gameId}/legacy-image-lookup`, { mode });
+      setLookupRefreshTick(t => t + 1);
+    } catch (err) {
+      setBuildError({ message: err.message || 'Could not save image lookup mode.', code: err.code || null });
+    }
+  }, [gameId]);
 
   const handleModeArtifactChoice = useCallback(async (choice) => {
     if (artifactActionBusy) return;
@@ -1109,11 +1131,26 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 />
                 Apply enabled patches to this build
               </label>
+              <div className="space-y-1" data-testid="legacy-image-lookup-section">
+                <label className="block text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="legacy-image-lookup-select">Image lookup compatibility</label>
+                <select
+                  id="legacy-image-lookup-select"
+                  data-testid="legacy-image-lookup-select"
+                  value={legacyImageLookupMode}
+                  onChange={(e) => handleLegacyImageLookupChange(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 text-xs text-gray-900 dark:text-white"
+                >
+                  <option value="auto">Auto — restore native images/ lookup when safe (skip on asset collisions)</option>
+                  <option value="on">On — force native search_prefixes even when asset collisions exist</option>
+                  <option value="off">Off — use build host search_prefixes defaults only</option>
+                </select>
+                <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">Saved per game and applied identically to preflight and build. Auto skips the native images/ fallback if it would shadow or hide existing files.</p>
+              </div>
               <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
                 Active web build: {hasPresentWebArtifact(game) ? `present (${game.builtSdkTarget || (game.activeWebHostSdkVersion ? `${game.activeWebHostSdkVersion} host` : 'SDK unknown')})` : `not present (${game?.webArtifactState || 'none'})`}. Candidate builds are promoted reversibly from Build Status.
               </p>
             </div>
-            <WebPreflight gameId={gameId} pluginMode={Boolean(lanePreviewSdk?.lanePreview?.flags?.pluginRegistry)} laneOverride={laneOverride} hostRelease={py3HostOverride || null} onReportChange={setBuildPreflightData} />
+            <WebPreflight gameId={gameId} pluginMode={Boolean(lanePreviewSdk?.lanePreview?.flags?.pluginRegistry)} laneOverride={laneOverride} hostRelease={py3HostOverride || null} usePatches={buildOptions.usePatches !== false} compressAssets={buildOptions.compressAssets !== false} legacyImageLookup={legacyImageLookupMode} refreshTick={lookupRefreshTick} onReportChange={setBuildPreflightData} />
             {(() => {
               const laneFlags = lanePreviewSdk?.lanePreview?.flags || null;
               const laneRoutingOn = Boolean(laneFlags?.laneRouting && laneFlags?.pluginRegistry);
@@ -1237,10 +1274,31 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                 </div>
               );
             })()}
+            {buildPreflightData?.activeRecipeDiffers && hasPresentWebArtifact(game) && (
+              <div className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200" data-testid="build-recipe-diff-summary">
+                Build settings differ from the active web build: <strong>{(buildPreflightData.activeRecipeDiffFields || []).join(', ') || 'build settings'}</strong>.
+                {lanePreviewSdk?.lanePreview?.flags?.playwrightGate !== true
+                  ? ((buildOptions.slot || 'auto') === 'auto'
+                    ? ' Auto destination will stage this as a candidate so the active build is not overwritten.'
+                    : ' Choose Candidate slot above, or confirm overwrite when Start Build prompts you.')
+                  : ' Playwright gate stages this in candidate first; active web build is only replaced on promotion.'}
+              </div>
+            )}
             {buildError && (
               <div role="alert" data-testid="build-options-error" className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5 text-xs text-red-700 dark:text-red-300 space-y-2">
                 <p className="m-0 font-semibold">Could not start build</p>
                 <p className="m-0 whitespace-pre-wrap break-words">{buildError.message}</p>
+                {buildError.code === 'ACTIVE_RECIPE_DIFFERS' && (
+                  <button
+                    type="button"
+                    data-testid="build-confirm-active-recipe"
+                    onClick={() => { confirmActiveRecipeRef.current = true; handleConfirmBuild(); }}
+                    disabled={buildSubmitting || buildTriggered}
+                    className="px-2.5 py-1 rounded bg-amber-600/30 hover:bg-amber-600/40 font-medium text-amber-900 dark:text-amber-100 disabled:opacity-50"
+                  >
+                    Confirm overwrite of active build with this recipe
+                  </button>
+                )}
                 {buildError.code?.startsWith('PATCH_') && buildOptions.usePatches !== false && (
                   <button
                     type="button"

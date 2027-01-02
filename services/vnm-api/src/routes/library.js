@@ -381,23 +381,26 @@ export default async function libraryRoutes(fastify) {
       if (Array.isArray(list)) for (const c of list) if (c?.jobId) jobIdsForPatches.add(c.jobId);
     }
     const patchByJobId = new Map();
+    const recipeHashByJobId = new Map();
     if (jobIdsForPatches.size && typeof fastify.prisma.workJob?.findMany === 'function') {
       const wjobs = await fastify.prisma.workJob.findMany({ where: { id: { in: [...jobIdsForPatches] } } }).catch(() => []);
       for (const w of (wjobs || [])) {
         try {
-          const summary = patchSummaryFromWorkInput(w.input ? JSON.parse(w.input) : null);
+          const parsedInput = w.input ? JSON.parse(w.input) : null;
+          const summary = patchSummaryFromWorkInput(parsedInput);
           if (summary) patchByJobId.set(w.id, summary);
+          if (parsedInput?.recipeHash) recipeHashByJobId.set(w.id, parsedInput.recipeHash);
         } catch { /* malformed JSON -> leave unresolved */ }
       }
     }
     if (Array.isArray(candidates)) {
-      candidates = candidates.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null }));
+      candidates = candidates.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null, recipeHash: recipeHashByJobId.get(c.jobId) || null }));
     }
     if (Array.isArray(retiredBuilds)) {
-      retiredBuilds = retiredBuilds.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null }));
+      retiredBuilds = retiredBuilds.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null, recipeHash: recipeHashByJobId.get(c.jobId) || null }));
     }
     if (Array.isArray(promotedBuilds)) {
-      promotedBuilds = promotedBuilds.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null }));
+      promotedBuilds = promotedBuilds.map(c => ({ ...c, patches: patchByJobId.get(c.jobId) || c.patches || null, recipeHash: recipeHashByJobId.get(c.jobId) || null }));
     }
     const activeWebPatches = (game.activeBuildJobId && patchByJobId.get(game.activeBuildJobId))
       || activeMarker?.patches || (game.builtPatchRevision === -1 ? { patched: false, count: 0, names: [], revision: null } : null);
@@ -409,6 +412,8 @@ export default async function libraryRoutes(fastify) {
       activeWebPlaywrightSummary: activeMarker?.playwrightSummary || null,
       activeWebPluginSummary: activeMarker?.pluginSummary || null,
       activeWebPatches,
+      activeWebRecipeHash: activeMarker?.recipeHash || null,
+      activeWebBuildRecipe: activeMarker?.buildRecipe || null,
       activeWebNormalizerSummary: activeMarker?.normalizerSummary || null,
       activeWebVideoExternalizedCount: activeMarker?.videoExternalizedCount != null ? Number(activeMarker.videoExternalizedCount) : null,
       activeWebEvidenceCandidateId: activeMarker?.candidateId || null,

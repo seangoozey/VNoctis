@@ -10,6 +10,13 @@ import {
   resolvePy3HostDecision,
 } from '../services/preflight.js';
 import { randomUUID } from 'node:crypto';
+import {
+  buildBuildRecipe,
+  diffBuildRecipes,
+  hashBuildRecipe,
+  normalizeImageLookupMode,
+  readActiveBuildRecipeWithFallback,
+} from '../services/buildRecipe.js';
 
 /**
  * Build management route plugin.
@@ -44,6 +51,10 @@ export default async function buildRoutes(fastify) {
     const compressAssets = request.body?.compressAssets !== false;
     const forceRecompress = request.body?.forceRecompress === true;
     const usePatches = request.body?.usePatches !== false;
+    const rawLookup = request.body?.legacyImageLookup;
+    let lookupMode;
+    try { lookupMode = normalizeImageLookupMode(rawLookup !== undefined && rawLookup !== null ? rawLookup : game.legacyImageLookup); }
+    catch (err) { return reply.code(err.statusCode || 400).send({ message: err.message }); }
     const rawLabel = typeof request.body?.buildLabel === 'string' ? request.body.buildLabel.trim() : '';
     if (rawLabel.length > 120) return reply.code(400).send({ message: 'buildLabel must be 120 characters or fewer.' });
     const buildLabel = rawLabel || null;
@@ -143,15 +154,49 @@ export default async function buildRoutes(fastify) {
         message: `Preflight found existing .rpyc scripts incompatible with build host SDK ${laneHostTarget}. ${reasons.join(' ') || 'Rescan preflight or use a compatible build host SDK.'}`,
       });
     }
+    // Canonical build recipe + hash (matches preflight recipe hashing). Compare against
+    // the active build's recorded recipe so recipe changes never silently overwrite
+    // a differently-configured active build unless the admin confirms or chooses candidate.
+    const buildRecipe = buildBuildRecipe({
+      lane: effectiveLane,
+      hostRelease: laneHostTarget,
+      sdkTargetRelease: game.sdkTargetRelease || null,
+      compressAssets,
+      usePatches,
+      patchIds: patches.map(p => p.id),
+      patchRevision: game.patchRevision,
+      legacyImageLookup: lookupMode,
+      pluginRegistry: flags.pluginRegistry,
+    });
+    const recipeHash = hashBuildRecipe(buildRecipe);
+    const activePresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
+    const activeRecipe = await readActiveBuildRecipeWithFallback(fastify.prisma, WEB_BUILDS_PATH, game);
+    const activeRecipeDiffers = Boolean(activePresent && activeRecipe.recipeHash && activeRecipe.recipeHash !== recipeHash);
+    if (!flags.playwrightGate && slotRequest === 'active' && activeRecipeDiffers && request.body?.confirmActiveRecipeChange !== true) {
+      let diffFields = diffBuildRecipes(activeRecipe.buildRecipe, buildRecipe);
+      if (diffFields.length === 0) diffFields = ['build settings'];
+      return reply.code(409).send({
+        code: 'ACTIVE_RECIPE_DIFFERS',
+        message: `This build's recipe differs from the active web build (${diffFields.join(', ')}). Build to candidate staging instead, or confirm overwriting active explicitly.`,
+        diffFields,
+        activeRecipeHash: activeRecipe.recipeHash,
+        recipeHash,
+      });
+    }
+    if (rawLookup !== undefined && rawLookup !== null && game.legacyImageLookup !== lookupMode) {
+      game = await fastify.prisma.game.update({ where: { id: gameId }, data: { legacyImageLookup: lookupMode } });
+    }
     const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId, laneHostTarget);
     const sdkJobId = sdkPreparation.job?.id || null;
     const sdkTarget = sdkPreparation.status.targetRelease || sdkPreparation.status.release || null;
-    const activePresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
     const activeDirName = game.webBuildDirName || game.directoryName;
     const sdkDiffers = Boolean(activePresent && sdkTarget && game.builtSdkTarget && sdkTarget !== game.builtSdkTarget);
     // When the Playwright gate is enabled, every build lands in candidate staging
-    // first so unverified output never overwrites the active web build.
-    const slot = flags.playwrightGate ? 'candidate' : (slotRequest === 'auto' ? ((activePresent && (sdkDiffers || !usePatches)) ? 'candidate' : 'active') : slotRequest);
+    // first so unverified output never overwrites the active web build. Recipe
+    // changes also route auto builds to candidate when Playwright gate is off.
+    const slot = flags.playwrightGate
+      ? 'candidate'
+      : (slotRequest === 'auto' ? ((activePresent && (sdkDiffers || !usePatches || activeRecipeDiffers)) ? 'candidate' : 'active') : slotRequest);
     const candidateId = slot === 'candidate' ? randomUUID() : null;
     const targetSubdir = candidateId ? `.vnm-candidates/${gameId}/${candidateId}` : activeDirName;
 
@@ -162,7 +207,10 @@ export default async function buildRoutes(fastify) {
           data: { buildStatus: 'queued', buildJobId: job.id } });
         if (!claimed.count) throw Object.assign(new Error('A web build for this game is already queued or running.'), { statusCode: 409, code: 'BUILD_IN_PROGRESS' });
       }
-      const jobInput = { compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, sdkTarget };
+      const jobInput = {
+        compressAssets, forceRecompress, patches, patchRevision: game.patchRevision, sdkTarget,
+        legacyImageLookup: lookupMode, buildRecipe, recipeHash,
+      };
       if (buildLabel) jobInput.buildLabel = buildLabel;
       if (!usePatches) jobInput.usePatches = false;
       if (targetSubdir !== game.directoryName) jobInput.targetSubdir = targetSubdir;
