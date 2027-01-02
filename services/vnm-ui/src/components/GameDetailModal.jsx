@@ -1107,7 +1107,7 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-left">
                 {/* Primary build inputs */}
-                <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3.5 space-y-3" data-testid="build-slot-options">
+                <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3.5 space-y-3 text-left" data-testid="build-slot-options">
                   <h4 className="m-0 text-xs font-semibold uppercase tracking-wide text-gray-600 dark:text-gray-300">Build settings</h4>
                   <div>
                     <label className="block mb-1 text-xs font-medium text-gray-700 dark:text-gray-200" htmlFor="build-slot-select">Build destination</label>
@@ -1177,9 +1177,9 @@ export default function GameDetailModal({ gameId, onClose, onDeleted, onHide, on
                   const hostCached = laneHostCache.some(item => item.release === effectiveHostRelease);
                   const laneBadge = laneBadgeInfo(effectiveLane);
                   return (
-                    <div className="rounded-lg border border-indigo-500/25 bg-indigo-500/5 p-3.5 space-y-2.5 text-left text-xs" data-testid="build-lane-preview">
+                    <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 p-3.5 space-y-3 text-left text-xs" data-testid="build-lane-preview">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h4 className="m-0 text-xs font-semibold uppercase tracking-wide text-gray-700 dark:text-gray-200">Build route (lane &amp; host)</h4>
+                        <h4 className="m-0 text-xs font-semibold uppercase tracking-wide text-gray-600 dark:text-gray-300">Build route (lane &amp; host)</h4>
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneBadge.className}`} data-testid="build-lane-badge">{laneBadge.label}</span>
                       </div>
                       <p className="m-0 text-gray-700 dark:text-gray-200">

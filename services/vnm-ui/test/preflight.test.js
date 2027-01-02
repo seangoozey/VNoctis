@@ -53,13 +53,13 @@ test('Target-SDK lint section is hidden when plugin registry mode is active', ()
   assert.match(modal, /<WebPreflight\s+gameId=\{gameId\}[\s\S]*?pluginMode=\{Boolean\(lanePreviewSdk\?\.lanePreview\?\.flags\?\.pluginRegistry\)\}[\s\S]*?laneOverride=\{laneOverride\}[\s\S]*?onReportChange=\{setBuildPreflightData\}\s*\/>/);
   const panel = source('src/components/WebPreflight.jsx');
   assert.match(panel, /export default function WebPreflight\(\{ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null, usePatches = true, compressAssets = true \}\)/);
-  assert.match(panel, /\{!pluginMode && \(\s*<div className="mt-3 border-t border-white\/10 pt-3" data-testid="target-sdk-lint-section">/);
+  assert.match(panel, /\{!pluginMode && \(\s*<div className="border-t border-gray-200 dark:border-white\/10 pt-3" data-testid="target-sdk-lint-section">/);
   assert.match(panel, /Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability\./);
 });
 
 test('Preflight labels lane host scans, lane overrides, and build-route failure context', () => {
   const panel = source('src/components/WebPreflight.jsx');
-  assert.match(panel, /host SDK <span className="font-mono text-gray-200">\{report\.targetRelease \|\| '—'\}<\/span>/);
+  assert.match(panel, /host SDK <span className="font-mono text-gray-800 dark:text-gray-200">\{report\.targetRelease \|\| '—'\}<\/span>/);
   assert.match(panel, /data-testid="preflight-stale-banner"/);
   assert.match(panel, /currentScanTargetRelease/);
   assert.match(panel, /\[gameId, isAdmin, laneOverride, hostRelease, usePatches, compressAssets\]/);

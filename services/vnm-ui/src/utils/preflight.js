@@ -1,19 +1,19 @@
 export const riskBadges = {
-  incompatible: { label: 'Browser-incompatible', classes: 'bg-red-500/20 text-red-300 border border-red-500/40' },
-  high: { label: 'High web risk', classes: 'bg-orange-500/20 text-orange-300 border border-orange-500/40' },
-  moderate: { label: 'Moderate web risk', classes: 'bg-amber-500/20 text-amber-300 border border-amber-500/40' },
-  low: { label: 'Low static risk', classes: 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' },
+  incompatible: { label: 'Browser-incompatible', classes: 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/40' },
+  high: { label: 'High web risk', classes: 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/40' },
+  moderate: { label: 'Moderate web risk', classes: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40' },
+  low: { label: 'Low static risk', classes: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40' },
 };
 
 export function riskBadge(level) {
-  return riskBadges[level] || { label: 'Not scanned', classes: 'bg-gray-500/20 text-gray-300 border border-gray-500/40' };
+  return riskBadges[level] || { label: 'Not scanned', classes: 'bg-gray-500/15 text-gray-700 dark:text-gray-300 border border-gray-500/40' };
 }
 
 export function findingColorClass(level) {
-  if (level === 'incompatible') return 'text-red-300';
-  if (level === 'high') return 'text-orange-300';
-  if (level === 'moderate') return 'text-amber-300';
-  return 'text-emerald-300';
+  if (level === 'incompatible') return 'text-red-600 dark:text-red-300';
+  if (level === 'high') return 'text-orange-600 dark:text-orange-300';
+  if (level === 'moderate') return 'text-amber-600 dark:text-amber-300';
+  return 'text-emerald-600 dark:text-emerald-300';
 }
 
 export function formatBytes(bytes) {
@@ -24,14 +24,14 @@ export function formatBytes(bytes) {
 }
 
 export function lintStatusLabel(lint) {
-  if (!lint) return { label: 'Not run', colorClass: 'text-gray-400' };
+  if (!lint) return { label: 'Not run', colorClass: 'text-gray-500 dark:text-gray-400' };
   if (lint.status === 'completed') {
     return lint.issueCount === 0
-      ? { label: 'Lint clean (0 notes)', colorClass: 'text-emerald-300' }
-      : { label: `${Number(lint.issueCount || 0).toLocaleString()} lint notes`, colorClass: 'text-amber-300' };
+      ? { label: 'Lint clean (0 notes)', colorClass: 'text-emerald-600 dark:text-emerald-300' }
+      : { label: `${Number(lint.issueCount || 0).toLocaleString()} lint notes`, colorClass: 'text-amber-600 dark:text-amber-300' };
   }
-  if (lint.status === 'timeout') return { label: 'Lint timed out', colorClass: 'text-amber-300' };
-  return { label: 'Lint failed to complete', colorClass: 'text-red-300' };
+  if (lint.status === 'timeout') return { label: 'Lint timed out', colorClass: 'text-amber-600 dark:text-amber-300' };
+  return { label: 'Lint failed to complete', colorClass: 'text-red-600 dark:text-red-300' };
 }
 
 export function preflightSummaryLine(report) {
