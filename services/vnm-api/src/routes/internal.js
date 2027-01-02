@@ -10,6 +10,8 @@
  * @param {import('fastify').FastifyInstance} fastify
  */
 import { writeTransaction } from '../services/saveHistory.js';
+import { autoPromoteIfEligible, applyCandidateVerificationResult } from '../services/candidateVerification.js';
+import { candidateSandboxDomain } from '../services/buildArtifacts.js';
 
 export default async function internalRoutes(fastify) {
   // ── Client-side error reporting ───────────────────────────
@@ -147,6 +149,8 @@ export default async function internalRoutes(fastify) {
       gameUpdate.activeBuildJobId = jobId;
       gameUpdate.webBuildLabel = typeof workInput.buildLabel === 'string' && workInput.buildLabel ? workInput.buildLabel : null;
       gameUpdate.webBuildNotes = null;
+      gameUpdate.activeWebLane = request.body?.lane || workInput.lane || null;
+      gameUpdate.activeWebOfflineSupported = request.body?.offlineSupported !== undefined ? Boolean(request.body.offlineSupported) : null;
       gameUpdate.webBuildDirName = webBuildPath ? String(webBuildPath).split('/').filter(Boolean).pop() : (gameRecord?.webBuildDirName || gameRecord?.directoryName);
       if (webBuildPath) {
         gameUpdate.webBuildPath = webBuildPath;
@@ -168,31 +172,88 @@ export default async function internalRoutes(fastify) {
       if (!changed.count) return false;
     await tx.workJob.updateMany({ where: { id: jobId, status: { in: ['queued', 'running'] } }, data: {
       status: status === 'building' ? 'running' : status,
-      stage: status === 'building' ? (['unpacking-rpa', 'optimizing', 'packaging', 'publishing', 'building'].includes(stage) ? stage : 'building') : status,
+      stage: status === 'building' ? (['unpacking-rpa', 'optimizing', 'packaging', 'publishing', 'building', 'verifying'].includes(stage) ? stage : 'building') : status,
       ...(status !== 'building' ? { completedAt: now } : {}),
       ...(error ? { error: String(error).slice(0, 4000) } : {}),
     } });
 
       if (candidateId) {
-        if (status === 'done' && tx.webBuildCandidate) {
+        if (tx.webBuildCandidate) {
           const dirName = workInput.targetSubdir || `.vnm-candidates/${job.gameId}/${candidateId}`;
-          await tx.webBuildCandidate.create({
-            data: {
-              id: candidateId,
-              gameId: job.gameId,
-              dirName,
-              jobId,
-              sdkTarget: workInput.sdkTarget || null,
-              builtAt: now,
-              sizeBytes: sizeValue,
-              verdict: 'untested',
-              label: typeof workInput.buildLabel === 'string' && workInput.buildLabel ? workInput.buildLabel : null,
-            },
+          const reqBody = request.body || {};
+          const buildLabel = typeof workInput.buildLabel === 'string' && workInput.buildLabel ? workInput.buildLabel : null;
+          const lane = reqBody.lane || workInput.lane || null;
+          const hostSdkVersion = reqBody.hostSdkVersion || workInput.hostSdkVersion || workInput.sdkTarget || null;
+          const promoteOnPass = typeof workInput.promoteOnPass === 'boolean' ? workInput.promoteOnPass : false;
+          const toJsonText = (v) => (v == null ? undefined : typeof v === 'string' ? v : JSON.stringify(v));
+          const existing = await tx.webBuildCandidate.findUnique({ where: { id: candidateId } }).catch(() => null);
+
+          if (status === 'building') {
+            const isVerifying = stage === 'verifying';
+            await tx.webBuildCandidate.updateMany({
+              where: { id: candidateId, gameId: job.gameId, buildStatus: { in: ['queued', 'building', 'succeeded'] } },
+              data: isVerifying
+                ? { buildStatus: 'succeeded', playwrightStatus: 'running' }
+                : { buildStatus: 'building' },
+            });
+            return true;
+          }
+
+          if (status === 'done') {
+            const pwStatus = ['passed', 'failed', 'timeout', 'error', 'not-run'].includes(reqBody.playwrightStatus) ? reqBody.playwrightStatus : 'not-run';
+            const shared = {
+              dirName, jobId, sdkTarget: workInput.sdkTarget || null, hostSdkVersion,
+              sizeBytes: sizeValue, buildStatus: 'succeeded', failureSummary: null,
+              builtAt: now, completedAt: now, lane, sourceProfile: reqBody.sourceProfile ?? workInput.sourceProfile ?? null,
+              promoteOnPass,
+              playwrightStatus: pwStatus,
+              ...(reqBody.playwrightSummary !== undefined ? { playwrightSummary: toJsonText(reqBody.playwrightSummary) } : {}),
+              verifiedAt: pwStatus !== 'not-run' ? now : null,
+              saveDomain: existing?.saveDomain || candidateSandboxDomain({ id: candidateId }),
+              ...(reqBody.offlineSupported !== undefined ? { offlineSupported: Boolean(reqBody.offlineSupported) } : {}),
+              ...(reqBody.videoExternalizedCount !== undefined ? { videoExternalizedCount: Number(reqBody.videoExternalizedCount) || 0 } : {}),
+              ...(reqBody.normalizerSummary !== undefined ? { normalizerSummary: toJsonText(reqBody.normalizerSummary) } : {}),
+              ...(reqBody.pluginSummary !== undefined ? { pluginSummary: toJsonText(reqBody.pluginSummary) } : {}),
+            };
+            await tx.webBuildCandidate.upsert({
+              where: { id: candidateId },
+              create: {
+                ...shared, id: candidateId, gameId: job.gameId, builtAt: now, verdict: 'untested',
+                label: buildLabel, playwrightStatus: 'not-run',
+              },
+              update: { ...shared, ...(buildLabel ? { label: buildLabel } : {}) },
+            });
+            if (tx.gameArtifactEvent && (!existing || existing.buildStatus !== 'succeeded')) {
+              await tx.gameArtifactEvent.create({ data: {
+                gameId: job.gameId, action: 'candidate-built', actorUserId: work?.ownerId || null,
+                previousSdkTarget: workInput.sdkTarget || null, reason: `Candidate SDK ${workInput.sdkTarget || 'unknown'}`,
+              } }).catch(() => {});
+            }
+            return true;
+          }
+
+          // Failed candidate: keep a durable failure record (never auto-removed).
+          const failureSummary = JSON.stringify({
+            stage: typeof stage === 'string' && stage ? stage : 'web_build',
+            exitCode: Number.isInteger(request.body?.exitCode) ? request.body.exitCode : null,
+            primaryError: String(error || 'Build failed').slice(0, 500),
           });
-          if (tx.gameArtifactEvent) await tx.gameArtifactEvent.create({ data: {
-            gameId: job.gameId, action: 'candidate-built', actorUserId: work?.ownerId || null,
-            previousSdkTarget: workInput.sdkTarget || null, reason: `Candidate SDK ${workInput.sdkTarget || 'unknown'}`,
-          } }).catch(() => {});
+          const failedUpdate = { buildStatus: 'failed', completedAt: now, failureSummary, sizeBytes: sizeValue };
+          await tx.webBuildCandidate.upsert({
+            where: { id: candidateId },
+            create: {
+              id: candidateId, gameId: job.gameId, dirName, jobId,
+              sdkTarget: workInput.sdkTarget || null, hostSdkVersion, lane, label: buildLabel,
+              verdict: 'untested', promoteOnPass, playwrightStatus: 'not-run', ...failedUpdate,
+            },
+            update: failedUpdate,
+          });
+          if (tx.gameArtifactEvent && (!existing || existing.buildStatus !== 'failed')) {
+            await tx.gameArtifactEvent.create({ data: {
+              gameId: job.gameId, action: 'candidate-failed', actorUserId: work?.ownerId || null,
+              previousSdkTarget: workInput.sdkTarget || null, reason: String(error || 'Candidate build failed').slice(0, 500),
+            } }).catch(() => {});
+          }
         }
         return true;
       }
@@ -203,6 +264,10 @@ export default async function internalRoutes(fastify) {
       return true;
     });
     if (!accepted) return { ok: true, ignored: true };
+
+    if (candidateId && status === 'done') {
+      await autoPromoteIfEligible(fastify, candidateId, jobId, request.log);
+    }
 
     request.log.info(
       { jobId, gameId: job.gameId, status },
@@ -257,6 +322,20 @@ export default async function internalRoutes(fastify) {
     }
 
     return { ok: true };
+  });
+
+  // Re-run Playwright completion callback from vnm-builder for a staged candidate.
+  fastify.post('/internal/candidates/:candidateId/verification', async (request, reply) => {
+    const { candidateId } = request.params;
+    const body = request.body || {};
+    try {
+      return await applyCandidateVerificationResult(
+        fastify, candidateId, typeof body.gameId === 'string' ? body.gameId : null,
+        body.playwrightStatus, body.playwrightSummary ?? null, request.log,
+      );
+    } catch (err) {
+      return reply.code(err.statusCode || 500).send({ code: err.code || 'VERIFICATION_CALLBACK_FAILED', message: err.message || 'Verification callback failed' });
+    }
   });
 }
 import { buildFailureStatus } from '../services/buildJobs.js';

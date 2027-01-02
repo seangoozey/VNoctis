@@ -1,0 +1,19 @@
+{
+  "id": "py3_stdlib_compat",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "title": "Python 3 stdlib compatibility shims (setdefaultencoding, integral randrange)",
+  "phases": ["overlay"],
+  "supportedLanes": ["py3-modern"],
+  "defaultEnabled": true,
+  "required": false,
+  "requires": [],
+  "conflictsWith": [],
+  "priority": 28,
+  "initPriority": null,
+  "ownsOverlayFiles": ["game/_vnm_stdlib_compat.rpy"],
+  "ownsShellFiles": [],
+  "modifiesExistingScripts": false,
+  "runtimeMarkers": [],
+  "offlineImpact": "none"
+}

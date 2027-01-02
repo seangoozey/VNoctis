@@ -8,13 +8,13 @@ if [ "$(id -u)" = "0" ] && [ "$PUID" != "0" ]; then
     permission_started=$(date +%s)
 
     # Ensure writable directories exist
-    mkdir -p /data /covers /screenshots /games /web-builds
+    mkdir -p /data /covers /screenshots /games /web-builds /patches-store
 
     # Set ownership using numeric IDs (no user creation needed)
-    # Use -R for small dirs, top-level only for large dirs (games/web-builds)
+    # Use -R for small dirs (including patches-store), top-level only for large dirs (games/web-builds)
     phase_started=$(date +%s)
-    echo "[vnm-api] Ensuring ownership of data, covers, and screenshots..."
-    chown -R "$PUID:$PGID" /data /covers /screenshots
+    echo "[vnm-api] Ensuring ownership of data, covers, screenshots, and patches..."
+    chown -R "$PUID:$PGID" /data /covers /screenshots /patches-store
     chown "$PUID:$PGID" /games /web-builds
     echo "[vnm-api] Base directory ownership finished in $(( $(date +%s) - phase_started ))s"
 

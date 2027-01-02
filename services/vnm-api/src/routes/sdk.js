@@ -1,4 +1,6 @@
 import { gameSdkStatus, prepareGameSdk } from '../services/sdkJobs.js';
+import { getWebBuilderFlags } from '../services/featureFlags.js';
+import { SUPPORTED_PY3_HOSTS, resolvePy3HostDecision } from '../services/preflight.js';
 
 const builderUrl = () => process.env.BUILDER_URL || 'http://vnm-builder:3002';
 const validGameId = id => /^[a-f0-9]{32}$/.test(id);
@@ -18,9 +20,37 @@ async function sdkStatusPayload(app, game) {
   const status = await gameSdkStatus(app, game);
   const target = status.targetRelease || status.release;
   const active = (await activeJobs(app)).find(item => item.release === target);
+  const gameVersion = typeof status.gameVersion === 'string' ? status.gameVersion : null;
+  const major = gameVersion ? parseInt(gameVersion.split('.')[0], 10) : null;
+  const defaultLane = Number.isFinite(major) && major < 8 ? 'py2-pyapp' : 'py3-modern';
+  const flags = getWebBuilderFlags();
+  let preflightReport = null;
+  try { preflightReport = game.webPreflightJson ? JSON.parse(game.webPreflightJson) : null; } catch { preflightReport = null; }
+  const autoHostDecision = resolvePy3HostDecision({ lane: 'py3-modern', flags, preflightReport });
+  const lr = preflightReport?.laneResolution;
+  const preflightAutoApplies = lr?.lane === 'py3-modern'
+    && lr.defaultPy3HostRelease === (flags.py3ModernHostSdk || '8.6.2')
+    && SUPPORTED_PY3_HOSTS.includes(lr.autoHostRelease);
   return {
     ...status,
     ...(active ? { status: 'preparing', jobId: active.job.id, jobStatus: active.job.status } : {}),
+    lanePreview: {
+      defaultLane,
+      lanes: {
+        'py3-modern': {
+          hostRelease: flags.py3ModernHostSdk,
+          autoHostRelease: autoHostDecision.hostRelease,
+          autoHostSource: autoHostDecision.source,
+          autoHostReason: preflightAutoApplies && autoHostDecision.source === 'preflight-auto' ? (lr.autoReason || autoHostDecision.reason) : null,
+          supportedHosts: SUPPORTED_PY3_HOSTS,
+          keywordSpeakerCount: preflightAutoApplies ? Number(lr.keywordSpeakerCount || 0) : 0,
+          offlineSupported: true,
+          label: 'Modern Py3',
+        },
+        'py2-pyapp': { hostRelease: '7.6.3', offlineSupported: false, label: 'Py2 Native Runtime' },
+      },
+      flags,
+    },
   };
 }
 

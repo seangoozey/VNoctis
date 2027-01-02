@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import pickle
 from pathlib import Path
 import sys
@@ -106,6 +107,15 @@ class RpycStringTests(unittest.TestCase):
 
 class StaticPreflightScanTests(unittest.TestCase):
     def setUp(self):
+        # Default to non-plugin static-scan mode so ambient server env flags
+        # (WEB_PLUGIN_REGISTRY / WEB_TEMPLATE_SHELL_HOOKS / WEB_LANE_ROUTING=true)
+        # do not redirect scan target to lane host. Individual tests patch flags on.
+        self._env_patch = patch.dict(os.environ, {
+            "WEB_PLUGIN_REGISTRY": "false",
+            "WEB_TEMPLATE_SHELL_HOOKS": "false",
+            "WEB_LANE_ROUTING": "false",
+        }, clear=False)
+        self._env_patch.start()
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
         self.game_root = base / "Game"
@@ -121,6 +131,7 @@ class StaticPreflightScanTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+        self._env_patch.stop()
 
     def test_loose_and_rpa_scripts_images_patches_and_risk(self):
         (self.game_root / "game" / "native.pyd").write_bytes(b"MZ")
@@ -175,6 +186,90 @@ class StaticPreflightScanTests(unittest.TestCase):
         report2 = scan_game_preflight(builder, str(self.game_root), None, patches, game_id)
         self.assertEqual(report2["riskLevel"], "high")
         self.assertIn("patch-files-invalid", {f["code"] for f in report2["findings"]})
+
+    def test_cross_version_rpy_source_reparse_warning_is_non_blocking(self):
+        (self.game_root / "game" / "script.rpy").write_text('label start:\n    "*Think*" "hi"\n    return\n')
+        (self.game_root / "game" / "script.rpyc").write_bytes(b"fake-rpyc")
+        (self.game_root / "game" / "only_compiled.rpyc").write_bytes(b"fake-rpyc2")
+
+        same_host = make_builder(self.game_root, self.default_sdk, self.web_builds, target="7.4.4")
+        r_same = scan_game_preflight(same_host, str(self.game_root))
+        self.assertNotIn("cross-version-rpy-source-reparse", {f["code"] for f in r_same["findings"]})
+
+        cross_host = make_builder(self.game_root, self.default_sdk, self.web_builds, target="8.6.2")
+        r_cross = scan_game_preflight(cross_host, str(self.game_root))
+        codes = {f["code"] for f in r_cross["findings"]}
+        self.assertIn("cross-version-rpy-source-reparse", codes)
+        self.assertFalse(r_cross["buildBlocked"])
+        self.assertEqual(r_cross["buildBlockReasons"], [])
+        self.assertEqual(r_cross["checks"]["rpycAst"]["rpySourceCount"], 1)
+        self.assertIn(r_cross["riskLevel"], ("moderate", "high"))
+
+    def test_reparse_warning_uses_exact_rpy_cache_salt_when_available(self):
+        (self.game_root / "game" / "script.rpy").write_text('label start:\n    return\n', encoding="utf-8")
+        (self.game_root / "game" / "script.rpyc").write_bytes(b"fake-rpyc")
+        g_renpy = self.game_root / "renpy"
+        g_renpy.mkdir(exist_ok=True)
+        (g_renpy / "script.py").write_text('RPYC_MAGIC = b"_2025-07-06"\n', encoding="utf-8")
+        (g_renpy / "__init__.py").write_text('script_version = 5010000\n', encoding="utf-8")
+
+        host_sdk = self.default_sdk.parent / "host-same-salt-sdk"
+        (host_sdk / "renpy").mkdir(parents=True)
+        (host_sdk / "launcher" / "game").mkdir(parents=True)
+        (host_sdk / "renpy.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (host_sdk / "launcher" / "game" / "web.rpy").write_text('register_command("web_build")', encoding="utf-8")
+        (host_sdk / "renpy" / "script.py").write_text('RPYC_MAGIC = b"_2025-07-06"\n', encoding="utf-8")
+        (host_sdk / "renpy" / "__init__.py").write_text('script_version = 5010000\n', encoding="utf-8")
+
+        # Host release differs from game release, but cache salt + script_version match -> no reparse warning.
+        same_salt_builder = make_builder(self.game_root, host_sdk, self.web_builds, target="8.5.2")
+        r_same = scan_game_preflight(same_salt_builder, str(self.game_root))
+        self.assertEqual(r_same["checks"]["rpycAst"]["reparseSaltMatch"], True)
+        self.assertNotIn("cross-version-rpy-source-reparse", {f["code"] for f in r_same["findings"]})
+
+        # Host salt changes (8.6.2 style) -> exact reparse condition triggers warning, non-blocking.
+        (host_sdk / "renpy" / "script.py").write_text('RPYC_MAGIC = b"_2026-08-05"\n', encoding="utf-8")
+        r_diff = scan_game_preflight(same_salt_builder, str(self.game_root))
+        self.assertEqual(r_diff["checks"]["rpycAst"]["reparseSaltMatch"], False)
+        self.assertIn("cross-version-rpy-source-reparse", {f["code"] for f in r_diff["findings"]})
+        self.assertFalse(r_diff["buildBlocked"])
+
+    def test_keyword_speaker_preflight_auto_host_and_manual_override(self):
+        import os
+        from unittest.mock import patch
+        (self.game_root / "game" / "script.rpy").write_text(
+            'define class = Character("Class")\nlabel start:\n    class "*Breathe in*"\n    return\n'
+        )
+        env = {
+            "WEB_PLUGIN_REGISTRY": "true",
+            "WEB_TEMPLATE_SHELL_HOOKS": "true",
+            "WEB_LANE_ROUTING": "true",
+            "PY3_MODERN_HOST_SDK": "8.6.2",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            builder = make_builder(self.game_root, self.default_sdk, self.web_builds, target="8.6.2")
+            auto_rep = scan_game_preflight(builder, str(self.game_root), None, None, None, "py3-modern")
+            self.assertEqual(auto_rep["buildLane"], "py3-modern")
+            self.assertEqual(auto_rep["targetRelease"], "8.5.2")
+            self.assertIsNone(auto_rep["hostOverride"])
+            self.assertEqual(auto_rep["laneResolution"]["source"], "preflight-auto")
+            self.assertEqual(auto_rep["laneResolution"]["autoHostRelease"], "8.5.2")
+            self.assertEqual(auto_rep["laneResolution"]["keywordSpeakerCount"], 1)
+            self.assertIn("keyword-speaker-auto-host", {f["code"] for f in auto_rep["findings"]})
+            self.assertFalse(auto_rep["buildBlocked"])
+
+            ov_rep = scan_game_preflight(builder, str(self.game_root), None, None, None, "py3-modern", host_override="8.6.2")
+            self.assertEqual(ov_rep["targetRelease"], "8.6.2")
+            self.assertEqual(ov_rep["hostOverride"], "8.6.2")
+            self.assertEqual(ov_rep["laneResolution"]["source"], "override")
+            self.assertIn("keyword-speaker-strict-host-risk", {f["code"] for f in ov_rep["findings"]})
+            self.assertFalse(ov_rep["buildBlocked"])
+
+            # Clean source (no keyword speaker) stays on default host 8.6.2 in Auto.
+            (self.game_root / "game" / "script.rpy").write_text('define s = Character("S")\nlabel start:\n    s "hi"\n    return\n')
+            clean_rep = scan_game_preflight(builder, str(self.game_root), None, None, None, "py3-modern")
+            self.assertEqual(clean_rep["targetRelease"], "8.6.2")
+            self.assertEqual(clean_rep["laneResolution"]["source"], "lane-default")
 
 
 class PreflightRouteTests(unittest.TestCase):

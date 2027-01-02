@@ -14,7 +14,7 @@ def call(expression):
 
 
 def install():
-    if not renpy.emscripten or tuple(renpy.version_tuple[:4]) != (8, 5, 2, 26010301):
+    if not renpy.emscripten or tuple(renpy.version_tuple[:4]) != _vnm_expected_version_tuple:
         return
     if call('window.vnmSaves && window.vnmSaves.active ? "yes" : "no"') != 'yes':
         return

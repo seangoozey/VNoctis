@@ -34,7 +34,7 @@ COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/templates ./templates
 
 # Create directories that may be used as mount points
-RUN mkdir -p /data /data/logs /covers /web-builds /games
+RUN mkdir -p /data /data/logs /covers /web-builds /games /patches-store
 
 EXPOSE 3001
 

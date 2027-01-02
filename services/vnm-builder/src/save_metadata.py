@@ -9,6 +9,7 @@ HOOK_NAME = "_vnm_save_directory_metadata.rpy"
 HOOK = '''# Temporary build hook; excluded from every distribution.
 init 999 python:
     import ast as _vnm_ast
+    import io as _vnm_io
     import json as _vnm_json
     import os as _vnm_os
 
@@ -38,14 +39,18 @@ init 999 python:
             return None
         try:
             filename = _vnm_os.path.join(config.basedir, node.filename)
-            with open(filename, "r", encoding="utf-8-sig") as source:
+            with _vnm_io.open(filename, "r", encoding="utf-8-sig") as source:
                 line = source.readlines()[node.linenumber - 1]
             if line != line.lstrip():
                 return None
             directory = _vnm_ast.literal_eval(node.code.source)
         except Exception:
             return None
-        if not isinstance(directory, str) or directory != config.save_directory:
+        try:
+            _vnm_str_types = (str, unicode)
+        except NameError:
+            _vnm_str_types = (str,)
+        if not isinstance(directory, _vnm_str_types) or directory != config.save_directory:
             return None
         if config.savedir != renpy.__main__.path_to_saves(config.gamedir, directory):
             return None
@@ -63,7 +68,7 @@ init 999 python:
         destination = _vnm_os.environ.get("VNM_SAVE_METADATA")
         if destination:
             try:
-                with open(destination, "w", encoding="utf-8") as output:
+                with _vnm_io.open(destination, "w", encoding="utf-8") as output:
                     _vnm_json.dump({"version": 1, "directory": _vnm_directory_metadata()}, output)
             except Exception:
                 pass

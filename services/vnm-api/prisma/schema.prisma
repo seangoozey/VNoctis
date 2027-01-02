@@ -52,6 +52,8 @@ model Game {
   webArtifactFreedBytes BigInt?                           // Bytes reclaimed by last artifact removal
   webBuildLabel     String?                               // Optional admin label for the active web build
   webBuildNotes     String?                               // Admin notes/limitations for the active web build
+  activeWebLane     String?                               // Lane of the active/promoted web build (py3-modern | py2-pyapp)
+  activeWebOfflineSupported Boolean?                     // Whether the active web build supports offline caching
   sourceMissing     Boolean        @default(false)        // Source folder not seen in latest scan (never auto-deletes DB row)
   sourceLastSeenAt  DateTime?                             // Last scan where source directory was present
   webPreflightJson  String?                               // Last static web preflight report (JSON)
@@ -77,6 +79,7 @@ model User {
   saveReceipts SaveUploadReceipt[]
   saveDirectories SaveRuntimeDirectory[]
   saveIdentities SaveGameIdentity[]
+  saveDomainSnapshots SaveDomainSnapshot[]
 }
 
 // Identity survives absent games so backups can be restored before game import.
@@ -234,8 +237,45 @@ model WebBuildCandidate {
   removedAt   DateTime? // Set when build files were deleted but record kept; null while present on disk
   removedReason String? // Reason files were removed/retired
   createdAt   DateTime  @default(now())
+  buildStatus String    @default("succeeded")       // queued|building|succeeded|failed
+  completedAt DateTime? // Terminal build timestamp (includes failed builds; builtAt is success only)
+  failureSummary String?                            // JSON string: { stage, exitCode, primaryError, errorCount }
+  lane        String?                               // py3-modern | py2-pyapp | null on legacy rows
+  hostSdkVersion String?                            // SDK version executed by lane host (distinct from target metadata)
+  sourceProfile String?                             // Script origin profile used by pre-parse normalizer
+  saveDomain  String?                               // default | py2 | cand-<12hex> (null on legacy -> derived sandbox)
+  promoteOnPass Boolean?                            // null on legacy rows -> false (manual promotion)
+  offlineSupported Boolean?
+  videoExternalizedCount Int?
+  normalizerSummary String?                         // JSON string: concise rule counts (full manifest on disk)
+  pluginSummary String?                             // JSON string: [{ id, version, phase, status, reason }]
+  playwrightStatus String @default("not-run")       // pending|running|passed|failed|timeout|not-run
+  playwrightSummary String?                         // JSON string: concise metrics + evidence links
+  verifiedAt  DateTime?
+  promotedAt  DateTime?
 
   @@index([gameId, createdAt])
+}
+
+// Sidecar storage for non-default save domains (py2, cand-*). Legacy save tables
+// (SaveSyncState, SaveCurrentFile, etc.) are untouched so default saves and
+// rollback to older API versions never mix with or observe non-default domains.
+model SaveDomainSnapshot {
+  userId       String
+  gameId       String
+  saveDomain   String
+  payload      String   @default("")                // Legacy inline JSON snapshot {version:1, files:[...]} or ""
+  checksum     String   @default("")
+  saveChecksum String   @default("")
+  uploadId     String?
+  revision     Int      @default(0)
+  directory    String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, gameId, saveDomain])
+  @@index([gameId, saveDomain])
 }
 
 model BuildJob {

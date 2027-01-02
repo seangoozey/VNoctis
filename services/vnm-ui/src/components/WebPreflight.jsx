@@ -9,7 +9,7 @@ import {
   riskBadge,
 } from '../utils/preflight';
 
-export default function WebPreflight({ gameId }) {
+export default function WebPreflight({ gameId, pluginMode = false, laneOverride = '', hostRelease = null, onReportChange = null }) {
   const { isAdmin } = useAuth();
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -19,6 +19,10 @@ export default function WebPreflight({ gameId }) {
   const [showIssues, setShowIssues] = useState(false);
   const [showLog, setShowLog] = useState(false);
   const autoScanForGame = useRef(null);
+  const queryParams = new URLSearchParams();
+  if (laneOverride) queryParams.set('lane', laneOverride);
+  if (hostRelease) queryParams.set('hostRelease', hostRelease);
+  const laneQuery = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
   useEffect(() => {
     const controller = new AbortController();
@@ -29,7 +33,7 @@ export default function WebPreflight({ gameId }) {
     setShowIssues(false);
     setShowLog(false);
 
-    api.get(`/games/${gameId}/preflight`, { signal: controller.signal })
+    api.get(`/games/${gameId}/preflight${laneQuery}`, { signal: controller.signal })
       .then(result => {
         if (!active) return;
         setData(result);
@@ -43,13 +47,14 @@ export default function WebPreflight({ gameId }) {
       });
     return () => { active = false; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, isAdmin]);
+  }, [gameId, isAdmin, laneOverride, hostRelease]);
 
   async function runScan() {
     setScanBusy(true);
     setError('');
     try {
-      const result = await api.post(`/games/${gameId}/preflight`, {});
+      const body = { ...(laneOverride ? { lane: laneOverride } : {}), ...(hostRelease ? { hostRelease } : {}) };
+      const result = await api.post(`/games/${gameId}/preflight`, body);
       setData(result);
     } catch (reason) {
       setError(reason.message || 'Preflight scan failed.');
@@ -64,7 +69,7 @@ export default function WebPreflight({ gameId }) {
     setShowIssues(false);
     setShowLog(false);
     try {
-      const result = await api.post(`/games/${gameId}/preflight/lint`, { timeoutSeconds: 240 });
+      const result = await api.post(`/games/${gameId}/preflight/lint`, { timeoutSeconds: 240, ...(laneOverride ? { lane: laneOverride } : {}) });
       setData(result);
     } catch (reason) {
       setLintError(reason.message || 'Target-SDK lint could not be completed.');
@@ -72,6 +77,10 @@ export default function WebPreflight({ gameId }) {
       setLintBusy(false);
     }
   }
+
+  useEffect(() => {
+    if (onReportChange) onReportChange(data);
+  }, [data, onReportChange]);
 
   const report = data?.report;
   const lint = data?.lint;
@@ -95,12 +104,21 @@ export default function WebPreflight({ gameId }) {
       {report && (
         <div className="mt-2 space-y-2">
           <p className="text-[11px] text-gray-400">
-            Checked for target SDK <span className="font-mono text-gray-200">{report.targetRelease || data?.currentTargetRelease || '—'}</span>
+            {pluginMode || report.buildLane
+              ? <>Checked against {report.buildLane || data?.currentScanLane || 'lane'} host SDK <span className="font-mono text-gray-200">{report.targetRelease || '—'}</span></>
+              : <>Checked for target SDK <span className="font-mono text-gray-200">{report.targetRelease || data?.currentTargetRelease || '—'}</span></>}
             {` · ${report.durationMs < 1000 ? `${report.durationMs} ms` : `${(report.durationMs / 1000).toFixed(1)} s`}`}
           </p>
+          {report.laneResolution?.source === 'preflight-auto' && (
+            <p className="text-[11px] text-sky-300" data-testid="preflight-auto-host-line">
+              Auto host resolution chose SDK {report.laneResolution.hostRelease} (preflight source syntax match; {report.laneResolution.keywordSpeakerCount || 0} keyword speaker line(s)).
+            </p>
+          )}
           {data?.staleTarget && (
-            <p className="text-xs text-amber-300">
-              SDK target is now {data.currentTargetRelease}; rescan for current results.
+            <p className="text-xs text-amber-300" data-testid="preflight-stale-banner">
+              {pluginMode || data?.lanePluginMode
+                ? `Preflight scan lane/host is now ${data.currentScanLane || 'py3-modern'} host SDK ${data.currentScanTargetRelease || '—'}; rescan for current results.`
+                : `SDK target is now ${data.currentTargetRelease}; rescan for current results.`}
             </p>
           )}
           <ul className="space-y-2">
@@ -112,6 +130,13 @@ export default function WebPreflight({ gameId }) {
             ))}
           </ul>
           <p className="text-[11px] text-gray-400">{preflightSummaryLine(report)}</p>
+          {report.checks?.rpycAst?.rpycCount > 0 && (
+            <p className="text-[11px] text-gray-500" data-testid="preflight-rpyc-ast-line">
+              .rpyc files: {report.checks.rpycAst.rpycCount.toLocaleString()} ({Number(report.checks.rpycAst.compiledOnlyCount || 0).toLocaleString()} without .rpy source)
+              {' · '}PyExpr py values: {Object.keys(report.checks.rpycAst.pyValues || {}).join(', ') || '—'}
+              {' · '}pickle protocol {report.checks.rpycAst.maxProtocol || 0}
+            </p>
+          )}
           {report.checks?.video?.count > 0 && (
             <p className="text-[11px] text-gray-500">
               Videos total {formatBytes(report.checks.video.videoBytes)}
@@ -122,8 +147,23 @@ export default function WebPreflight({ gameId }) {
               Ships a Linux runtime{report.nativeStream.launchScript ? ` (${report.nativeStream.launchScript})` : ''} — a candidate for future native container streaming (vnm-native).
             </p>
           )}
+          {report.monkeypatchScreen && report.monkeypatchScreen.level !== 'none' && (
+            <div className={`rounded px-2.5 py-2 text-xs space-y-1 ${report.monkeypatchScreen.level === 'review' ? 'bg-indigo-500/10 text-indigo-200' : 'bg-amber-500/10 text-amber-200'}`} data-testid="preflight-monkeypatch-summary">
+              <p className="m-0 font-medium">
+                Monkeypatch / OS screening: {report.monkeypatchScreen.level === 'native-only' ? 'Native-only indicators detected' : report.monkeypatchScreen.level === 'high-risk' ? 'Engine monkeypatch detected (blocks auto-promotion)' : 'Review-level hooks found'}
+              </p>
+              {(report.monkeypatchScreen.findings || []).slice(0, 5).map((f, i) => (
+                <p key={i} className="m-0 font-mono text-[11px] opacity-90">{f.symbol} ({f.file}:{f.line})</p>
+              ))}
+              {report.monkeypatchScreen.statementNames?.length > 0 && (
+                <p className="m-0 text-[11px]">Statements: {report.monkeypatchScreen.statementNames.join(', ')}</p>
+              )}
+            </div>
+          )}
           <p className="text-[10px] italic text-gray-500">
-            Static heuristics and lint cannot prove a game works in a browser.
+            {pluginMode
+              ? 'Static heuristics cannot prove a game works in a browser; the lane build and verifier determine playability.'
+              : 'Static heuristics and lint cannot prove a game works in a browser.'}
           </p>
         </div>
       )}
@@ -142,7 +182,8 @@ export default function WebPreflight({ gameId }) {
         </div>
       )}
 
-      <div className="mt-3 border-t border-white/10 pt-3">
+      {!pluginMode && (
+      <div className="mt-3 border-t border-white/10 pt-3" data-testid="target-sdk-lint-section">
         <div className="flex items-center justify-between gap-3">
           <h4 className="text-xs font-medium text-gray-200">Target-SDK lint</h4>
           <span className={`text-[11px] font-medium ${lintStatus.colorClass}`}>{lintStatus.label}</span>
@@ -209,6 +250,7 @@ export default function WebPreflight({ gameId }) {
           </button>
         )}
       </div>
+      )}
     </section>
   );
 }

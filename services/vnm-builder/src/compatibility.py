@@ -53,8 +53,8 @@ def create_uncompressed_overlay(game_path: str, overlay_path: str) -> None:
             (destination / name).symlink_to(Path(root) / name)
 
 
-def prepare_build_overlay(overlay_path: str, legacy_image_lookup: bool) -> None:
-    """Keep compiler outputs/settings local and optionally install the shim."""
+def detach_overlay_script_links(overlay_path: str) -> None:
+    """Keep compiler outputs/settings local by detaching script symlinks in place."""
     overlay = Path(overlay_path)
     # The SDK can recompile scripts. Do not let its writes follow links back
     # into the imported game, with or without asset compression enabled.
@@ -68,6 +68,12 @@ def prepare_build_overlay(overlay_path: str, legacy_image_lookup: bool) -> None:
                 source = path.resolve()
                 path.unlink()
                 shutil.copy2(source, path)
+
+
+def prepare_build_overlay(overlay_path: str, legacy_image_lookup: bool) -> None:
+    """Detach compiler-writable links and optionally install the legacy shim."""
+    overlay = Path(overlay_path)
+    detach_overlay_script_links(overlay_path)
     if legacy_image_lookup:
         shim = overlay / "game" / _SHIM_NAME
         if shim.exists() or shim.with_suffix(".rpyc").exists():
@@ -178,9 +184,24 @@ init python:
             return original_get_web_destination(project_arg)
 
         globals()["get_web_destination"] = vnm_get_web_destination
+        # Python 2 zipfile defaults allowZip64=False; legacy build_web zips the
+        # whole web folder into destination + '.zip' (which the builder deletes),
+        # failing with LargeZipFile once central directory offsets exceed 2-4 GB.
+        import zipfile as _vnm_zipfile
+        _vnm_orig_zipfile_cls = _vnm_zipfile.ZipFile
+
+        class _VnmZip64ZipFile(_vnm_orig_zipfile_cls):
+            def __init__(self, file, mode="r", compression=_vnm_zipfile.ZIP_STORED,
+                         allowZip64=True, *args, **kwargs):
+                _vnm_orig_zipfile_cls.__init__(
+                    self, file, mode=mode, compression=compression,
+                    allowZip64=True, *args, **kwargs)
+
+        _vnm_zipfile.ZipFile = _VnmZip64ZipFile
         try:
             build_web(p=p, gui=False)
         finally:
+            _vnm_zipfile.ZipFile = _vnm_orig_zipfile_cls
             globals()["get_web_destination"] = original_get_web_destination
         return False
 

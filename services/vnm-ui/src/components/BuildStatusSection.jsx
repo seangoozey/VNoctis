@@ -3,7 +3,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import api from '../hooks/useApi';
 import { getBuildStatusBadge } from '../lib/utils';
 import { hasPresentWebArtifact } from '../lib/launchMode';
-import { collectWebBuilds } from '../lib/webBuilds';
+import { collectWebBuilds, buildStateBadge, playwrightStateBadge, candidateActionState, formatPatchSummary, evidenceScreenshotNames } from '../lib/webBuilds';
+import { laneBadgeInfo, monkeypatchBlocksAuto } from '../lib/lanes';
 
 function formatDateTime(value) {
   if (!value) return '—';
@@ -79,34 +80,182 @@ function ReasonConfirmDialog({ title, message, reason, onReasonChange, confirmLa
   );
 }
 
-function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', onSaved }) {
+function PluginSummaryBlock({ plugins, patches }) {
+  const list = Array.isArray(plugins) ? plugins : [];
+  if (list.length === 0 && !patches) return null;
+  const patchInfo = formatPatchSummary(patches);
+  const applied = list.filter(p => p?.status === 'applied');
+  const other = list.filter(p => p && p.status !== 'applied');
+  return (
+    <div className="w-full text-[11px] text-gray-600 dark:text-gray-300 space-y-1" data-testid="plugin-summary-block">
+      <p className="m-0" data-testid="build-patched-line" data-patched={patchInfo.state}>
+        <span className={`font-medium ${patchInfo.state === 'patched' ? 'text-emerald-700 dark:text-emerald-300' : 'text-gray-700 dark:text-gray-200'}`}>
+          Game patches:
+        </span>{' '}
+        <span className={patchInfo.state === 'unknown' ? 'text-gray-400 dark:text-gray-500' : ''}>{patchInfo.text}</span>
+      </p>
+      {list.length > 0 && (
+      <p className="m-0">
+        <span className="font-medium text-gray-700 dark:text-gray-200">Plugins applied ({applied.length}):</span>{' '}
+        <span className="font-mono break-words">{applied.map(p => p.id).join(', ') || 'none'}</span>
+      </p>
+      )}
+      {other.length > 0 && (
+        <details className="text-gray-500 dark:text-gray-400">
+          <summary className="cursor-pointer select-none inline">Skipped / not run ({other.length})</summary>
+          <ul className="m-0 mt-1 pl-4 space-y-0.5 list-disc font-mono">
+            {other.map(p => <li key={p.id}>{p.id}{p.reason ? ` (${p.reason})` : ` [${p.status}]`}</li>)}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function VerificationDetailsBlock({ b, onEvidence, testIdPrefix }) {
+  const pw = b?.playwrightSummary || null;
+  if (!pw) return null;
+  return (
+    <details className="mt-1 w-full rounded-md border border-gray-200 dark:border-gray-700 bg-white/60 dark:bg-gray-900/50 px-2.5 py-1.5 text-[11px]" data-testid={`${testIdPrefix}-verification-details`}>
+      <summary className="cursor-pointer text-gray-600 dark:text-gray-300 select-none">
+        Verification details{pw.metrics?.bootMs != null ? ` · boot ${(pw.metrics.bootMs / 1000).toFixed(1)}s` : ''}{pw.durationMs != null ? ` · took ${Math.round(pw.durationMs / 1000)}s` : ''}
+      </summary>
+      <div className="mt-1.5 space-y-1 text-gray-600 dark:text-gray-300">
+        <p className="m-0">Checks: {Object.entries(pw.checks || {}).map(([k, val]) => `${k}=${val}`).join(', ') || '—'}</p>
+        <p className="m-0">Renderer: {pw.metrics?.renderer || '—'} (config.gl2={String(pw.metrics?.configGl2 ?? '—')}, WebGL2={pw.metrics?.webgl2Available == null ? '—' : pw.metrics.webgl2Available ? 'yes' : 'no'}) · save roundtrip: {pw.metrics?.localSaveRoundtrip === true ? 'passed' : pw.metrics?.localSaveRoundtrip === false ? 'failed' : 'not run'}</p>
+        {pw.metrics?.runtimeExceptionSummary && <p className="m-0 text-red-600 dark:text-red-300 break-words">Exception screen: {pw.metrics.runtimeExceptionSummary}</p>}
+        {pw.metrics?.videoDimensions && <p className="m-0">Video probe: {pw.metrics.videoDimensions[0]}×{pw.metrics.videoDimensions[1]} · advanced {(pw.metrics.videoCurrentTimeDelta || 0).toFixed(2)}s{pw.metrics.probeVideo ? ` (${pw.metrics.probeVideo})` : ''}</p>}
+        {pw.metrics?.movieSkipReason && <p className="m-0">Movie probe skipped: {pw.metrics.movieSkipReason}</p>}
+        {pw.fatalError && <p className="m-0 text-red-600 dark:text-red-300 break-words">{pw.fatalError}</p>}
+        {(pw.consoleErrors || []).slice(0, 4).map((ce, idx) => <p key={idx} className="m-0 font-mono text-[10px] text-amber-700 dark:text-amber-300 break-words">{String(ce).slice(0, 240)}</p>)}
+        <div>
+          <button type="button" onClick={onEvidence} data-testid={`${testIdPrefix}-evidence-button`} className="mt-1 px-2 py-1 rounded bg-indigo-600/15 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-600/25 font-medium">
+            View evidence report &amp; screenshots
+          </button>
+        </div>
+      </div>
+    </details>
+  );
+}
+
+async function fetchEvidenceImageObjectUrl(evidencePath, name, signal) {
+  const headers = {};
+  const token = localStorage.getItem('vnm-token');
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const imgRes = await fetch(`/api/v1${evidencePath}/${encodeURIComponent(name)}`, { headers, signal });
+  if (!imgRes.ok) return null;
+  const blob = await imgRes.blob();
+  return URL.createObjectURL(blob);
+}
+
+function CandidateEvidenceModal({ gameId, candidate, onClose }) {
+  const [report, setReport] = useState(null);
+  const [reportError, setReportError] = useState(null);
+  const [images, setImages] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    const objectUrls = [];
+    const controller = new AbortController();
+    const evidenceOwnerId = candidate.evidenceCandidateId || candidate.candidateId;
+    const evidencePath = `/library/${gameId}/candidates/${evidenceOwnerId}/evidence`;
+    (async () => {
+      let reportData = null;
+      try {
+        reportData = await api.get(evidencePath, { signal: controller.signal });
+        if (!cancelled) setReport(reportData);
+      } catch (err) {
+        if (!cancelled && err?.name !== 'AbortError') setReportError(err?.message || 'Could not load evidence report.');
+      }
+      const screenshotList = evidenceScreenshotNames(reportData, candidate.playwrightSummary);
+      for (const shotName of screenshotList) {
+        try {
+          const imgUrl = await fetchEvidenceImageObjectUrl(evidencePath, shotName, controller.signal);
+          if (imgUrl) {
+            objectUrls.push(imgUrl);
+            if (!cancelled) setImages(prev => [...prev, { name: shotName, url: imgUrl }]);
+          }
+        } catch { /* skip individual screenshot */ }
+      }
+      if (!cancelled) setLoading(false);
+    })();
+    return () => { cancelled = true; controller.abort(); objectUrls.forEach(u => URL.revokeObjectURL(u)); };
+  }, [gameId, candidate.candidateId, candidate.evidenceCandidateId]);
+
+  return (
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
+      <div role="dialog" aria-modal="true" aria-label="Verification evidence" className="bg-gray-900 text-white rounded-xl border border-white/15 shadow-2xl w-full max-w-3xl max-h-[85vh] overflow-y-auto p-5 space-y-3" data-testid="candidate-evidence-modal">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-base font-semibold m-0">Verification evidence — {candidate.label || candidate.sdkLabel}</h3>
+          <button type="button" onClick={onClose} className="px-2.5 py-1 text-xs rounded bg-white/10 hover:bg-white/20">Close</button>
+        </div>
+        {loading && <p className="text-xs text-gray-400 m-0">Loading evidence…</p>}
+        {!loading && !report && reportError && <p className="text-xs text-amber-300 m-0" data-testid="candidate-evidence-report-error">{reportError}</p>}
+        {!loading && !report && !reportError && <p className="text-xs text-gray-400 m-0">No evidence report loaded for this candidate.</p>}
+        {report && (
+          <pre className="m-0 text-[11px] font-mono bg-black/40 rounded p-3 overflow-x-auto max-h-56">{JSON.stringify({ status: report.status, checks: report.checks, metrics: report.metrics, fatalError: report.fatalError, consoleErrors: (report.consoleErrors || []).slice(0, 8), httpFailures: (report.httpFailures || []).slice(0, 8) }, null, 2)}</pre>
+        )}
+        {images.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {images.map(img => (
+              <div key={img.name} className="space-y-1">
+                <p className="m-0 text-[11px] text-gray-400">{img.name}</p>
+                <img src={img.url} alt={`Verification screenshot ${img.name}`} className="w-full rounded border border-white/10" />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', onSaved, registerSaver }) {
   const [open, setOpen] = useState(false);
   const [labelDraft, setLabelDraft] = useState(label || '');
   const [notesDraft, setNotesDraft] = useState(notes || '');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  const dirtyRef = useRef(false);
+  const flushRef = useRef(null);
 
   const toggle = () => {
+    dirtyRef.current = false;
     setLabelDraft(label || '');
     setNotesDraft(notes || '');
     setErr('');
     setOpen(v => !v);
   };
 
-  const save = async () => {
-    if (busy) return;
+  const doSave = async () => {
+    if (busy) return false;
     setBusy(true);
     setErr('');
     try {
       await api.patch(`/library/${gameId}/build-meta`, { candidateId, label: labelDraft.trim() || null, notes: notesDraft.trim() || null });
+      dirtyRef.current = false;
       setOpen(false);
       await onSaved?.();
+      return true;
     } catch (e) {
       setErr(e.message || 'Could not save label or notes.');
+      return false;
     } finally {
       setBusy(false);
     }
   };
+
+  flushRef.current = () => (!open || !dirtyRef.current ? Promise.resolve(true) : doSave());
+
+  useEffect(() => {
+    if (typeof registerSaver !== 'function' || !candidateId) return undefined;
+    const flush = () => flushRef.current?.() ?? Promise.resolve(true);
+    registerSaver(candidateId, flush);
+    return () => registerSaver(candidateId, null);
+  }, [registerSaver, candidateId]);
+
+  const save = async () => { await doSave(); };
 
   const preview = label
     ? `🏷 ${label}${notes ? ` · ${notes.slice(0, 90)}${notes.length > 90 ? '…' : ''}` : ''}`
@@ -124,7 +273,7 @@ function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', o
             type="text"
             value={labelDraft}
             maxLength={120}
-            onChange={(e) => setLabelDraft(e.target.value)}
+            onChange={(e) => { dirtyRef.current = true; setLabelDraft(e.target.value); }}
             placeholder="Build label (e.g. 7.4.11 baseline, no patches)"
             data-testid="build-meta-label-input"
             className="w-full px-2 py-1 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-white placeholder-gray-400"
@@ -133,14 +282,14 @@ function BuildMetaEditor({ gameId, candidateId = null, label = '', notes = '', o
             rows={2}
             value={notesDraft}
             maxLength={4000}
-            onChange={(e) => setNotesDraft(e.target.value)}
+            onChange={(e) => { dirtyRef.current = true; setNotesDraft(e.target.value); }}
             placeholder="Notes, limitations, why it failed or what was tried… (kept even after build files are removed)"
             data-testid="build-meta-notes-input"
             className="w-full px-2 py-1 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-white placeholder-gray-400"
           />
           <div className="flex items-center justify-end gap-2">
             {err && <span className="mr-auto text-[11px] text-red-500">{err}</span>}
-            <button type="button" onClick={() => setOpen(false)} disabled={busy} className="px-2 py-1 text-[11px] text-gray-500 hover:text-gray-800 dark:hover:text-gray-200">Cancel</button>
+            <button type="button" onClick={() => { dirtyRef.current = false; setOpen(false); }} disabled={busy} className="px-2 py-1 text-[11px] text-gray-500 hover:text-gray-800 dark:hover:text-gray-200">Cancel</button>
             <button type="button" onClick={save} disabled={busy} data-testid="build-meta-save" className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium disabled:opacity-50">
               {busy ? 'Saving…' : 'Save'}
             </button>
@@ -175,7 +324,23 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
   const [actionError, setActionError] = useState('');
   const [zipBusy, setZipBusy] = useState(false);
   const [zipError, setZipError] = useState('');
+  const [evidenceTarget, setEvidenceTarget] = useState(null);
+  const candidateSaversRef = useRef(new Map());
+  const registerCandidateSaver = useCallback((cid, fn) => {
+    if (!cid) return;
+    if (fn) candidateSaversRef.current.set(cid, fn);
+    else candidateSaversRef.current.delete(cid);
+  }, []);
   const zipInputRef = useRef(null);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const hasActiveCandidateWork = (game?.candidates || []).some(c =>
+    ['queued', 'building'].includes(c.buildStatus) || ['running', 'queued'].includes(c.playwrightStatus));
+  useEffect(() => {
+    if (!hasActiveCandidateWork) return undefined;
+    const timer = setTimeout(() => { onRefreshRef.current?.(); }, 5000);
+    return () => clearTimeout(timer);
+  }, [hasActiveCandidateWork, game?.candidates]);
 
   const loadSize = useCallback(async () => {
     if (!game?.id) return;
@@ -233,6 +398,16 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
     }
   };
 
+  const handleVerifyCandidate = async (candidateId) => {
+    try {
+      setActionError('');
+      await api.post(`/library/${game.id}/candidates/${candidateId}/verify`);
+      await onRefresh?.();
+    } catch (err) {
+      setActionError(err.message || 'Could not start verification.');
+    }
+  };
+
   const handleVerdictChange = async (candidateId, verdict) => {
     try {
       await api.post(`/library/${game.id}/candidates/${candidateId}/verdict`, { verdict });
@@ -262,6 +437,8 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
 
   const builds = collectWebBuilds(game);
   const otherBuilds = builds.filter(b => !b.isActive);
+  const mpScreen = game?.monkeypatchScreen || null;
+  const mpBlocked = monkeypatchBlocksAuto(mpScreen);
   const patchChanged = Number(game?.builtPatchRevision || 0) !== Number(game?.patchRevision || 0) && artifactPresent;
 
   return (
@@ -303,6 +480,33 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
         </div>
       </div>
 
+      {mpScreen && (mpBlocked || mpScreen.level === 'review') && (
+        <div className={`mb-3 rounded-lg border px-3 py-2 text-xs space-y-1.5 ${mpBlocked ? 'border-amber-500/35 bg-amber-500/10' : 'border-indigo-500/25 bg-indigo-500/5'}`} data-testid="monkeypatch-screen-banner">
+          <div className="flex flex-wrap items-center gap-2">
+            {mpScreen.nativeOnly && <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-600 text-white" data-testid="monkeypatch-native-badge">Native-only indicators detected (native plugins / OS APIs)</span>}
+            {mpScreen.highRisk && <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-red-600 text-white" data-testid="monkeypatch-highrisk-badge">Engine monkeypatch detected</span>}
+            {!mpBlocked && mpScreen.level === 'review' && <span className="text-indigo-700 dark:text-indigo-300 text-[11px] font-medium">Static review notes: custom statement / displayable hooks</span>}
+          </div>
+          {mpBlocked ? (
+            <p className="m-0 text-[11px] text-amber-800 dark:text-amber-200">
+              Static screening blocks auto-promotion to Web. Build candidates to test on a lane, inspect Playwright evidence, then promote manually if compatible. Screening flags risk patterns, not proof of incompatibility.
+            </p>
+          ) : (
+            <p className="m-0 text-[11px] text-gray-600 dark:text-gray-300">Review-level hooks (such as custom Ren'Py statements) are allowed to auto-promote when Playwright verification passes.</p>
+          )}
+          {mpScreen.statementNames?.length > 0 && (
+            <p className="m-0 text-[11px] text-gray-600 dark:text-gray-300">Custom statements: <span className="font-mono">{mpScreen.statementNames.join(', ')}</span></p>
+          )}
+          {mpBlocked && mpScreen.topFindings?.length > 0 && (
+            <ul className="m-0 p-0 list-none space-y-0.5 text-[11px] font-mono text-gray-700 dark:text-gray-300" data-testid="monkeypatch-findings-list">
+              {mpScreen.topFindings.slice(0, 5).map((f, i) => (
+                <li key={i}>{f.ruleId}: {f.symbol} ({f.file}:{f.line})</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {/* Active build card */}
       <div
         className={`rounded-lg border p-3.5 ${artifactPresent ? 'border-blue-500/40 bg-blue-500/5' : 'border-gray-200 dark:border-gray-700 bg-gray-50/60 dark:bg-gray-800/30'}`}
@@ -313,9 +517,14 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-gray-900 dark:text-white">
                 {artifactPresent
-                  ? (game?.buildSource === 'prebuilt-zip' ? 'Prebuilt web ZIP (SDK not recorded)' : `Built with SDK ${game.builtSdkTarget || 'unknown'}`)
+                  ? (game?.buildSource === 'prebuilt-zip' ? 'Prebuilt web ZIP (SDK not recorded)' : `Built with SDK ${game.activeWebHostSdkVersion || game.builtSdkTarget || 'unknown'}`)
                   : 'No active web build on disk'}
               </span>
+              {artifactPresent && game?.activeWebPlaywrightStatus && game.activeWebPlaywrightStatus !== 'not-run' && (
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${playwrightStateBadge(game.activeWebPlaywrightStatus).className}`} data-testid="active-playwright-badge" data-status={game.activeWebPlaywrightStatus}>
+                  {playwrightStateBadge(game.activeWebPlaywrightStatus).label}
+                </span>
+              )}
               <span
                 className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${artifactPresent ? 'bg-blue-600 text-white' : 'bg-gray-500 text-white'}`}
                 data-testid="active-web-artifact-state"
@@ -323,6 +532,11 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               >
                 {artifactPresent ? 'Active for Web play' : (ARTIFACT_STATE_LABELS[artifactState] || 'No active web build')}
               </span>
+              {game?.activeWebLane && (
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneBadgeInfo(game.activeWebLane).className}`} data-testid="active-web-lane-badge">
+                  {laneBadgeInfo(game.activeWebLane).label}
+                </span>
+              )}
             </div>
             {artifactPresent ? (
               <p className="m-0 text-xs text-gray-600 dark:text-gray-300">
@@ -339,7 +553,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               </p>
             )}
             {artifactPresent && (
-              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">{compressionText}</p>
+              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                {compressionText}{game.activeWebOfflineSupported === false ? ' · Online-only build (offline caching disabled)' : ''}
+              </p>
             )}
             <BuildMetaEditor
               gameId={game.id}
@@ -396,6 +612,28 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             {' · duration '}{formatDuration(activeJob.startedAt, activeJob.completedAt)}
           </p>
         )}
+        {artifactPresent && (game?.activeWebPlaywrightSummary || game?.activeWebPluginSummary || game?.activeWebPatches) && (
+          <div className="mt-2 w-full space-y-1.5">
+            <PluginSummaryBlock plugins={game.activeWebPluginSummary} patches={game.activeWebPatches} />
+            {(game.activeWebNormalizerSummary?.totalRewrites != null || game.activeWebVideoExternalizedCount != null) && (
+              <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400" data-testid="active-normalizer-video-summary">
+                {game.activeWebNormalizerSummary?.totalRewrites != null ? `Normalizer: ${game.activeWebNormalizerSummary.totalRewrites} rewrites` : ''}
+                {game.activeWebNormalizerSummary?.totalRewrites != null && game.activeWebVideoExternalizedCount != null ? ' · ' : ''}
+                {game.activeWebVideoExternalizedCount != null ? `${game.activeWebVideoExternalizedCount} externalized videos` : ''}
+              </p>
+            )}
+            <VerificationDetailsBlock
+              b={{ playwrightSummary: game.activeWebPlaywrightSummary }}
+              onEvidence={() => setEvidenceTarget({
+                evidenceCandidateId: game.activeWebEvidenceCandidateId,
+                playwrightSummary: game.activeWebPlaywrightSummary,
+                label: game.webBuildLabel || null,
+                sdkLabel: `SDK ${game.activeWebHostSdkVersion || game.builtSdkTarget || 'active'}`,
+              })}
+              testIdPrefix="active"
+            />
+          </div>
+        )}
         {artifactPresent && activeJob?.status === 'failed' && activeJob.error && (
           <div className="mt-2 rounded-md bg-red-500/10 border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto" data-testid="build-status-error">
             {String(activeJob.error).slice(0, 800)}
@@ -431,24 +669,51 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
           <ul className="space-y-3 m-0 p-0 list-none" data-testid="other-builds-list">
             {otherBuilds.map((b) => {
               const v = VERDICT_LABELS[b.verdict] || VERDICT_LABELS.untested;
+              const laneInfo = laneBadgeInfo(b.lane);
+              const buildBadge = buildStateBadge(b.buildStatus);
+              const pwBadge = playwrightStateBadge(b.playwrightStatus);
+              const state = candidateActionState(b);
               return (
                 <li
                   key={b.candidateId}
                   data-candidate-id={b.candidateId}
                   className="candidate-row rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-800/40 p-3.5 w-full"
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1">
+                  <div className="space-y-3 w-full">
+                    <div className="w-full space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-semibold text-gray-900 dark:text-white">Built with {b.sdkLabel}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${laneInfo.className}`} data-testid="candidate-lane-badge">{laneInfo.label}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${buildBadge.className}`}>{buildBadge.label}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${pwBadge.className}`} data-testid="candidate-playwright-badge" data-status={b.playwrightStatus}>{pwBadge.label}</span>
                         {b.label && <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium">{b.label}</span>}
                         <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${v.className}`}>{v.label}</span>
                       </div>
                       <p className="m-0 text-xs text-gray-600 dark:text-gray-300">
-                        Built {formatDateTime(b.builtAt)}
+                        Lane: {b.lane || 'auto / policy'}
+                        {b.sdkTarget && b.hostSdkVersion && b.sdkTarget !== b.hostSdkVersion ? ` · target release ${b.sdkTarget}` : ''}
+                        {b.builtAt ? ` · built ${formatDateTime(b.builtAt)}` : (b.createdAt ? ` · queued ${formatDateTime(b.createdAt)}` : '')}
                         {' · '}{formatBytes(b.sizeBytes)}
                         {b.patchRevision != null ? ` · patches rev ${b.patchRevision}` : ''}
                       </p>
+                      <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                        {b.normalizerSummary?.totalRewrites != null ? `Normalizer: ${b.normalizerSummary.totalRewrites} rewrites` : ''}
+                        {b.normalizerSummary?.totalRewrites != null && b.videoExternalizedCount != null ? ' · ' : ''}
+                        {b.videoExternalizedCount != null ? `${b.videoExternalizedCount} externalized videos` : ''}
+                        {b.offlineSupported === false ? ' · Online-only build (no offline cache)' : ''}
+                      </p>
+                      {b.saveDomain && (
+                        <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">
+                          Candidate saves isolated from production (domain <span className="font-mono">{b.saveDomain}</span>); saves do not carry over on promotion.
+                        </p>
+                      )}
+                      {b.buildStatus === 'failed' && (b.failureSummary?.primaryError || b.failureSummary?.stage) && (
+                        <div className="mt-1.5 rounded-md bg-red-500/10 border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300 font-mono whitespace-pre-wrap break-words max-h-24 overflow-y-auto" data-testid="candidate-failure-summary">
+                          {b.failureSummary.stage ? `[${b.failureSummary.stage}] ` : ''}{b.failureSummary.primaryError || ''}
+                        </div>
+                      )}
+                      <PluginSummaryBlock plugins={b.pluginSummary} patches={b.patches} />
+                      <VerificationDetailsBlock b={b} onEvidence={() => setEvidenceTarget(b)} testIdPrefix="candidate" />
                       <p className="m-0 text-[11px] font-mono text-gray-400 dark:text-gray-500 break-all">{b.webBuildPath}</p>
                       <BuildMetaEditor
                         gameId={game.id}
@@ -456,10 +721,11 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                         label={b.label || ''}
                         notes={b.notes || ''}
                         onSaved={onRefresh}
+                        registerSaver={registerCandidateSaver}
                       />
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-200/70 dark:border-gray-700/60">
                       <label className="flex items-center gap-1 text-[11px] text-gray-500 dark:text-gray-400 mr-1">
                         Verdict
                         <select
@@ -478,27 +744,49 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
                       )}
                       <button
                         type="button"
-                        onClick={() => { onClose?.(); navigate(`/play/${game.id}?candidate=${b.candidateId}`); }}
+                        disabled={!state.canTestPlay}
+                        onClick={() => { if (!state.canTestPlay) return; onClose?.(); navigate(`/play/${game.id}?candidate=${b.candidateId}`); }}
                         data-testid="candidate-test-play"
-                        title="Test in an isolated browser-local session. Saves made here do not carry over on promotion."
-                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white"
+                        title={state.canTestPlay ? 'Saves made here do not carry over on promotion. Test in an isolated candidate save sandbox.' : 'Test Play is available once candidate build files are staged.'}
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40 disabled:hover:bg-blue-600"
                       >
                         Test Play
                       </button>
                       <button
                         type="button"
-                        onClick={() => openDialog('promote', b)}
+                        disabled={!state.canVerify}
+                        onClick={() => handleVerifyCandidate(b.candidateId)}
+                        data-testid="candidate-verify"
+                        title="Run Playwright browser smoke verification on this candidate build"
+                        className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-purple-600/15 text-purple-700 dark:text-purple-200 hover:bg-purple-600/25 disabled:opacity-40"
+                      >
+                        {state.verifyRunning ? 'Verifying…' : 'Re-run verify'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!state.canPromote}
+                        onClick={async () => {
+                          // Flush any unsaved notes/label draft first so promoting never discards typed notes.
+                          const flush = candidateSaversRef.current.get(b.candidateId);
+                          if (flush) {
+                            const ok = await flush();
+                            if (!ok) return;
+                          }
+                          openDialog('promote', b);
+                        }}
                         data-testid="candidate-promote"
-                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white"
+                        title={state.canPromote ? (state.promoteNeedsWarning ? 'Promote manually despite unpassed verification' : 'Promote verified candidate to active Web play') : 'Promote is disabled until build succeeds and verification finishes.'}
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 disabled:hover:bg-emerald-600"
                       >
                         Use for Web play
                       </button>
                       <button
                         type="button"
+                        disabled={!state.canRemove}
                         onClick={() => openDialog('destroy-candidate', b)}
                         data-testid="candidate-delete"
-                        title="Deletes build files from disk. Label, verdict, notes, reason, and build log record are kept under Build history."
-                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20"
+                        title="Deletes build files and isolated candidate sandbox saves from disk. Label, verdict, notes, reason, and build log record are kept under Build history."
+                        className="px-3 py-1.5 rounded-md text-xs font-medium bg-red-600/10 text-red-700 dark:text-red-300 hover:bg-red-600/20 disabled:opacity-40"
                       >
                         Remove files
                       </button>
@@ -568,6 +856,50 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             </ul>
             </div>
           )}
+          {(game.promotedBuilds || []).length > 0 && (
+            <div>
+              <h5 className="m-0 mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">Promoted build records (notes &amp; evidence kept)</h5>
+              <ul className="space-y-2 m-0 p-0 list-none" data-testid="promoted-builds-list">
+                {game.promotedBuilds.map(r => (
+                  <li key={r.id} data-testid="promoted-build-item" className="rounded border border-emerald-500/25 bg-emerald-500/5 px-2.5 py-2 text-xs space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-gray-800 dark:text-gray-100">SDK {r.hostSdkVersion || r.sdkTarget || 'unknown'}</span>
+                        {r.label && <span className="text-indigo-600 dark:text-indigo-300 font-medium">[{r.label}]</span>}
+                        <span className="text-gray-500">promoted {formatDateTime(r.promotedAt || r.builtAt)}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(r.playwrightSummary || r.playwrightStatus) && (
+                          <button
+                            type="button"
+                            onClick={() => setEvidenceTarget({
+                              evidenceCandidateId: r.id,
+                              playwrightSummary: r.playwrightSummary,
+                              label: r.label || null,
+                              sdkLabel: `SDK ${r.hostSdkVersion || r.sdkTarget || 'active'}`,
+                            })}
+                            className="px-2 py-1 rounded bg-indigo-600/15 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-600/25 font-medium"
+                          >
+                            View evidence
+                          </button>
+                        )}
+                        {r.jobId && <Link to={`/build-log/${r.jobId}`} className="text-blue-600 dark:text-blue-400 hover:underline">View build log</Link>}
+                      </div>
+                    </div>
+                    {r.notes && <p className="m-0 text-xs text-gray-700 dark:text-gray-200 whitespace-pre-wrap break-words">{r.notes}</p>}
+                    <BuildMetaEditor
+                      gameId={game.id}
+                      candidateId={r.id}
+                      label={r.label || ''}
+                      notes={r.notes || ''}
+                      onSaved={onRefresh}
+                      registerSaver={registerCandidateSaver}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {(game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').length > 0 && (
             <ul className="space-y-1.5 m-0 p-0 list-none text-[11px] text-gray-600 dark:text-gray-300">
               {(game.artifactEvents || []).filter(e => e.action === 'removed' || e.action === 'abandoned').map(e => (
@@ -579,7 +911,7 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
               ))}
             </ul>
           )}
-          {!(game.failedBuilds?.length) && !(game.retiredBuilds?.length) && !(game.artifactEvents || []).some(e => e.action === 'removed' || e.action === 'abandoned') && (
+          {!(game.failedBuilds?.length) && !(game.retiredBuilds?.length) && !(game.promotedBuilds?.length) && !(game.artifactEvents || []).some(e => e.action === 'removed' || e.action === 'abandoned') && (
             <p className="m-0 text-[11px] text-gray-500 dark:text-gray-400">No failed or removed builds yet. Failed build logs and removed build records (labels, notes, verdicts, reasons) are kept here.</p>
           )}
         </div>
@@ -600,8 +932,8 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
             : dialog.kind === 'abandon'
               ? 'Removes the active web build files and records this web build as abandoned. Other retained builds are unaffected.'
               : dialog.kind === 'promote'
-                ? `Makes this build (${formatDateTime(dialog.build.builtAt)}) the active web build. The previous active build moves into this slot, so you can switch back at any time. Gallery launch mode is unchanged.`
-                : `Deletes this build's files from disk (${bLabel(dialog.build)}). Its label, SDK target, verdict, notes, removal reason, and build log link are kept under Build history.`}
+                ? `${mpBlocked ? '⚠ Static monkeypatch/native-only screening flagged this game — promote manually only after testing. ' : ''}${dialog.build.playwrightStatus !== 'passed' ? `⚠ Browser verification is ${dialog.build.playwrightStatus === 'failed' ? 'FAILED' : (dialog.build.playwrightStatus || 'not run').toUpperCase()} — promote anyway? ` : ''}Makes this build (${formatDateTime(dialog.build.builtAt)}) the active web build. The previous active build moves into this slot, so you can switch back at any time. Gallery launch mode is unchanged.`
+                : `Deletes this build's files and its isolated candidate sandbox saves from disk (${bLabel(dialog.build)}). Its label, SDK target, verdict, notes, removal reason, and build log link are kept under Build history.`}
           reason={reason}
           onReasonChange={dialog.kind === 'remove' || dialog.kind === 'abandon' || dialog.kind === 'destroy-candidate' ? setReason : undefined}
           confirmLabel={dialog.kind === 'remove' ? 'Remove files' : dialog.kind === 'abandon' ? 'Mark abandoned' : dialog.kind === 'promote' ? 'Use for Web play' : 'Remove files (keep record)'}
@@ -610,6 +942,9 @@ export default function BuildStatusSection({ game, compression, onClose, onRefre
           onConfirm={runDialogAction}
           onCancel={() => setDialog(null)}
         />
+      )}
+      {evidenceTarget && (
+        <CandidateEvidenceModal gameId={game.id} candidate={evidenceTarget} onClose={() => setEvidenceTarget(null)} />
       )}
     </section>
   );

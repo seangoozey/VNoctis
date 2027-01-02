@@ -1,7 +1,9 @@
 """Core Ren'Py web-build logic — SDK detection, subprocess execution, API callbacks."""
 
 import asyncio
+import json
 import os
+import re
 import shutil
 import signal
 import time
@@ -10,10 +12,12 @@ from pathlib import Path
 
 import httpx
 
+from functools import partial
+
 from compressor import create_compressed_overlay, cleanup_overlay
 from compatibility import (
-    needs_legacy_image_lookup, prepare_build_overlay, adapt_legacy_urlopen_imports,
-    supports_web_build_command, prepare_legacy_web_launcher,
+    needs_legacy_image_lookup, prepare_build_overlay, detach_overlay_script_links,
+    adapt_legacy_urlopen_imports, supports_web_build_command, prepare_legacy_web_launcher,
 )
 from save_metadata import prepare_save_metadata, read_save_metadata
 from patches import apply_patches
@@ -28,9 +32,37 @@ from sdk_manager import (
 from sdk_policy import resolve_sdk_target
 from startup import prepare_startup
 from startup_web import publish_startup_scheduler
+from script_normalizer import normalize_game_overlay, source_profile_for_engine
+from lanes import (
+    FALLBACK_PY3_HOST_RELEASE,
+    LANES,
+    assert_coherent_web_flags,
+    lane_host_release,
+    resolve_lane,
+    resolve_lane_and_host,
+)
 from logger import setup_logger
 
 logger = setup_logger("vnm-builder.builder")
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _overlay_error_excerpt(overlay_dir, limit: int = 1200) -> str:
+    """Extract concise Ren'Py errors.txt lines for candidate failure evidence."""
+    path = Path(overlay_dir) / "errors.txt"
+    try:
+        lines = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return ""
+    if not lines:
+        return ""
+    return " | ".join(lines[:12])[:limit]
 
 # Headless environment — suppress SDL display/audio initialisation
 _HEADLESS_ENV = {
@@ -290,6 +322,133 @@ class RenPyBuilder:
         patches: list | None = None,
         sdk_target: str | None = None,
         target_subdir: str | None = None,
+        lane: str | None = None,
+        plugin_overrides: dict | None = None,
+        candidate_id: str | None = None,
+        host_sdk_version: str | None = None,
+        allow_host_fallback: bool = False,
+    ):
+        """Public build entry point with bounded one-time py3 host fallback.
+
+        In Auto host mode (allow_host_fallback=True), if a py3-modern build on a
+        newer host fails web_build with a source SyntaxError and the game engine
+        is allowed on the legacy-compatible 8.5.2 host, retry once on 8.5.2 with
+        clean staging/overlay state. Explicit host overrides never auto-retry.
+        """
+        try:
+            return await self._build_game_once(
+                job_id=job_id, game_id=game_id, game_path=game_path, log_callback=log_callback,
+                compress_assets=compress_assets, force_recompress=force_recompress,
+                patches=patches, sdk_target=sdk_target, target_subdir=target_subdir,
+                lane=lane, plugin_overrides=plugin_overrides, candidate_id=candidate_id,
+                host_sdk_version=host_sdk_version, defer_failure_notify=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as first_exc:
+            if not self._can_auto_fallback_py3_host(
+                first_exc, game_path, lane, host_sdk_version, allow_host_fallback, job_id,
+            ):
+                failed_extra = getattr(first_exc, "vnm_failed_extra", None) or {}
+                await self._notify_api_status(
+                    job_id, "failed", error=str(first_exc),
+                    stage=getattr(first_exc, "vnm_failure_stage", None),
+                    extra=failed_extra or None,
+                )
+                raise
+
+            initial_host = host_sdk_version or lane_host_release("py3-modern")
+            log_file = self.logs_dir / f"{job_id}.log"
+            fallback_line = (
+                f"[vnm-builder] Host SDK {initial_host} failed script compilation with a Python SyntaxError; "
+                f"retrying once with legacy-compatible host SDK {FALLBACK_PY3_HOST_RELEASE} "
+                "(Auto host fallback — staging directory reset)."
+            )
+            try:
+                with open(log_file, "a", encoding="utf-8") as fh:
+                    fh.write(fallback_line + "\n")
+            except OSError:
+                pass
+            await log_callback(fallback_line)
+            logger.warning("Auto host fallback triggered for job=%s: %s -> %s (%s)", job_id, initial_host, FALLBACK_PY3_HOST_RELEASE, str(first_exc)[:200])
+            try:
+                return await self._build_game_once(
+                    job_id=job_id, game_id=game_id, game_path=game_path, log_callback=log_callback,
+                    compress_assets=compress_assets, force_recompress=force_recompress,
+                    patches=patches, sdk_target=sdk_target, target_subdir=target_subdir,
+                    lane=lane, plugin_overrides=plugin_overrides, candidate_id=candidate_id,
+                    host_sdk_version=FALLBACK_PY3_HOST_RELEASE, defer_failure_notify=False,
+                )
+            except Exception as second_exc:
+                with open(log_file, "a", encoding="utf-8") as fh:
+                    fh.write(f"[vnm-builder] Retry on host SDK {FALLBACK_PY3_HOST_RELEASE} also failed: {str(second_exc)[:300]}\n")
+                raise
+
+    def _can_auto_fallback_py3_host(
+        self,
+        exc: Exception,
+        game_path: str,
+        lane: str | None,
+        host_sdk_version: str | None,
+        allow_host_fallback: bool,
+        job_id: str,
+    ) -> bool:
+        """True only for eligible Auto py3-modern SyntaxError source-compile failures."""
+        try:
+            if not allow_host_fallback or not _env_flag("WEB_PLUGIN_REGISTRY"):
+                return False
+            game_version = detect_renpy_version(game_path)
+            from sdk_manager import release_version
+            initial_host = host_sdk_version or lane_host_release("py3-modern")
+            if release_version(initial_host) == FALLBACK_PY3_HOST_RELEASE:
+                return False
+            eff_lane = resolve_lane(lane, game_version, _env_flag("WEB_LANE_ROUTING"), True)
+            if eff_lane != "py3-modern":
+                return False
+            from rpyc_ast import game_engine_too_new_reason
+            if game_engine_too_new_reason(game_version, FALLBACK_PY3_HOST_RELEASE, "py3-modern"):
+                return False
+            # Fallback host must be cached (versioned cache dir or matching default SDK).
+            cached_fallback = self.sdk_manager.cached(FALLBACK_PY3_HOST_RELEASE)
+            default_root_match = (
+                release_version(getattr(self, "sdk_version", None)) == FALLBACK_PY3_HOST_RELEASE
+                and Path(getattr(self, "sdk_path", "")).is_dir()
+            )
+            if cached_fallback is None and not default_root_match:
+                return False
+            # Only retry source syntax failures from web_build (never SDK/download/network errors).
+            msg = str(exc)
+            if "web_build command failed" not in msg:
+                return False
+            syntax_pat = re.compile(r"SyntaxError|invalid syntax", re.IGNORECASE)
+            if syntax_pat.search(msg):
+                return True
+            log_file = self.logs_dir / f"{job_id}.log"
+            if log_file.is_file():
+                with open(log_file, "rb") as fh:
+                    fh.seek(max(0, log_file.stat().st_size - 65536))
+                    tail = fh.read().decode("utf-8", errors="replace")
+                return bool(syntax_pat.search(tail))
+            return False
+        except Exception:
+            return False
+
+    async def _build_game_once(
+        self,
+        job_id: str,
+        game_id: str,
+        game_path: str,
+        log_callback,
+        compress_assets: bool = True,
+        force_recompress: bool = False,
+        patches: list | None = None,
+        sdk_target: str | None = None,
+        target_subdir: str | None = None,
+        lane: str | None = None,
+        plugin_overrides: dict | None = None,
+        candidate_id: str | None = None,
+        host_sdk_version: str | None = None,
+        defer_failure_notify: bool = False,
     ):
         """Execute the Ren'Py web build for a game.
 
@@ -322,6 +481,17 @@ class RenPyBuilder:
         start_time = time.monotonic()
         sdk_path: Path | None = None
         sdk_acquired = False
+        plugin_mode = _env_flag("WEB_PLUGIN_REGISTRY")
+        lane_routing = _env_flag("WEB_LANE_ROUTING")
+        game_version = detect_renpy_version(game_path)
+        effective_lane = lane or "py3-modern"
+        source_profile = source_profile_for_engine(game_version)
+        normalizer_summary = None
+        plugin_summary_data = None
+        offline_supported = True
+        failure_stage: str | None = None
+        exit_code: int | None = None
+        callback_extra: dict = {}
 
         async def _log(line: str):
             """Write to log file and notify subscribers."""
@@ -337,10 +507,57 @@ class RenPyBuilder:
 
             # Notify API: building
             await self._notify_api_status(job_id, "building")
+            try:
+                assert_coherent_web_flags()
+            except ValueError as flag_exc:
+                failure_stage = "config-flags"
+                raise RuntimeError(str(flag_exc)) from flag_exc
+            host_source = None
+            try:
+                effective_lane = resolve_lane(lane, game_version, lane_routing, plugin_mode)
+                if plugin_mode:
+                    host_info = resolve_lane_and_host(
+                        lane, game_version,
+                        resolved_host=host_sdk_version,
+                        lane_routing_enabled=lane_routing,
+                        plugin_enabled=True,
+                    )
+                    host_release_pin = host_info["hostRelease"]
+                    host_source = host_info["source"]
+                else:
+                    host_release_pin = None
+            except ValueError:
+                failure_stage = "lane-routing"
+                raise
+            if effective_lane == "py2-pyapp" and not plugin_mode:
+                failure_stage = "lane-routing"
+                raise RuntimeError("py2-pyapp lane requires WEB_PLUGIN_REGISTRY=true")
+            lane_cfg = LANES[effective_lane]
+            offline_supported = lane_cfg.offline_supported
+            if plugin_mode and host_release_pin:
+                from rpyc_ast import game_engine_too_new_reason
+                engine_block_reason = game_engine_too_new_reason(game_version, host_release_pin, effective_lane)
+                if engine_block_reason:
+                    failure_stage = "host-sdk-guard"
+                    await _log(f"[vnm-builder] Build refused before SDK selection: {engine_block_reason}")
+                    raise RuntimeError(engine_block_reason)
 
-            # Select the SDK prepared by the API's dedicated SDK job.
+            # Select the SDK prepared by the API's dedicated SDK job. In plugin lane
+            # mode both lanes pin their lane host SDK (py2-pyapp -> 7.6.3, py3-modern ->
+            # 8.6.2 by default or PY3_MODERN_HOST_SDK); legacy mode keeps sdk_target.
             await self._notify_api_status(job_id, "building", stage="selecting-sdk")
-            sdk_path, sdk_version = await self._select_sdk(game_path, _log, sdk_target)
+            select_target = host_release_pin if plugin_mode else sdk_target
+            sdk_path, sdk_version = await self._select_sdk(game_path, _log, select_target)
+            if plugin_mode:
+                await _log(
+                    f"[vnm-builder] Web lane: {effective_lane} "
+                    f"(host SDK release {host_release_pin} [{host_source}], building with {sdk_version})"
+                )
+            if plugin_mode and effective_lane == "py2-pyapp":
+                if not (Path(sdk_path) / "web" / "index.js").is_file() or not (Path(sdk_path) / "web" / "index.wasm").is_file():
+                    raise RuntimeError(
+                        f"Pyapp web platform runtime is missing from SDK at {sdk_path}/web (index.js / index.wasm required)"
+                    )
             self.sdk_manager.acquire(sdk_path)
             sdk_acquired = True
             await _log(f"[vnm-builder] Build SDK version: {sdk_version}")
@@ -413,38 +630,114 @@ class RenPyBuilder:
             # Both compatibility and metadata hooks share the same disposable
             # overlay in every build mode; neither writes to imported sources.
             await owned_file_work(materialize_mutable_files, overlay_dir)
-            legacy_image_lookup = await owned_file_work(needs_legacy_image_lookup, game_path)
-            await owned_file_work(prepare_build_overlay, build_source, legacy_image_lookup)
-            if legacy_image_lookup:
-                await _log(
-                    "[vnm-builder] Compatibility: preserving native images/ asset lookup fallback"
-                )
+            if not plugin_mode:
+                legacy_image_lookup = await owned_file_work(needs_legacy_image_lookup, game_path)
+                await owned_file_work(prepare_build_overlay, build_source, legacy_image_lookup)
+                if legacy_image_lookup:
+                    await _log(
+                        "[vnm-builder] Compatibility: preserving native images/ asset lookup fallback"
+                    )
 
-            adapted_imports = await owned_file_work(adapt_legacy_urlopen_imports, build_source, sdk_version)
-            for script in adapted_imports:
-                await _log(
-                    f"[vnm-builder] Compatibility: {script}: urllib2.urlopen import "
-                    "-> urllib.request.urlopen (no network emulation)"
-                )
+                adapted_imports = await owned_file_work(adapt_legacy_urlopen_imports, build_source, sdk_version)
+                for script in adapted_imports:
+                    await _log(
+                        f"[vnm-builder] Compatibility: {script}: urllib2.urlopen import "
+                        "-> urllib.request.urlopen (no network emulation)"
+                    )
 
-            metadata_file = await owned_file_work(prepare_save_metadata, build_source)
-            lazy_saves = await owned_file_work(prepare_lazy_saves, build_source, sdk_path)
-            await _log('[vnm-builder] Lazy save adapter: ' + ('pinned SDK supported' if lazy_saves else 'complete hydration fallback'))
-            startup = await owned_file_work(prepare_startup, build_source, sdk_path)
-            env["VNM_SAVE_METADATA"] = str(metadata_file)
+                metadata_file = await owned_file_work(prepare_save_metadata, build_source)
+                lazy_saves = await owned_file_work(prepare_lazy_saves, build_source, sdk_path)
+                await _log('[vnm-builder] Lazy save adapter: ' + ('pinned SDK supported' if lazy_saves else 'complete hydration fallback'))
+                startup = await owned_file_work(prepare_startup, build_source, sdk_path)
+                env["VNM_SAVE_METADATA"] = str(metadata_file)
 
-            # ── Write progressive_download.txt for web build ──
-            prog_dl = Path(build_source) / "progressive_download.txt"
-            if prog_dl.exists():
-                await _log(
-                    "[vnm-builder] progressive_download.txt already exists "
-                    "— keeping existing rules"
-                )
+                # ── Write progressive_download.txt for web build ──
+                prog_dl = Path(build_source) / "progressive_download.txt"
+                if prog_dl.exists():
+                    await _log(
+                        "[vnm-builder] progressive_download.txt already exists "
+                        "— keeping existing rules"
+                    )
+                else:
+                    prog_dl.write_text(DEFAULT_PROGRESSIVE_RULES, encoding="utf-8")
+                    await _log(
+                        f"[vnm-builder] Wrote progressive_download.txt to {build_source}"
+                    )
             else:
-                prog_dl.write_text(DEFAULT_PROGRESSIVE_RULES, encoding="utf-8")
-                await _log(
-                    f"[vnm-builder] Wrote progressive_download.txt to {build_source}"
+                # ── Plugin pipeline (Stage 3 core + Stage 4 pre-build plugin plan) ──
+                from plugins import (
+                    discover_plugins, execute_phase, select_and_plan, plugin_summary,
+                    PluginCompatibilityError, PluginExecutionError,
                 )
+                await owned_file_work(detach_overlay_script_links, build_source)
+                norm_summary = await owned_file_work(partial(
+                    normalize_game_overlay, str(Path(build_source) / "game"),
+                    source_profile=source_profile,
+                ))
+                normalizer_summary = {k: v for k, v in norm_summary.items() if k != "files"}
+                if norm_summary.get("totalRewrites"):
+                    await _log(
+                        f"[vnm-builder] Pre-parse normalizer: {norm_summary['totalRewrites']} rewrites "
+                        f"across {norm_summary['filesRewritten']} scripts"
+                    )
+                try:
+                    manifests = discover_plugins()
+                    plan = select_and_plan(
+                        manifests,
+                        lane=effective_lane,
+                        host_version=sdk_version,
+                        host_release=release_version(sdk_version),
+                        host_sdk_path=sdk_path,
+                        overlay_dir=build_source,
+                        source_game_path=game_path,
+                        game_facts={"engineVersion": detect_renpy_version(game_path),
+                                    "gameId": game_id, "offlineSupported": offline_supported},
+                        source_profile=source_profile,
+                        enabled_overrides=plugin_overrides,
+                    )
+                    for line in plan.drain_logs():
+                        await _log(line)
+                    await owned_file_work(partial(
+                        execute_phase, plan, "overlay",
+                        overlay_dir=build_source, host_sdk_path=sdk_path,
+                        source_game_path=game_path,
+                        game_facts={"gameId": game_id, "offlineSupported": offline_supported},
+                        source_profile=source_profile,
+                    ))
+                    for line in plan.drain_logs():
+                        await _log(line)
+                except PluginCompatibilityError as exc:
+                    failure_stage = exc.failure_stage
+                    for line in plan.drain_logs():
+                        await _log(line)
+                    raise
+                except PluginExecutionError as exc:
+                    failure_stage = "plugin-apply"
+                    for line in plan.drain_logs():
+                        await _log(line)
+                    raise
+                metadata_file = Path(build_source) / "vnm-save-directory.json"
+                env["VNM_SAVE_METADATA"] = str(metadata_file)
+                callback_extra.update({
+                    "lane": effective_lane,
+                    "hostSdkVersion": sdk_version,
+                    "sourceProfile": source_profile,
+                    "normalizerSummary": normalizer_summary,
+                })
+
+            # Backstop .rpyc AST/protocol guard on the fully prepared overlay
+            # (unpacked .rpa, patches, and plugin outputs) before web_build runs.
+            if plugin_mode:
+                from rpyc_ast import assert_host_can_load_rpyc, scan_game_tree_rpyc
+                rpyc_guard_summary = await owned_file_work(
+                    scan_game_tree_rpyc, Path(build_source) / "game", sdk_version, effective_lane,
+                )
+                try:
+                    assert_host_can_load_rpyc(rpyc_guard_summary, game_version, sdk_version, effective_lane)
+                except RuntimeError as guard_exc:
+                    failure_stage = "host-sdk-guard"
+                    await _log(f"[vnm-builder] Build refused by .rpyc host guard before web_build: {guard_exc}")
+                    raise
 
             # ── web_build via launcher ───────────────────────
             await _log("[vnm-builder] Building web distribution via web_build...")
@@ -492,23 +785,47 @@ class RenPyBuilder:
 
             # ── Verify index.html exists in the output ───────
             if build_rc != 0:
-                raise RuntimeError(
-                    f"web_build command failed with exit code {build_rc}"
-                )
+                exit_code = build_rc
+                excerpt = _overlay_error_excerpt(build_source)
+                msg = f"web_build command failed with exit code {build_rc}"
+                if excerpt:
+                    msg = f"{msg}: {excerpt}"
+                raise RuntimeError(msg)
 
             index_file = output_dir / "index.html"
             if not index_file.is_file():
                 raise RuntimeError(
                     f"web_build completed but index.html not found in {output_dir}"
                 )
-            if lazy_saves:
-                publish_lazy_marker(index_file)
-            startup_scheduler = await owned_file_work(publish_startup_scheduler, output_dir) if startup else False
-            if startup and not startup_scheduler:
-                raise RuntimeError('Web runtime changed after startup adapter verification')
-            await _log('[vnm-builder] Responsive startup: ' + ('pinned runtime supported' if startup_scheduler else 'standard engine fallback'))
-            await _log('[vnm-builder] Preparing verified offline asset inventory...')
-            await owned_file_work(write_offline_manifest, output_dir)
+            if not plugin_mode:
+                if lazy_saves:
+                    publish_lazy_marker(index_file, engine=sdk_version)
+                startup_scheduler = await owned_file_work(publish_startup_scheduler, output_dir) if startup else False
+                if startup and not startup_scheduler:
+                    raise RuntimeError('Web runtime changed after startup adapter verification')
+                await _log('[vnm-builder] Responsive startup: ' + ('pinned runtime supported' if startup_scheduler else 'standard engine fallback'))
+                await _log('[vnm-builder] Preparing verified offline asset inventory...')
+                await owned_file_work(write_offline_manifest, output_dir)
+            else:
+                from plugins import execute_phase, plugin_summary, PluginExecutionError
+                try:
+                    await owned_file_work(partial(
+                        execute_phase, plan, "shell",
+                        overlay_dir=build_source, output_dir=output_dir,
+                        host_sdk_path=sdk_path, source_game_path=game_path,
+                        game_facts={"gameId": game_id, "offlineSupported": offline_supported},
+                        source_profile=source_profile,
+                    ))
+                    for line in plan.drain_logs():
+                        await _log(line)
+                except PluginExecutionError:
+                    failure_stage = "plugin-shell"
+                    for line in plan.drain_logs():
+                        await _log(line)
+                    raise
+                plugin_summary_data = plugin_summary(plan)
+                callback_extra["pluginSummary"] = plugin_summary_data
+                callback_extra["offlineSupported"] = offline_supported
             # ── Clean up redundant distributable ZIP ──────────
             # Ren'Py web_build creates a distributable .zip alongside
             # the extracted web root.  Only the extracted folder is
@@ -521,7 +838,20 @@ class RenPyBuilder:
             # ── Success ─────────────────────────────────────
             reusable = await owned_file_work(write_assets, output_dir, compress_stats)
             await _log(f'[vnm-builder] {reusable} optimized images indexed in the published build; no separate image cache retained.')
-            write_build_marker(output_dir, game_id, job_id, sdk_version, "builder")
+            from playwright_verifier import count_externalized_videos, concise_summary
+            video_externalized_count = count_externalized_videos(output_dir)
+            if candidate_id or plugin_mode:
+                callback_extra["videoExternalizedCount"] = video_externalized_count
+                callback_extra.setdefault("lane", effective_lane)
+                callback_extra.setdefault("hostSdkVersion", sdk_version)
+            write_build_marker(
+                output_dir, game_id, job_id, sdk_version, "builder",
+                extra=({"lane": effective_lane, "hostSdkVersion": sdk_version, "manifestVersion": 1,
+                        "pluginSummary": plugin_summary_data,
+                        "normalizerSummary": normalizer_summary,
+                        "videoExternalizedCount": video_externalized_count}
+                       if plugin_mode else None),
+            )
             self.publishing_jobs.add(job_id)
             await self._notify_api_status(job_id, "building", stage="publishing")
             publish_build(output_dir, target_dir, previous_dir, web_builds_root=self.web_builds_path)
@@ -533,18 +863,56 @@ class RenPyBuilder:
                 f"({elapsed:.1f}s)"
             )
             save_directory = read_save_metadata(metadata_file)
+
+            if candidate_id and _env_flag("WEB_PLAYWRIGHT_GATE"):
+                await self._notify_api_status(job_id, "building", stage="verifying", extra={"candidateId": candidate_id})
+                await _log(f"[vnm-builder] Running Playwright smoke verification (lane={effective_lane})…")
+                ev_dir = self.web_builds_path / ".vnm-evidence" / candidate_id
+                try:
+                    from playwright_verifier import run_web_build_verification
+                    pw_report = await asyncio.to_thread(
+                        run_web_build_verification,
+                        target_dir,
+                        ev_dir,
+                        lane=effective_lane,
+                        expect_video=True,
+                    )
+                    callback_extra["playwrightStatus"] = pw_report.get("status", "error")
+                    callback_extra["playwrightSummary"] = concise_summary(pw_report, f".vnm-evidence/{candidate_id}")
+                    boot_ms = ((pw_report.get("metrics") or {}).get("bootMs"))
+                    await _log(
+                        f"[vnm-builder] Playwright verification result: {pw_report.get('status')} "
+                        f"(boot {boot_ms} ms; checks {json.dumps(pw_report.get('checks') or {})})"
+                    )
+                except Exception as verify_exc:
+                    logger.exception("Playwright verifier crashed for candidate %s", candidate_id)
+                    callback_extra["playwrightStatus"] = "error"
+                    callback_extra["playwrightSummary"] = {
+                        "status": "error", "fatalError": str(verify_exc)[:400], "checks": {},
+                    }
+                    try:
+                        from playwright_verifier import write_crash_report
+                        write_crash_report(ev_dir, str(verify_exc), lane=effective_lane)
+                    except Exception:
+                        pass
+                    await _log(f"[vnm-builder] Playwright verifier error (candidate build retained): {verify_exc}")
+
             await self._notify_api_status(
                 job_id,
                 "done",
                 web_build_path=web_build_path,
                 save_directory=save_directory,
                 size_bytes=size_bytes,
+                extra=callback_extra or None,
             )
             logger.info(
                 "Build completed job=%s game=%s elapsed=%.1fs",
                 job_id, game_id, elapsed,
             )
-            return {"saveDirectory": save_directory, "webBuildPath": web_build_path, "sizeBytes": size_bytes}
+            return {
+                "saveDirectory": save_directory, "webBuildPath": web_build_path, "sizeBytes": size_bytes,
+                **(callback_extra if plugin_mode else {}),
+            }
 
         except asyncio.CancelledError:
             await _log("[vnm-builder] Build was cancelled")
@@ -571,7 +939,17 @@ class RenPyBuilder:
             logger.error(
                 "Build failed job=%s game=%s error=%s", job_id, game_id, error_msg
             )
-            await self._notify_api_status(job_id, "failed", error=error_msg)
+            failed_extra = dict(callback_extra)
+            if exit_code is not None:
+                failed_extra["exitCode"] = exit_code
+            exc.vnm_failure_stage = failure_stage
+            exc.vnm_exit_code = exit_code
+            exc.vnm_failed_extra = failed_extra
+            if defer_failure_notify:
+                raise
+            await self._notify_api_status(
+                job_id, "failed", error=error_msg, stage=failure_stage, extra=failed_extra or None,
+            )
             raise
 
         finally:
@@ -648,6 +1026,7 @@ class RenPyBuilder:
         save_directory: str | None = None,
         stage: str | None = None,
         size_bytes: int | None = None,
+        extra: dict | None = None,
     ):
         """POST a status update back to vnm-api's internal endpoint."""
         url = f"{self.api_url}/api/v1/internal/build/{job_id}/status"
@@ -662,6 +1041,8 @@ class RenPyBuilder:
             payload["saveDirectory"] = save_directory
             if size_bytes is not None:
                 payload["sizeBytes"] = size_bytes
+        if extra:
+            payload.update(extra)
 
         try:
             async with httpx.AsyncClient(timeout=10) as client:

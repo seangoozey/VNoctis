@@ -5,7 +5,7 @@ import ImportFileDropzone from './ImportFileDropzone';
 
 const secondary = 'px-4 py-2 text-sm font-medium rounded-lg bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
 const primary = 'px-4 py-2 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
-export default function PatchManagerModal({ gameId, title, onClose, onChanged, onBuild, hasBuild = false }) {
+export default function PatchManagerModal({ gameId, title, onClose, onChanged }) {
   const base = `/games/${gameId}/patches`;
   const [data, setData] = useState(null), [patches, setPatches] = useState([]);
   const [preview, setPreview] = useState(null), [busy, setBusy] = useState(''), [error, setError] = useState('');
@@ -29,11 +29,11 @@ export default function PatchManagerModal({ gameId, title, onClose, onChanged, o
   async function changed() { await reload(); await onChanged?.(); }
   return <ImportDialog title="Patches" subtitle={title} onClose={close} busy={Boolean(busy)} wide>
     <div className="px-6 py-5 space-y-5 text-sm text-gray-700 dark:text-gray-300">
-      <p>Patches are shared by all players. Changes apply on the next build; original game files stay untouched. Use patches intended for this game and version.</p>
+      <p>Patches are shared in the catalog, and original game files stay untouched. Changing patch settings never alters an existing build — Build Options controls whether a new build applies patches. Use patches intended for this game and version.</p>
       {error && <div role="alert" className="rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/40 p-3 text-red-700 dark:text-red-300">{error}</div>}
       {busy && <p role="status" className="text-emerald-700 dark:text-emerald-400">{busy}</p>}
       {data?.building && <p role="status" className="rounded-lg bg-amber-50 dark:bg-amber-950/40 p-3 text-amber-800 dark:text-amber-200">A build is queued or running. Patch changes are locked until it finishes. <button className="underline" disabled={Boolean(busy)} onClick={() => action('Refreshing…', reload)}>Refresh status</button></p>}
-      {data?.needsBuild && <p role="status" className="rounded-lg bg-amber-50 dark:bg-amber-950/40 p-3 text-amber-800 dark:text-amber-200">{hasBuild ? 'Rebuild needed. The current build uses an earlier patch configuration.' : 'Build needed. Installed patches will be included in the first build.'}</p>}
+      {data?.needsBuild && <p role="status" data-testid="patch-config-diff-note" className="rounded-lg bg-sky-50 dark:bg-sky-950/40 p-3 text-sky-800 dark:text-sky-200">Patch settings differ from the last build. You do not need to rebuild: start a new build whenever you want, with “Apply enabled patches to this build” checked or unchecked in Build Options.</p>}
       {!data && !error && <p role="status">Loading patches…</p>}
       {preview ? <section className="space-y-4" aria-label="Patch preview">
         <div><h3 className="font-semibold text-gray-900 dark:text-white break-all">{preview.name}</h3><p className="text-xs mt-1">Choose the folder whose contents belong inside this game’s <code>game/</code> directory.</p></div>
@@ -60,12 +60,12 @@ export default function PatchManagerModal({ gameId, title, onClose, onChanged, o
               <details className="text-xs"><summary className="cursor-pointer">Files</summary><ul className="mt-2 max-h-36 overflow-y-auto space-y-1">{patch.files.map(file => <li key={file} className="break-all">{file}</li>)}</ul></details>
             </div>;
           })}
-          {remove && <div className="rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/30 p-3 space-y-3"><p>Remove <strong>{remove.name}</strong> from future builds? Rebuild afterward to remove its effects. Existing saves may depend on this patch.</p><div className="flex gap-2"><button className={secondary} disabled={locked} onClick={() => setRemove(null)}>Keep patch</button><button className={secondary} disabled={locked} onClick={() => action('Removing patch…', async () => { await api.delete(`${base}/${remove.id}?revision=${data.revision}`); setRemove(null); await changed(); })}>Confirm removal</button></div></div>}
+          {remove && <div className="rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/30 p-3 space-y-3"><p>Remove <strong>{remove.name}</strong> from the patch list? Existing builds are unchanged; future builds with patches applied will no longer include it. Existing saves may depend on this patch.</p><div className="flex gap-2"><button className={secondary} disabled={locked} onClick={() => setRemove(null)}>Keep patch</button><button className={secondary} disabled={locked} onClick={() => action('Removing patch…', async () => { await api.delete(`${base}/${remove.id}?revision=${data.revision}`); setRemove(null); await changed(); })}>Confirm removal</button></div></div>}
           {dirty && <div className="space-y-3"><label className="flex items-start gap-3"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} className="mt-1 accent-emerald-600" /><span>Apply this order and enabled state. Later enabled patches take precedence.</span></label><div className="flex gap-2"><button className={secondary} disabled={locked} onClick={() => { setPatches(data.patches); setConfirmed(false); }}>Discard changes</button><button className={primary} disabled={locked || !confirmed} onClick={() => action('Saving patch configuration…', async () => { await api.put(base, { patches: patches.map(({ id, enabled }) => ({ id, enabled })), revision: data.revision, confirmed: true }); await changed(); })}>Save changes</button></div></div>}
         </section>
         <ImportFileDropzone accept=".rpy,.zip" label="Drop patch here or click to browse" hint="A .rpy script or .zip package · up to 256 MiB · preview before installation" onSelect={select} disabled={locked || !data || dirty || Boolean(remove)} />
       </>}
     </div>
-    <div className="flex flex-wrap justify-end gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-800"><button className={secondary} disabled={Boolean(busy)} onClick={close}>Close</button>{data?.needsBuild && !preview && !dirty && <button className={primary} disabled={locked} onClick={() => { onClose(); onBuild(); }}>{hasBuild ? 'Rebuild' : 'Build'}</button>}</div>
+    <div className="flex flex-wrap justify-end gap-3 px-6 py-4 border-t border-gray-200 dark:border-gray-800"><button className={secondary} disabled={Boolean(busy)} onClick={close}>Close</button></div>
   </ImportDialog>;
 }

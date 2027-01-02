@@ -25,14 +25,17 @@ async function newestMtime(dirPath, cutoff = 0) {
   for (const entry of entries) {
     const fullPath = join(dirPath, entry.name);
 
-    // Skip common non-source paths that Ren'Py generates
+    // Skip common non-source paths and runtime log files that Ren'Py generates
     if (
       entry.name === '__pycache__' ||
       entry.name === 'saves' ||
       entry.name === 'cache' ||
       entry.name === 'web-build' ||
       entry.name.endsWith('-dists') ||
-      entry.name === 'tmp'
+      entry.name === 'tmp' ||
+      entry.name === 'log.txt' ||
+      entry.name === 'traceback.txt' ||
+      entry.name === 'errors.txt'
     ) {
       continue;
     }

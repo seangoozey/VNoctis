@@ -12,11 +12,12 @@ const saveHash = copy => createHash('sha256').update(JSON.stringify((copy?.files
   .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))).digest('hex');
 
 // Model the IDBFS populate/flush boundary rather than Ren'Py save semantics.
-function browser(server, databases, { user = 'A', game = 'X', metadata = new Map(), choices = [], savedir, buildVersion = null, adapter = false } = {}) {
+function browser(server, databases, { user = 'A', game = 'X', metadata = new Map(), choices = [], savedir, buildVersion = null, adapter = false, saveDomain = null, pathname = '/web-builds/GameDir/index.html' } = {}) {
   server.receipts ||= new Map(); server.alternates ||= [];
   server.uploads ||= [];
   server.referenceVersions ||= new Map();
   const files = new Map(); const dirs = new Set([root]); const statuses = [], warnings = [], requestTimeouts = [];
+  const idbNames = [];
   const events = [];
   const backups = new Map();
   let interval, offline = false, encodings = 0;
@@ -53,10 +54,10 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
     }),
   };
   const context = {
-    location: { search: `?vnmGame=${game}&vnmUser=${user}&vnmBuild=${encodeURIComponent(buildVersion || '')}`, origin: 'https://vnm.test' },
+    location: { pathname, search: `?vnmGame=${game}&vnmUser=${user}&vnmBuild=${encodeURIComponent(buildVersion || '')}${saveDomain ? `&vnmSaveDomain=${encodeURIComponent(saveDomain)}` : ''}`, origin: 'https://vnm.test' },
     URLSearchParams, Uint8Array, AbortController, DOMException,
     ...(server.fileDownloads ? { crypto: webcrypto } : {}),
-    ...(adapter ? { __VNM_SAVE_ADAPTER__: { version: 1, engine: '8.5.2.26010301' } } : {}),
+    ...(adapter ? { __VNM_SAVE_ADAPTER__: { version: 1, engine: typeof adapter === 'string' ? adapter : '8.5.2.26010301' } } : {}),
     AbortSignal: { any: signals => AbortSignal.any(signals), timeout: ms => { requestTimeouts.push(ms); return AbortSignal.timeout(ms); } },
     console: { warn: (...args) => warnings.push(args) },
     setTimeout: (fn, ms, ...args) => server.pausePrefetch && ms === 1000 ? 0 : setTimeout(fn, ms, ...args), clearTimeout,
@@ -69,6 +70,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
     Module: { FS: fs },
     ...(savedir === undefined ? {} : { renpy_get: async expression => { assert.equal(expression, 'config.savedir'); return savedir; } }),
     IDBFS: { getDB: (name, callback) => {
+      idbNames.push(name);
       if (!databases.has(name)) databases.set(name, { files: new Map() });
       const db = databases.get(name);
       db.transaction = () => {
@@ -120,6 +122,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
       }); return req;
     } },
     fetch: async (url, options) => {
+      server.requestUrls ||= []; server.requestUrls.push(`${options.method} ${url}`);
       if (options.method === 'GET') server.downloadAttempts = (server.downloadAttempts || 0) + 1;
       if (offline) throw new Error('network down');
       const key = `${user}:${game}`;
@@ -164,7 +167,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
           acknowledgement: server.receipts.get(`${key}:${id}`)?.response || null }) };
       }
       const body = JSON.parse(options.body);
-      if (url.endsWith('/directory') && options.method === 'POST') {
+      if (url.split('?')[0].endsWith('/directory') && options.method === 'POST') {
         server.directoryRequests = (server.directoryRequests || 0) + 1;
         if (server.directoryStatus === 409) return { ok: false, status: 409, json: async () => ({ code: 'SAVE_BUILD_CHANGED' }) };
         server.directories ||= new Map(); server.directories.set(key, body.directory);
@@ -221,7 +224,7 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
   context.window = context;
   vm.createContext(context); vm.runInContext(source, context);
   return {
-    fs, statuses, events, metadata, namespace, backups, prompts, warnings, requestTimeouts,
+    fs, statuses, events, metadata, namespace, backups, prompts, warnings, requestTimeouts, idbNames,
     flushMetrics: () => ({ active: activeFlushes, max: maxFlushes, calls: nativeFlushCalls }),
     runtime: () => context.vnmSaves,
     menuExport: () => context.onSavegamesExport(),
@@ -243,6 +246,51 @@ function browser(server, databases, { user = 'A', game = 'X', metadata = new Map
   };
 }
 
+test('save domains isolate browser IDBFS and metadata namespaces and scope server requests', async () => {
+  const server = new Map();
+  const databases = new Map(), metadata = new Map();
+  const legacy = browser(server, databases, { metadata }); await legacy.start();
+  assert.ok(legacy.idbNames.includes('vnm-saves:A:X'), 'default domain keeps the legacy IDBFS name');
+  assert.ok(metadata.has('vnm-saves:A:X:meta'));
+  assert.ok(server.requestUrls.every(u => !u.includes('saveDomain=')), 'default domain never adds saveDomain query params');
+
+  const urlsBefore = server.requestUrls.length;
+  const py2 = browser(server, databases, { metadata, saveDomain: 'py2' }); await py2.start();
+  assert.ok(py2.idbNames.includes('vnm-saves:A:X:py2'), 'py2 domain uses its own IDBFS database');
+  assert.ok(py2.metadata.has('vnm-saves:A:X:py2:meta'));
+  const py2Urls = server.requestUrls.slice(urlsBefore);
+  assert.ok(py2Urls.length > 0 && py2Urls.every(u => u.includes('saveDomain=py2')), `every py2 request carries saveDomain=py2: ${py2Urls.join(', ')}`);
+
+  const candDomain = 'cand-0123456789ab';
+  const candBefore = server.requestUrls.length;
+  const cand = browser(server, databases, { metadata, saveDomain: candDomain }); await cand.start();
+  assert.ok(cand.idbNames.includes(`vnm-saves:A:X:${candDomain}`));
+  assert.ok(server.requestUrls.slice(candBefore).every(u => u.includes(`saveDomain=${candDomain}`)));
+
+  const badBefore = server.requestUrls.length;
+  const bad = browser(server, databases, { metadata, saveDomain: '../evil' }); await bad.start();
+  assert.ok(!bad.idbNames.some(n => n.includes('evil')), 'invalid domain never alters namespace');
+  assert.ok(server.requestUrls.slice(badBefore).every(u => !u.includes('saveDomain=')), 'invalid domain falls back to default requests');
+});
+
+test('candidate build URLs refuse save-sync unless given an explicit candidate sandbox domain', async () => {
+  const server = new Map();
+  const databases = new Map(), metadata = new Map();
+  for (const domain of [null, 'default', 'py2']) {
+    const beforeUrls = (server.requestUrls || []).length;
+    const page = browser(server, databases, { metadata, pathname: '/web-builds/.vnm-candidates/abc/uuid-1/index.html', saveDomain: domain });
+    assert.equal(page.runtime(), undefined, `domain ${domain} must not initialize on candidate path`);
+    await page.event('load').catch(() => {});
+    assert.equal((server.requestUrls || []).length, beforeUrls, 'refused candidate bridge issues zero save API calls');
+    assert.ok(!page.idbNames.some(n => n === 'vnm-saves:A:X'), 'never opens live default IDBFS namespace on candidate URL');
+  }
+  const ok = browser(server, databases, { metadata, pathname: '/web-builds/.vnm-candidates/abc/uuid-1/index.html', saveDomain: 'cand-0123456789ab' });
+  assert.ok(ok.runtime(), 'valid sandbox candidate domain initializes bridge runtime');
+  await ok.start();
+  assert.ok(ok.idbNames.includes('vnm-saves:A:X:cand-0123456789ab'));
+  assert.ok(!ok.idbNames.includes('vnm-saves:A:X'));
+});
+
 test('guarded lazy startup loads the newest slot and keeps remote slots visible and loadable after a save', async () => {
   const make = (slot, mtime) => ({ path: `game/${slot}-LT1.save`, mtime, data: Buffer.from(slot).toString('base64') });
   const server = new Map([['A:X', { revision: 1, snapshot: { version: 1, files: [make('1-1', 100), make('1-2', 200), make('auto-1', 300)] } }]]);
@@ -262,6 +310,21 @@ test('guarded lazy startup loads the newest slot and keeps remote slots visible 
   assert.equal(Buffer.from(page.fs.readFile(`${root}/game/1-2-LT1.save`)).toString(), '1-2');
   const reload = browser(server, databases, { metadata, adapter: true }); await reload.start();
   assert.equal(reload.runtime().active, true); assert.equal(server.alternates.length, 0);
+});
+
+test('lazy startup accepts supported 8.5.2 and 8.6.2 adapter engines and rejects unknown engines', async () => {
+  const make = (slot, mtime) => ({ path: `game/${slot}-LT1.save`, mtime, data: Buffer.from(slot).toString('base64') });
+  const makeServer = () => {
+    const s = new Map([['A:X', { revision: 1, snapshot: { version: 1, files: [make('1-1', 100)] } }]]);
+    s.fileDownloads = true; s.referenceUploads = true; s.pausePrefetch = true; s.directories = new Map([['A:X', 'game']]);
+    return s;
+  };
+  const p852 = browser(makeServer(), new Map(), { adapter: true }); await p852.start();
+  assert.equal(p852.runtime()?.active, true, '8.5.2.26010301 engine marker still activates lazy saves');
+  const p862 = browser(makeServer(), new Map(), { adapter: '8.6.2.26112614' }); await p862.start();
+  assert.equal(p862.runtime()?.active, true, '8.6.2.26112614 engine marker activates lazy saves');
+  const pUnknown = browser(makeServer(), new Map(), { adapter: '8.6.3.99999999' }); await pUnknown.start();
+  assert.notEqual(pUnknown.runtime()?.active, true, 'unverified adapter engine must not activate lazy saves');
 });
 
 test('remote-only rotation and offline recovery preserve the logical folder', async () => {

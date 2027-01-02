@@ -12,7 +12,13 @@
   } catch { return; }
   const root = '/home/web_user/.renpy';
   const maxSnapshotBytes = 128 * 1024 * 1024;
-  const namespace = `vnm-saves:${encodeURIComponent(userId)}:${encodeURIComponent(gameId)}`;
+  const baseNamespace = `vnm-saves:${encodeURIComponent(userId)}:${encodeURIComponent(gameId)}`;
+  const rawSaveDomain = params.get('vnmSaveDomain') || 'default';
+  const isCandidateBuildPath = String(location.pathname || '').includes('/.vnm-candidates/');
+  // Candidate URLs must never fall back to the live 'default' save domain (e.g. direct URL open).
+  if (isCandidateBuildPath && !/^cand-[0-9a-f]{12}$/.test(rawSaveDomain)) return;
+  const saveDomain = /^(?:default|py2|cand-[0-9a-f]{12})$/.test(rawSaveDomain) ? rawSaveDomain : 'default';
+  const namespace = saveDomain === 'default' ? baseNamespace : `${baseNamespace}:${encodeURIComponent(saveDomain)}`;
   const metaKey = `${namespace}:meta`;
   let meta;
   try { meta = JSON.parse(localStorage.getItem(metaKey)) || { revision: 0, dirty: false }; }
@@ -174,8 +180,10 @@
     if (localStorage.getItem('vnm-token') !== token) throw new Error('Account changed');
     const saveStage = method === 'GET' ? 'download' : 'upload';
     let response;
+    const urlQuery = saveDomain === 'default' ? query
+      : `${query}${query.includes('?') ? '&' : '?'}saveDomain=${encodeURIComponent(saveDomain)}`;
     try {
-      response = await fetch(`/api/v1/games/${encodeURIComponent(gameId)}/saves${query}`, {
+      response = await fetch(`/api/v1/games/${encodeURIComponent(gameId)}/saves${urlQuery}`, {
         method, cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000),
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         ...(encodedBody === undefined ? {} : { body: encodedBody }),
@@ -409,7 +417,7 @@
   }
   function canUseLazy(remote) {
     const directory = remote.saveDirectory;
-    return window.__VNM_SAVE_ADAPTER__?.version === 1 && window.__VNM_SAVE_ADAPTER__.engine === '8.5.2.26010301' &&
+    return window.__VNM_SAVE_ADAPTER__?.version === 1 && ['8.5.2.26010301', '8.6.2.26112614'].includes(window.__VNM_SAVE_ADAPTER__.engine) &&
       remote.referenceUploads && remote.previewDownloads && remote.fileDownloads &&
       remote.saveBuildVersion === (params.get('vnmBuild') || null) && typeof directory === 'string' && directory &&
       !/[\\:\x00-\x1f]/.test(directory) && directory.split('/').every(p => p && p !== '.' && p !== '..') && directory.split('/')[0] !== 'tokens';
@@ -1084,7 +1092,8 @@
         _vnm_contents = [(name, _vnm_zip.read(info)) for name, info in _vnm_members]
     # All paths, sizes and CRCs have been checked before the first destination write.
     import os as _vnm_os
-    _vnm_os.makedirs(renpy.config.savedir, exist_ok=True)
+    if not _vnm_os.path.isdir(renpy.config.savedir):
+        _vnm_os.makedirs(renpy.config.savedir)
     for _vnm_name, _vnm_data in _vnm_contents:
         with open(_vnm_os.path.join(renpy.config.savedir, _vnm_name), 'wb') as _vnm_out:
             _vnm_out.write(_vnm_data)

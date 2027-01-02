@@ -29,6 +29,30 @@ use the standard engine. If a verified runtime unexpectedly changes during its
 build, publication fails rather than combining incompatible pieces. The adapter
 runs only in the researched web engine; native project initialization is unchanged.
 
+### Plugin registry and staged shell phase
+
+When `WEB_PLUGIN_REGISTRY=true` (and `WEB_TEMPLATE_SHELL_HOOKS=true` for pristine
+SDK cache handling), the startup scheduler runs as the
+`modern_startup_scheduler` plugin on the `py3-modern` lane:
+
+- Its overlay script (`game/_vnm_startup.rpy`) is applied in the overlay plugin
+  phase; `screen.py`, `renpy.js`, and `renpy-pre.js` SHA-256 fingerprints are
+  verified **before** `web_build` runs. On non-matching hosts the plugin records
+  `skipped` (`host-fingerprint-mismatch`) without executing overlay or shell steps
+  instead of failing a post-build fingerprint check.
+- Its shell step rewrites only `renpy.js` and `renpy-pre.js` in staged output. The
+  base web page is supplied by the required `modern_shell` plugin
+  (`src/plugins/modern_shell/index_template.html`), which writes `index.html` and
+  `web-presplash.webp` into staged output for every SDK target path (eliminating
+  the default-vs-versioned SDK template split). Other shell plugins insert HTML
+  through named template marker slots (`VNM_SHELL_HEAD`, `VNM_SHELL_AFTER_PREJS`,
+  `VNM_SHELL_END`) rather than overwriting `index.html`.
+- With `WEB_TEMPLATE_SHELL_HOOKS=true`, `docker-entrypoint.sh` no longer copies
+  `index_mod.html` or `web-presplash.webp` into `/renpy-sdk/web`; it runs
+  `sdk_pristine.py restore` once to restore pristine upstream `index.html` from a
+  local backup or the official `-web.zip`. With the flag `false` (and on a v1.3.0
+  rollback), the entrypoint keeps its legacy copy behavior for parity.
+
 ## Validation
 
 RMTPCFC's 24,229-screen build was profiled in Chrome alongside a synthetic Ren'Py

@@ -1,0 +1,19 @@
+{
+  "id": "legacy_urlopen",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "title": "Legacy urllib2.urlopen import rewrite",
+  "phases": ["overlay"],
+  "supportedLanes": ["py3-modern"],
+  "defaultEnabled": true,
+  "required": false,
+  "requires": [],
+  "conflictsWith": [],
+  "priority": 20,
+  "initPriority": null,
+  "ownsOverlayFiles": [],
+  "ownsShellFiles": [],
+  "modifiesExistingScripts": true,
+  "runtimeMarkers": [],
+  "offlineImpact": "none"
+}

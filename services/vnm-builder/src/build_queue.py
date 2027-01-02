@@ -26,6 +26,11 @@ class QueuedJob:
     patches: list = field(default_factory=list)
     sdk_target: str | None = None
     target_subdir: str | None = None
+    lane: str | None = None
+    plugin_overrides: dict | None = None
+    candidate_id: str | None = None
+    host_sdk_version: str | None = None
+    allow_host_fallback: bool = False
 
 
 @dataclass
@@ -94,6 +99,11 @@ class BuildQueue:
                         record["compress_assets"], record.get("force_recompress", False),
                         record.get("patches", []), record.get("sdk_target"),
                         record.get("target_subdir"),
+                        lane=record.get("lane"),
+                        plugin_overrides=record.get("plugin_overrides"),
+                        candidate_id=record.get("candidate_id"),
+                        host_sdk_version=record.get("host_sdk_version"),
+                        allow_host_fallback=bool(record.get("allow_host_fallback", False)),
                     ))
             except Exception as error:
                 logger.error("Cannot recover queue record %s: %s", path, error)
@@ -116,23 +126,24 @@ class BuildQueue:
 
     # ── Public API ─────────────────────────────────────────
 
-    async def add(self, job_id: str, game_id: str, game_path: str, compress_assets: bool = True, force_recompress: bool = False, patches: list | None = None, sdk_target: str | None = None, target_subdir: str | None = None):
+    async def add(self, job_id: str, game_id: str, game_path: str, compress_assets: bool = True, force_recompress: bool = False, patches: list | None = None, sdk_target: str | None = None, target_subdir: str | None = None, lane: str | None = None, plugin_overrides: dict | None = None, candidate_id: str | None = None, host_sdk_version: str | None = None, allow_host_fallback: bool = False):
         """Enqueue a new build job."""
         from build_storage import resolve_target_dir
         patches = json.loads(json.dumps(patches or []))
+        plugin_overrides = json.loads(json.dumps(plugin_overrides)) if plugin_overrides else None
         resolve_target_dir(self.builder.web_builds_path, game_path, target_subdir)
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job_id):
             raise ValueError("Invalid build job ID")
-        identity = (game_id, game_path, compress_assets, force_recompress, patches or [], sdk_target, target_subdir)
+        identity = (game_id, game_path, compress_assets, force_recompress, patches or [], sdk_target, target_subdir, lane, plugin_overrides, candidate_id, host_sdk_version, bool(allow_host_fallback))
         if job_id in self._records:
             record = self._records[job_id]
-            previous = (record["game_id"], record["game_path"], record["compress_assets"], record.get("force_recompress", False), record.get("patches", []), record.get("sdk_target"), record.get("target_subdir"))
+            previous = (record["game_id"], record["game_path"], record["compress_assets"], record.get("force_recompress", False), record.get("patches", []), record.get("sdk_target"), record.get("target_subdir"), record.get("lane"), record.get("plugin_overrides"), record.get("candidate_id"), record.get("host_sdk_version"), bool(record.get("allow_host_fallback", False)))
             if previous != identity:
                 raise ValueError("Build job ID reused for different inputs")
             return
-        self._records[job_id] = {"job_id": job_id, "game_id": game_id, "game_path": game_path, "compress_assets": compress_assets, "force_recompress": force_recompress, "patches": patches or [], "sdk_target": sdk_target, "target_subdir": target_subdir}
+        self._records[job_id] = {"job_id": job_id, "game_id": game_id, "game_path": game_path, "compress_assets": compress_assets, "force_recompress": force_recompress, "patches": patches or [], "sdk_target": sdk_target, "target_subdir": target_subdir, "lane": lane, "plugin_overrides": plugin_overrides, "candidate_id": candidate_id, "host_sdk_version": host_sdk_version, "allow_host_fallback": bool(allow_host_fallback)}
         self._persist(job_id, "queued")
-        job = QueuedJob(job_id=job_id, game_id=game_id, game_path=game_path, compress_assets=compress_assets, force_recompress=force_recompress, patches=patches or [], sdk_target=sdk_target, target_subdir=target_subdir)
+        job = QueuedJob(job_id=job_id, game_id=game_id, game_path=game_path, compress_assets=compress_assets, force_recompress=force_recompress, patches=patches or [], sdk_target=sdk_target, target_subdir=target_subdir, lane=lane, plugin_overrides=plugin_overrides, candidate_id=candidate_id, host_sdk_version=host_sdk_version, allow_host_fallback=bool(allow_host_fallback))
         state = JobState(job_id=job_id, status="queued")
         self._jobs[job_id] = state
         await self._queue.put(job)
@@ -245,6 +256,11 @@ class BuildQueue:
                     sdk_target=job.sdk_target,
                     target_subdir=job.target_subdir,
                     **({"patches": job.patches} if job.patches else {}),
+                    lane=job.lane,
+                    plugin_overrides=job.plugin_overrides,
+                    candidate_id=job.candidate_id,
+                    host_sdk_version=job.host_sdk_version,
+                    allow_host_fallback=job.allow_host_fallback,
                 ))
                 result = await state.task
                 state.status = "done"

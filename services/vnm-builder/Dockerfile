@@ -12,6 +12,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Headless Chromium for candidate smoke verification (shared across all UIDs via gosu).
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN playwright install --with-deps chromium \
+  && chmod -R a+rX /opt/ms-playwright
+
 COPY . .
 
 # Custom web presplash image — copied over the SDK default at container start

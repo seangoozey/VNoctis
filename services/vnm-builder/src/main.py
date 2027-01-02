@@ -92,6 +92,10 @@ signal.signal(signal.SIGINT, _handle_shutdown_signal)
 async def lifespan(_app: FastAPI):
     global builder, build_queue
 
+    # Fail closed before accepting jobs if template hooks and plugin registry are mixed.
+    from lanes import assert_coherent_web_flags
+    assert_coherent_web_flags()
+
     builder = RenPyBuilder(
         sdk_path=SDK_PATH,
         games_path=GAMES_PATH,
@@ -125,6 +129,17 @@ class BuildRequest(BaseModel):
     patches: list[dict] = Field(default_factory=list)
     sdkTarget: str | None = None
     targetSubdir: str | None = None
+    lane: str | None = None
+    pluginOverrides: dict | None = None
+    candidateId: str | None = None
+    hostSdkVersion: str | None = None
+    allowHostFallback: bool = False
+
+
+class VerifyCandidateRequest(BaseModel):
+    candidateId: str
+    gameId: str
+    dirName: str
 
 
 class BuildAccepted(BaseModel):
@@ -268,6 +283,8 @@ class PreflightRequest(BaseModel):
     gameId: str | None = None
     sdkTarget: str | None = None
     patches: list[dict] = Field(default_factory=list)
+    lane: str | None = None
+    hostOverride: str | None = None
 
 
 class LintPreflightRequest(BaseModel):
@@ -277,6 +294,7 @@ class LintPreflightRequest(BaseModel):
     sdkTarget: str | None = None
     timeoutSeconds: int = 180
     patches: list[dict] = Field(default_factory=list)
+    lane: str | None = None
 
 
 def _validate_preflight_request(game_path: str, sdk_target: str | None) -> None:
@@ -292,6 +310,16 @@ def _validate_preflight_request(game_path: str, sdk_target: str | None) -> None:
 async def web_preflight(body: PreflightRequest):
     assert builder is not None
     _validate_preflight_request(body.gamePath, body.sdkTarget)
+    if body.lane is not None and body.lane not in ("py3-modern", "py2-pyapp"):
+        raise HTTPException(status_code=400, detail="lane must be py3-modern or py2-pyapp")
+    if body.hostOverride is not None:
+        from lanes import validate_py3_host_release
+        try:
+            validate_py3_host_release(body.hostOverride)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if body.lane == "py2-pyapp":
+            raise HTTPException(status_code=400, detail="hostOverride is only supported on py3-modern")
     try:
         return await owned_file_work(
             scan_game_preflight,
@@ -300,6 +328,8 @@ async def web_preflight(body: PreflightRequest):
             body.sdkTarget,
             body.patches,
             body.gameId,
+            body.lane,
+            body.hostOverride,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -313,6 +343,8 @@ async def web_preflight_lint(body: LintPreflightRequest):
         raise HTTPException(status_code=400, detail="Invalid lint job ID")
     if body.gameId is not None and not re.fullmatch(r"[a-f0-9]{32}", body.gameId):
         raise HTTPException(status_code=400, detail="Invalid game ID")
+    if body.lane is not None and body.lane not in ("py3-modern", "py2-pyapp"):
+        raise HTTPException(status_code=400, detail="lane must be py3-modern or py2-pyapp")
     timeout_seconds = min(max(int(body.timeoutSeconds), 30), 600)
     try:
         return await run_target_sdk_lint(
@@ -323,6 +355,7 @@ async def web_preflight_lint(body: LintPreflightRequest):
             timeout_seconds,
             body.patches,
             body.gameId,
+            body.lane,
         )
     except SDKNotCachedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -387,6 +420,14 @@ async def start_build(body: BuildRequest):
 
     if body.sdkTarget is not None and release_version(body.sdkTarget) != body.sdkTarget:
         raise HTTPException(status_code=400, detail="sdkTarget must be an exact major.minor.patch release")
+    if body.lane is not None and body.lane not in ("py3-modern", "py2-pyapp"):
+        raise HTTPException(status_code=400, detail="lane must be py3-modern or py2-pyapp")
+    if body.hostSdkVersion is not None and release_version(body.hostSdkVersion) != body.hostSdkVersion:
+        raise HTTPException(status_code=400, detail="hostSdkVersion must be an exact major.minor.patch release")
+    if body.candidateId is not None and not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", body.candidateId):
+        raise HTTPException(status_code=400, detail="candidateId must be a UUID string")
+    if body.candidateId and body.targetSubdir and body.targetSubdir != f".vnm-candidates/{body.gameId}/{body.candidateId}":
+        raise HTTPException(status_code=400, detail="targetSubdir does not match candidateId")
 
     # Enqueue
     await build_queue.add(
@@ -398,9 +439,69 @@ async def start_build(body: BuildRequest):
         patches=body.patches,
         sdk_target=body.sdkTarget,
         target_subdir=body.targetSubdir,
+        lane=body.lane,
+        plugin_overrides=body.pluginOverrides,
+        candidate_id=body.candidateId,
+        host_sdk_version=body.hostSdkVersion,
+        allow_host_fallback=body.allowHostFallback,
     )
 
     return BuildAccepted(jobId=body.jobId)
+
+
+_verify_tasks: dict[str, asyncio.Task] = {}
+
+
+@app.post("/verify-candidate", status_code=202)
+async def start_candidate_verification(body: VerifyCandidateRequest):
+    """Re-run Playwright verification on an already staged candidate build."""
+    assert builder is not None
+    import httpx
+
+    candidate_id = body.candidateId
+    game_id = body.gameId
+    expected_dir = f".vnm-candidates/{game_id}/{candidate_id}"
+    if body.dirName != expected_dir or not re.fullmatch(r"\.vnm-candidates/[a-f0-9]{32}/[0-9a-fA-F-]{36}", body.dirName):
+        raise HTTPException(status_code=400, detail="dirName must be .vnm-candidates/<gameId>/<candidateId>")
+    if candidate_id in _verify_tasks and not _verify_tasks[candidate_id].done():
+        raise HTTPException(status_code=409, detail="Candidate verification is already running")
+
+    from build_storage import resolve_target_dir
+    try:
+        target_dir, _rel = resolve_target_dir(builder.web_builds_path, "", body.dirName)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def _run_and_report():
+        from playwright_verifier import run_web_build_verification, concise_summary
+        ev_dir = Path(builder.web_builds_path) / ".vnm-evidence" / candidate_id
+        try:
+            if not (target_dir / "index.html").is_file():
+                summary = {"status": "failed", "fatalError": "Candidate build files are missing on disk.", "checks": {}}
+                status = "failed"
+            else:
+                lane = "py2-pyapp" if (target_dir / "index.html").read_text(encoding="utf-8", errors="replace").find('"shellFamily":"pyapp"') != -1 else "py3-modern"
+                report = await asyncio.to_thread(
+                    run_web_build_verification, target_dir, ev_dir, lane=lane, expect_video=True,
+                )
+                status = report.get("status", "error")
+                summary = concise_summary(report, f".vnm-evidence/{candidate_id}")
+        except Exception as exc:
+            status = "error"
+            summary = {"status": "error", "fatalError": str(exc)[:400], "checks": {}}
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.post(
+                    f"{builder.api_url}/api/v1/internal/candidates/{candidate_id}/verification",
+                    json={"gameId": game_id, "playwrightStatus": status, "playwrightSummary": summary},
+                )
+                if resp.status_code >= 400:
+                    logger.error("Candidate verification callback failed: %s %s", resp.status_code, resp.text)
+        except Exception as exc:
+            logger.error("Candidate verification callback error: %s", exc)
+
+    _verify_tasks[candidate_id] = asyncio.create_task(_run_and_report())
+    return {"accepted": True, "candidateId": candidate_id}
 
 
 @app.delete("/build/{job_id}")

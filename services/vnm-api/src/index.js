@@ -32,6 +32,7 @@ import preflightRoutes from './routes/preflight.js';
 import nativeRoutes from './routes/native.js';
 import { cleanOrphanedNativeStages } from './services/nativePatches.js';
 import { migratePatchStorage } from './services/patchStorageMigration.js';
+import { reconcileCandidatePromotions } from './services/candidateVerification.js';
 import { createJobRunner } from './services/jobRunner.js';
 import { registerBuildJobs } from './services/buildJobs.js';
 import { registerSdkJobs } from './services/sdkJobs.js';
@@ -516,6 +517,9 @@ const start = async () => {
       }
     }
     await migratePatchStorage(prisma, fastify.log).catch((err) => fastify.log.error({ err: err.message }, 'Patch storage migration failed — legacy patch files left in place'));
+    await reconcileCandidatePromotions(prisma, fastify.log)
+      .then((r) => { if (r.restoredSwaps || r.syncedGames || r.errors) fastify.log.warn({ ...r }, 'Candidate promotion startup reconciliation ran'); })
+      .catch((err) => fastify.log.error({ err: err.message }, 'Candidate promotion startup reconciliation failed'));
     await cleanOrphanedNativeStages(prisma).catch((err) => fastify.log.warn({ err: err.message }, 'Native patch stage cleanup failed'));
 
     // ── Admin user seed & favorite migration ────────────────

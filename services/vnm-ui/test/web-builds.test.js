@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { collectWebBuilds } from '../src/lib/webBuilds.js';
+import { collectWebBuilds, evidenceScreenshotNames } from '../src/lib/webBuilds.js';
 
 test('collectWebBuilds lists active first with its own jobId and SDK, then every retained build with SDK labels', () => {
   const game = {
@@ -77,7 +77,10 @@ test('Candidate test play disables Ren\'Py offline service worker and uses candi
   const candBlock = nginx.match(/location \^~ \/web-builds\/\.vnm-candidates\/ \{([\s\S]*?)\n    \}/);
   assert.ok(candBlock, 'candidate nginx location present');
   assert.match(candBlock[1], /\/candidate-play\.js\?v=VNM_SAVE_SYNC_VERSION/);
-  assert.doesNotMatch(candBlock[1], /save-sync\.js/, 'candidate test-play must not mount the live server save-sync bridge');
+  assert.match(candBlock[1], /\/save-sync\.js\?v=VNM_SAVE_SYNC_VERSION/, 'candidate test-play mounts save-sync into its isolated domain');
+  assert.ok(candBlock[1].indexOf('/candidate-play.js') < candBlock[1].indexOf('/save-sync.js'),
+    'offline SW suppression must run before save-sync.js');
+  assert.match(candBlock[1], /never the live SaveSyncState catalog|isolated sidecar/);
   assert.match(candBlock[1], /Cache-Control "no-store"/);
   assert.match(nginx, /location = \/candidate-play\.js/);
 });
@@ -161,4 +164,56 @@ test('Failed build attempts appear in Build History and pre-build warning box', 
   const modal = readFileSync(new URL('../src/components/GameDetailModal.jsx', import.meta.url), 'utf8');
   assert.match(modal, /data-testid="build-options-failed-history"/);
   assert.match(modal, /game\.failedBuilds\.slice\(0, 3\)/);
+});
+
+test('patch summary formatting and placement just above the plugins list', async () => {
+  const { formatPatchSummary } = await import('../src/lib/webBuilds.js');
+  assert.deepEqual(formatPatchSummary({ patched: true, count: 2, names: ['A', 'B'] }), {
+    state: 'patched', text: 'Patched — 2 patches applied: A, B',
+  });
+  assert.deepEqual(formatPatchSummary({ patched: true, count: 1, names: ['Only'] }), {
+    state: 'patched', text: 'Patched — 1 patch applied: Only',
+  });
+  assert.equal(formatPatchSummary({ patched: true, count: 4, names: ['A', 'B'] }).text, 'Patched — 4 patches applied: A, B (+2 more)');
+  assert.equal(formatPatchSummary({ patched: false, count: 0 }).state, 'unpatched');
+  assert.equal(formatPatchSummary(null).state, 'unknown');
+
+  const game = {
+    buildStatus: 'built', webArtifactState: 'present', webBuildDirName: 'g',
+    activeWebPatches: { patched: true, count: 1, names: ['ActivePatch'] },
+    candidates: [
+      { id: 'c1', patches: { patched: false, count: 0 } },
+      { id: 'c2' },
+    ],
+  };
+  const list = collectWebBuilds(game);
+  assert.equal(list[0].patches.patched, true);
+  assert.equal(list[1].patches.patched, false);
+  assert.equal(list[2].patches, null);
+
+  const bsec = readFileSync(new URL('../src/components/BuildStatusSection.jsx', import.meta.url), 'utf8');
+  const block = bsec.slice(bsec.indexOf('function PluginSummaryBlock'), bsec.indexOf('function VerificationDetailsBlock'));
+  const patchLineIdx = block.indexOf('data-testid="build-patched-line"');
+  const pluginsLineIdx = block.indexOf('Plugins applied (');
+  assert.ok(patchLineIdx > -1 && pluginsLineIdx > -1 && patchLineIdx < pluginsLineIdx, 'patch line renders above Plugins applied');
+  assert.match(bsec, /<PluginSummaryBlock plugins=\{game\.activeWebPluginSummary\} patches=\{game\.activeWebPatches\} \/>/);
+  assert.match(bsec, /<PluginSummaryBlock plugins=\{b\.pluginSummary\} patches=\{b\.patches\} \/>/);
+});
+
+test('evidenceScreenshotNames prefers report.json list and rejects traversal or non-image names', () => {
+  assert.deepEqual(
+    evidenceScreenshotNames({ screenshots: ['before.png', 'menu.png', 'exception.png', '../secret.png', 'x.svg', '..\\evil.png'] }, null),
+    ['before.png', 'menu.png', 'exception.png'],
+  );
+  assert.deepEqual(evidenceScreenshotNames({ screenshots: [] }, { screenshots: ['before.png', 'movie.png'] }), ['before.png', 'movie.png']);
+  assert.ok(evidenceScreenshotNames(null, null).includes('menu.png'));
+});
+
+test('Build Status flushes dirty notes before promote and renders promoted build history records', () => {
+  const bsec = readFileSync(new URL('../src/components/BuildStatusSection.jsx', import.meta.url), 'utf8');
+  assert.match(bsec, /candidateSaversRef\.current\.get\(b\.candidateId\)/);
+  assert.match(bsec, /registerSaver=\{registerCandidateSaver\}/);
+  assert.match(bsec, /evidenceScreenshotNames\(reportData, candidate\.playwrightSummary\)/);
+  assert.match(bsec, /data-testid="promoted-builds-list"/);
+  assert.match(bsec, /data-testid="promoted-build-item"/);
 });

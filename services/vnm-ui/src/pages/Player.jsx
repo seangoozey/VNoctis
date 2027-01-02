@@ -218,8 +218,11 @@ export default function Player() {
     (async () => {
       try {
         const old = await offlineGame(game.id).catch(() => null);
-        const result = (isOffline || navigator.onLine === false) && old?.prepared && old.game.builtAt === game.builtAt
-          ? { src: old.scope + 'index.html' } : await prepareGameCache(game);
+        const onlineOnlyLane = game.activeWebOfflineSupported === false;
+        const result = onlineOnlyLane
+          ? { src: game.webBuildPath + '/index.html' }
+          : ((isOffline || navigator.onLine === false) && old?.prepared && old.game.builtAt === game.builtAt
+            ? { src: old.scope + 'index.html' } : await prepareGameCache(game));
         await retainGameAccess(game, user?.userId, result).catch(() => {});
         if (!cancelled) { setCacheLaunch({ ...result, key: launchKey }); setCacheWarning(result.warning || ''); }
       } catch { if (!cancelled) setCacheLaunch({ src: game.webBuildPath + '/index.html', key: launchKey }); }
@@ -232,6 +235,9 @@ export default function Player() {
   const iframeBuildVersion = isCandidateMode && candidate
     ? (candidate.builtAt || candidate.id)
     : (game?.builtAt || '');
+  const iframeSaveDomain = isCandidateMode && candidate
+    ? (candidate.saveDomain || `cand-${String(candidate.id).replace(/[^a-f0-9]/gi, '').toLowerCase().slice(0, 12).padEnd(12, '0')}`)
+    : ((game?.activeWebLane === 'py2-pyapp' || game?.webBuildLane === 'py2-pyapp') ? 'py2' : 'default');
 
   // ------------------------------------------------------------------
   // Fullscreen helpers (disabled on iOS where the API is unsupported)
@@ -435,7 +441,7 @@ export default function Player() {
           <>
             <iframe
               ref={iframeRef}
-              src={`${cacheLaunch.src}${cacheLaunch.src.includes('?') ? '&' : '?'}vnmGame=${encodeURIComponent(gameId)}&vnmUser=${encodeURIComponent(user?.userId || '')}&vnmBuild=${encodeURIComponent(iframeBuildVersion)}&vnmBridge=${__SAVE_SYNC_VERSION__}`}
+              src={`${cacheLaunch.src}${cacheLaunch.src.includes('?') ? '&' : '?'}vnmGame=${encodeURIComponent(gameId)}&vnmUser=${encodeURIComponent(user?.userId || '')}&vnmBuild=${encodeURIComponent(iframeBuildVersion)}&vnmSaveDomain=${encodeURIComponent(iframeSaveDomain)}&vnmBridge=${__SAVE_SYNC_VERSION__}`}
               title={title}
               sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-downloads"
               allow="autoplay; fullscreen"
@@ -448,7 +454,7 @@ export default function Player() {
                 className="absolute z-40 top-2 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 rounded-lg bg-blue-950/95 border border-blue-400/40 text-blue-100 px-3 py-2 text-xs shadow-lg max-w-[95vw]"
               >
                 <div className="flex items-center gap-3">
-                  <span>Testing candidate build · SDK {candidate.sdkTarget || 'unknown'}</span>
+                  <span>Testing candidate build · SDK {candidate.hostSdkVersion || candidate.sdkTarget || 'unknown'}</span>
                   <button
                     type="button"
                     onClick={() => navigate(`/play/${gameId}`)}
@@ -457,7 +463,7 @@ export default function Player() {
                     Exit to active build
                   </button>
                 </div>
-                <p data-testid="candidate-save-notice" className="m-0 text-[11px] text-amber-200/90 text-center">Game saves from Test Play will not carry over on promotion (kept in this browser only).</p>
+                <p data-testid="candidate-save-notice" className="m-0 text-[11px] text-amber-200/90 text-center">Game saves from Test Play will not carry over on promotion (isolated Test Play save sandbox).</p>
               </div>
             )}
             {cacheWarning && <div role="status" aria-label="Game download notice" className="absolute z-40 top-16 left-4 right-4 sm:left-auto sm:max-w-md rounded-lg bg-amber-950/95 text-amber-100 p-3 text-sm flex items-start gap-3 shadow-lg">

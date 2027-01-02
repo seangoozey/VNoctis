@@ -1,0 +1,18 @@
+{
+  "id": "save_metadata",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "title": "Save directory build metadata hook",
+  "phases": ["overlay"],
+  "supportedLanes": ["py3-modern", "py2-pyapp"],
+  "defaultEnabled": true,
+  "required": false,
+  "requires": [],
+  "conflictsWith": [],
+  "priority": 30,
+  "initPriority": 999,
+  "ownsOverlayFiles": ["game/_vnm_save_directory_metadata.rpy", "vnm-save-directory.json"],
+  "ownsShellFiles": [],
+  "runtimeMarkers": [],
+  "offlineImpact": "none"
+}

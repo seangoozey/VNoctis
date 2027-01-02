@@ -1,0 +1,18 @@
+{
+  "id": "modern_startup_scheduler",
+  "version": "1.1.0",
+  "apiVersion": 1,
+  "title": "Responsive startup screen scheduler",
+  "phases": ["overlay", "shell"],
+  "supportedLanes": ["py3-modern"],
+  "defaultEnabled": true,
+  "required": false,
+  "requires": [],
+  "conflictsWith": [],
+  "priority": 50,
+  "initPriority": -999,
+  "ownsOverlayFiles": ["game/_vnm_startup.rpy"],
+  "ownsShellFiles": ["renpy.js", "renpy-pre.js"],
+  "runtimeMarkers": ["game/_vnm_startup.rpyc"],
+  "offlineImpact": "affects-inventory"
+}

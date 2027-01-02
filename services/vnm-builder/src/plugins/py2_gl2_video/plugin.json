@@ -1,0 +1,19 @@
+{
+  "id": "py2_gl2_video",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "title": "Py2 lane GL2 renderer override for web video",
+  "phases": ["overlay"],
+  "supportedLanes": ["py2-pyapp"],
+  "defaultEnabled": true,
+  "required": false,
+  "requires": [],
+  "conflictsWith": [],
+  "priority": 31,
+  "initPriority": null,
+  "ownsOverlayFiles": ["game/_vnm_py2_gl2_video.rpy"],
+  "ownsShellFiles": [],
+  "modifiesExistingScripts": false,
+  "runtimeMarkers": [],
+  "offlineImpact": "none"
+}

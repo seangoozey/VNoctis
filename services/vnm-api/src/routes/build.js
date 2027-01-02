@@ -1,5 +1,14 @@
-import { prepareGameSdk } from '../services/sdkJobs.js';
+import { gameSdkStatus, prepareGameSdk } from '../services/sdkJobs.js';
 import { validatePatchSnapshot } from '../services/patches.js';
+import { getWebBuilderFlags } from '../services/featureFlags.js';
+import { candidateSandboxDomain } from '../services/buildArtifacts.js';
+import {
+  SUPPORTED_PY3_HOSTS,
+  isSupportedPy3Host,
+  monkeypatchBlocksAutoPromote,
+  py3HostBlocksGame,
+  resolvePy3HostDecision,
+} from '../services/preflight.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -39,6 +48,39 @@ export default async function buildRoutes(fastify) {
     if (rawLabel.length > 120) return reply.code(400).send({ message: 'buildLabel must be 120 characters or fewer.' });
     const buildLabel = rawLabel || null;
     const slotRequest = request.body?.slot || 'auto';
+    const requestedLane = request.body?.lane ?? null;
+    if (requestedLane !== null && !['py3-modern', 'py2-pyapp'].includes(requestedLane)) {
+      return reply.code(400).send({ code: 'INVALID_LANE', message: "lane must be py3-modern or py2-pyapp when provided." });
+    }
+    const flags = getWebBuilderFlags();
+    if (flags.flagMismatch) {
+      return reply.code(409).send({
+        code: 'FLAG_MISMATCH',
+        message: 'WEB_PLUGIN_REGISTRY and WEB_TEMPLATE_SHELL_HOOKS must be enabled or disabled together on the server.',
+      });
+    }
+    if (requestedLane === 'py2-pyapp' && !flags.pluginRegistry) {
+      return reply.code(400).send({
+        code: 'LANE_REQUIRES_PLUGIN_REGISTRY',
+        message: 'py2-pyapp lane requires WEB_PLUGIN_REGISTRY=true and WEB_TEMPLATE_SHELL_HOOKS=true on the server.',
+      });
+    }
+    const rawHostRelease = request.body?.hostRelease ?? null;
+    if (rawHostRelease !== null && rawHostRelease !== '') {
+      if (!flags.pluginRegistry) {
+        return reply.code(400).send({ code: 'HOST_RELEASE_REQUIRES_LANE_MODE', message: 'hostRelease override requires plugin lane mode.' });
+      }
+      if (!isSupportedPy3Host(rawHostRelease)) {
+        return reply.code(400).send({ code: 'INVALID_HOST_RELEASE', message: `hostRelease must be one of: ${SUPPORTED_PY3_HOSTS.join(', ')}` });
+      }
+    }
+    const hostOverride = rawHostRelease || null;
+    const activeBuildAlreadyPresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
+    const promoteOnPass = typeof request.body?.promoteOnPass === 'boolean'
+      ? request.body.promoteOnPass
+      : ((flags.playwrightGate
+        ? (slotRequest !== 'candidate' && !requestedLane && !activeBuildAlreadyPresent)
+        : slotRequest === 'auto') && !monkeypatchBlocksAutoPromote(game.webPreflightJson));
     if (forceRecompress && !compressAssets) return reply.code(400).send({ message: "Force recompress requires asset compression." });
     if (!['auto', 'active', 'candidate'].includes(slotRequest)) return reply.code(400).send({ message: "slot must be auto, active, or candidate." });
     if (game.sourceMissing) return reply.code(409).send({ code: 'SOURCE_MISSING', message: 'Game source folder is missing on disk. Restore or rescan the source folder before building.' });
@@ -56,13 +98,60 @@ export default async function buildRoutes(fastify) {
     const installedPatches = usePatches ? await fastify.prisma.gamePatch.findMany({ where: { gameId, enabled: true }, orderBy: { position: 'asc' } }) : [];
     const patches = installedPatches.map(patch => ({ id: patch.id, name: patch.name, files: JSON.parse(patch.manifest).files }));
     await validatePatchSnapshot(gameId, patches);
-    const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId);
+    // Resolve effective lane and host SDK together so API SDK preparation, Build
+    // Options display, and builder host selection all use the same host release.
+    let effectiveLane = requestedLane || (flags.pluginRegistry ? 'py3-modern' : null);
+    let preview = null;
+    let cachedPreflight = null;
+    try { cachedPreflight = game.webPreflightJson ? JSON.parse(game.webPreflightJson) : null; } catch { cachedPreflight = null; }
+    if (flags.pluginRegistry) {
+      try {
+        preview = await gameSdkStatus(fastify, game);
+      } catch { /* prepareGameSdk below surfaces status errors to caller; cached .rpyc check below is local. */ }
+      if (flags.laneRouting && !requestedLane) {
+        const major = preview?.gameVersion ? parseInt(String(preview.gameVersion).split('.')[0], 10) : null;
+        if (Number.isFinite(major) && major < 8) {
+          effectiveLane = 'py2-pyapp';
+        }
+      }
+      if (hostOverride && effectiveLane === 'py2-pyapp') {
+        return reply.code(400).send({ code: 'INVALID_HOST_RELEASE', message: 'hostRelease override is only supported on py3-modern.' });
+      }
+    }
+    let laneHostTarget = null;
+    let hostDecision = null;
+    if (flags.pluginRegistry) {
+      hostDecision = resolvePy3HostDecision({ lane: effectiveLane, hostOverride, flags, preflightReport: cachedPreflight });
+      laneHostTarget = hostDecision.hostRelease;
+    }
+    // Refuse deterministic host-incompatible builds before queuing SDK download Jobs.
+    if (effectiveLane === 'py3-modern' && laneHostTarget && py3HostBlocksGame(preview?.gameVersion, laneHostTarget)) {
+      return reply.code(409).send({
+        code: 'PY3_HOST_BELOW_GAME_ENGINE',
+        message: `Game engine Ren'Py ${preview.gameVersion} is newer than the pinned py3-modern build host SDK ${laneHostTarget}. Set PY3_MODERN_HOST_SDK to a compatible newer release (and cache that SDK) before building.`,
+      });
+    }
+    const rpycAst = cachedPreflight?.checks?.rpycAst;
+    if (laneHostTarget && cachedPreflight?.buildBlocked && rpycAst?.hostCompatible === false
+        && cachedPreflight.targetRelease === laneHostTarget
+        && (!cachedPreflight.buildLane || cachedPreflight.buildLane === effectiveLane)) {
+      const reasons = Array.isArray(cachedPreflight.buildBlockReasons)
+        ? cachedPreflight.buildBlockReasons.filter(r => typeof r === 'string' && r.includes('.rpyc'))
+        : [];
+      return reply.code(409).send({
+        code: 'RPYC_HOST_INCOMPATIBLE',
+        message: `Preflight found existing .rpyc scripts incompatible with build host SDK ${laneHostTarget}. ${reasons.join(' ') || 'Rescan preflight or use a compatible build host SDK.'}`,
+      });
+    }
+    const sdkPreparation = await prepareGameSdk(fastify, game, request.user?.userId, laneHostTarget);
     const sdkJobId = sdkPreparation.job?.id || null;
     const sdkTarget = sdkPreparation.status.targetRelease || sdkPreparation.status.release || null;
     const activePresent = game.webArtifactState ? game.webArtifactState === 'present' : game.buildStatus === 'built';
     const activeDirName = game.webBuildDirName || game.directoryName;
     const sdkDiffers = Boolean(activePresent && sdkTarget && game.builtSdkTarget && sdkTarget !== game.builtSdkTarget);
-    const slot = slotRequest === 'auto' ? ((activePresent && (sdkDiffers || !usePatches)) ? 'candidate' : 'active') : slotRequest;
+    // When the Playwright gate is enabled, every build lands in candidate staging
+    // first so unverified output never overwrites the active web build.
+    const slot = flags.playwrightGate ? 'candidate' : (slotRequest === 'auto' ? ((activePresent && (sdkDiffers || !usePatches)) ? 'candidate' : 'active') : slotRequest);
     const candidateId = slot === 'candidate' ? randomUUID() : null;
     const targetSubdir = candidateId ? `.vnm-candidates/${gameId}/${candidateId}` : activeDirName;
 
@@ -78,15 +167,45 @@ export default async function buildRoutes(fastify) {
       if (!usePatches) jobInput.usePatches = false;
       if (targetSubdir !== game.directoryName) jobInput.targetSubdir = targetSubdir;
       if (slot !== 'active') jobInput.slot = slot;
-      if (candidateId) jobInput.candidateId = candidateId;
+      if (effectiveLane) jobInput.lane = effectiveLane;
+      if (laneHostTarget) jobInput.hostSdkVersion = laneHostTarget;
+      if (flags.pluginRegistry && effectiveLane === 'py3-modern') {
+        jobInput.allowHostFallback = !hostOverride;
+        jobInput.hostResolutionSource = hostDecision?.source || 'lane-default';
+      }
+      if (candidateId) {
+        jobInput.candidateId = candidateId;
+        jobInput.promoteOnPass = promoteOnPass;
+      }
       if (sdkJobId) jobInput.sdkJobId = sdkJobId;
       await tx.workJob.create({ data: { id: job.id, kind: 'build', ownerId: request.user?.userId, gameId,
         title: game.vndbTitle || game.extractedTitle, input: JSON.stringify(jobInput) } });
+      if (candidateId && tx.webBuildCandidate?.create) {
+        await tx.webBuildCandidate.create({
+          data: {
+            id: candidateId,
+            gameId,
+            dirName: targetSubdir,
+            jobId: job.id,
+            sdkTarget: sdkTarget || null,
+            hostSdkVersion: laneHostTarget || sdkTarget || null,
+            lane: effectiveLane || requestedLane || null,
+            buildStatus: 'queued',
+            verdict: 'untested',
+            label: buildLabel,
+            promoteOnPass,
+            playwrightStatus: 'not-run',
+            saveDomain: candidateSandboxDomain({ id: candidateId }),
+          },
+        });
+      }
       return job;
     });
-    await fastify.jobRunner.log(buildJob.id, slot === 'candidate' ? `[queued] Candidate build accepted (SDK target ${sdkTarget || 'policy'}) — active web build will not be replaced.` : '[queued] Build accepted. Preparation continues in the background.');
+    await fastify.jobRunner.log(buildJob.id, slot === 'candidate'
+      ? `[queued] Candidate build accepted (SDK target ${sdkTarget || 'policy'}) — active web build will not be replaced.${flags.playwrightGate ? (promoteOnPass ? ' Playwright verification runs before auto-promotion.' : ' Candidate stays staged for manual review.') : ''}`
+      : '[queued] Build accepted. Preparation continues in the background.');
     fastify.jobRunner.wake();
-    return reply.code(202).send({ jobId: buildJob.id, status: 'queued', slot, ...(candidateId ? { candidateId } : {}), sdkJobId });
+    return reply.code(202).send({ jobId: buildJob.id, status: 'queued', slot, ...(candidateId ? { candidateId, promoteOnPass } : {}), sdkJobId });
   });
 
   /**
@@ -307,6 +426,15 @@ export default async function buildRoutes(fastify) {
         completedAt: new Date(),
       },
     });
+    try {
+      const cancelledInput = work?.input ? JSON.parse(work.input) : {};
+      if (cancelledInput.candidateId && fastify.prisma.webBuildCandidate?.updateMany) {
+        await fastify.prisma.webBuildCandidate.updateMany({
+          where: { id: cancelledInput.candidateId, buildStatus: { in: ['queued', 'building'] } },
+          data: { buildStatus: 'cancelled', completedAt: new Date() },
+        });
+      }
+    } catch { /* candidate cancellation metadata is best-effort */ }
 
     // Reset the game's build status
     await fastify.prisma.game.updateMany({

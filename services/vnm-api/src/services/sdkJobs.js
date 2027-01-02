@@ -10,9 +10,10 @@ async function responseError(response) {
   return new Error(detail);
 }
 
-export async function gameSdkStatus(app, game) {
+export async function gameSdkStatus(app, game, targetOverride = null) {
   const query = new URLSearchParams({ gamePath: game.directoryPath });
   if (game.sdkTargetRelease) query.set('targetRelease', game.sdkTargetRelease);
+  if (targetOverride) query.set('targetRelease', targetOverride);
   const response = await fetch(`${builderUrl()}/sdk/status?${query}`, {
     signal: AbortSignal.timeout(10000),
   });
@@ -29,8 +30,8 @@ async function activeSdkJob(app, release) {
 }
 
 /** Create or reuse the dedicated SDK job required before a build can run. */
-export async function prepareGameSdk(app, game, ownerId) {
-  const status = await gameSdkStatus(app, game);
+export async function prepareGameSdk(app, game, ownerId, targetOverride = null) {
+  const status = await gameSdkStatus(app, game, targetOverride);
   if (status.cached) return { status, job: null };
   if (status.status === 'configured') {
     throw new Error(`The configured Ren'Py SDK ${status.configuredVersion} is unavailable. Restore the server SDK volume before building.`);

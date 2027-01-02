@@ -41,7 +41,7 @@ def directory_size_bytes(path):
     return total
 
 
-def write_build_marker(output_dir, game_id, job_id, sdk_target=None, source="builder"):
+def write_build_marker(output_dir, game_id, job_id, sdk_target=None, source="builder", extra=None):
     marker = {
         "version": 1,
         "gameId": game_id,
@@ -50,6 +50,8 @@ def write_build_marker(output_dir, game_id, job_id, sdk_target=None, source="bui
         "sdkTarget": sdk_target,
         "source": source,
     }
+    if extra:
+        marker.update(extra)
     path = Path(output_dir) / ".vnm-build.json"
     path.write_text(json.dumps(marker), encoding="utf-8")
 
