@@ -26,6 +26,8 @@ from builder import RenPyBuilder, owned_file_work
 from build_queue import BuildQueue
 from logger import setup_logger
 from sdk_manager import SDKInUseError, SDKNotCachedError, SDKPreparationCancelled, release_version
+from functools import partial
+
 from preflight import scan_game_preflight
 from lint_check import run_target_sdk_lint, kill_process_group
 
@@ -332,7 +334,7 @@ async def web_preflight(body: PreflightRequest):
     if body.recipeHash is not None and not re.fullmatch(r"[0-9a-f]{64}", body.recipeHash):
         raise HTTPException(status_code=400, detail="recipeHash must be a 64-character hex sha256 digest")
     try:
-        return await owned_file_work(
+        return await owned_file_work(partial(
             scan_game_preflight,
             builder,
             body.gamePath,
@@ -345,7 +347,7 @@ async def web_preflight(body: PreflightRequest):
             compress_assets=body.compressAssets,
             build_recipe=body.buildRecipe,
             recipe_hash=body.recipeHash,
-        )
+        ))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

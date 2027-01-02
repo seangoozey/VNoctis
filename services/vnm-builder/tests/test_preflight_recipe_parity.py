@@ -295,5 +295,44 @@ class EndToEndPreflightModelTests(unittest.TestCase):
         self.assertNotIn("menu_bg.webm", unresolved_vals)
 
 
+class PreflightRouteTests(unittest.TestCase):
+    def test_http_preflight_route_forwards_lookup_and_recipe_options(self):
+        import main as builder_main
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "game").mkdir()
+            prev_builder = builder_main.builder
+            builder_main.builder = SimpleNamespace(validate_game_path=lambda p: None)
+            captured = {}
+
+            def fake_scan(*args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+                return {"ok": True}
+
+            try:
+                with patch.object(builder_main, "scan_game_preflight", fake_scan):
+                    with TestClient(builder_main.app) as client:
+                        res = client.post("/preflight", json={
+                            "gamePath": tmp,
+                            "legacyImageLookup": "off",
+                            "compressAssets": False,
+                            "recipeHash": "c" * 64,
+                        })
+                        self.assertEqual(res.status_code, 200, res.text)
+                        self.assertEqual(res.json(), {"ok": True})
+                        self.assertEqual(captured["kwargs"]["legacy_image_lookup"], "off")
+                        self.assertIs(captured["kwargs"]["compress_assets"], False)
+                        self.assertEqual(captured["kwargs"]["recipe_hash"], "c" * 64)
+
+                        bad_lookup = client.post("/preflight", json={"gamePath": tmp, "legacyImageLookup": "bogus"})
+                        self.assertEqual(bad_lookup.status_code, 400)
+                        bad_hash = client.post("/preflight", json={"gamePath": tmp, "recipeHash": "nope"})
+                        self.assertEqual(bad_hash.status_code, 400)
+            finally:
+                builder_main.builder = prev_builder
+
+
 if __name__ == "__main__":
     unittest.main()
