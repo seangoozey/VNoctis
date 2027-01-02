@@ -38,14 +38,16 @@ vnm_sdk_release_version() {
     printf '%s.%s.%s' "$1" "$2" "$3"
 }
 
-# Read full version string from an installed SDK's renpy/__init__.py.
+# Read full version string of an installed SDK using the shared version detector.
 installed_root_version() {
-    python - "$1" <<'PYEOF'
-import pathlib, re, sys
-init_file = pathlib.Path(sys.argv[1]) / "renpy" / "__init__.py"
-text = init_file.read_text(encoding="utf-8", errors="replace") if init_file.is_file() else ""
-match = re.search(r"(?m)^\s*version\s*=\s*['\"]([0-9]+\.[0-9]+\.[0-9.]+)", text)
-print(match.group(1) if match else "unknown")
+    python - "$1" "$2" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[2] + "/src")
+try:
+    from sdk_manager import detect_renpy_version
+    print(detect_renpy_version(sys.argv[1]) or "unknown")
+except Exception:
+    print("unknown")
 PYEOF
 }
 
@@ -81,7 +83,7 @@ if [ ! -f "${SDK_ROOT}/renpy.sh" ]; then
     trap - EXIT
     echo "[vnm-builder] ✅ Ren'Py SDK release ${RELEASE} installed into base root"
 else
-    INSTALLED_ROOT_VERSION=$(installed_root_version "${SDK_ROOT}")
+    INSTALLED_ROOT_VERSION=$(installed_root_version "${SDK_ROOT}" "${APP_DIR}")
     echo "[vnm-builder] Base Ren'Py SDK already present at ${SDK_ROOT} (installed version ${INSTALLED_ROOT_VERSION}); RENPY_SDK_VERSION=${RAW_RENPY_VERSION} ignored on non-empty root"
 fi
 
@@ -127,7 +129,7 @@ if [ "$SHELL_HOOKS_MODE" = "true" ] || [ "$SHELL_HOOKS_MODE" = "1" ] || [ "$SHEL
     # Restore upstream web/index.html on volumes mutated by older entrypoints.
     echo "[vnm-builder] Web template shell hooks enabled — leaving SDK web directories pristine"
     if [ -f "${APP_DIR}/src/sdk_pristine.py" ] && [ -d "${SDK_ROOT}/web" ]; then
-        INSTALLED_FOR_PRISTINE=$(vnm_sdk_release_version "$(installed_root_version "${SDK_ROOT}")" 2>/dev/null || true)
+        INSTALLED_FOR_PRISTINE=$(vnm_sdk_release_version "$(installed_root_version "${SDK_ROOT}" "${APP_DIR}")" 2>/dev/null || true)
         PRISTINE_RELEASE="${INSTALLED_FOR_PRISTINE:-${RELEASE:-8.5.2}}"
         python "${APP_DIR}/src/sdk_pristine.py" restore "${SDK_ROOT}" "${PRISTINE_RELEASE}" \
             || echo "[vnm-builder] Warning: pristine web/index.html restore deferred (non-fatal)"
